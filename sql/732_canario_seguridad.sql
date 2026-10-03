@@ -55,6 +55,7 @@ BEGIN
   --   · COALESCE(v_rol, ...)
   --   · el rol en el WHERE  (AND role IN (...) / AND role = '...')
   --   · IS DISTINCT FROM
+  --   · IS NOT TRUE      (NULL se trata como no autorizado)
   --   · EXISTS(...) INTO booleano   (EXISTS nunca devuelve NULL)
   SELECT count(*), string_agg(p.proname, ', ' ORDER BY p.proname)
   INTO v_n, v_lista
@@ -64,16 +65,59 @@ BEGIN
       OR has_function_privilege('authenticated', p.oid, 'EXECUTE'))
     AND p.prosrc ~* 'profiles'
     AND p.prosrc ~* 'auth\.uid\(\)'
-    AND p.prosrc ~* 'IF[[:space:]]+v_[a-z_]+[[:space:]]+(NOT IN|<>|!=)'
+    -- La familia fail-open tiene TRES formas sintacticas, no dos. La
+    -- tercera la descubrio sql/722 en set_group_commercial_catalog:
+    --   1. IF v NOT IN ('admin', ...)
+    --   2. IF v <> 'admin'  /  IF v != 'admin'
+    --   3. IF NOT (a OR b OR c)   <-- esta se nos escapaba
+    -- En la 3, con terminos nullable, NOT (false OR NULL OR NULL) evalua
+    -- a NULL y un IF sobre NULL NO ENTRA: el rechazo se salta igual que
+    -- en las otras dos. Regla general: negacion + operando nullable es
+    -- sospechoso hasta que se demuestre lo contrario.
+    AND (   p.prosrc ~* 'IF[[:space:]]+v_[a-z_]+[[:space:]]+(NOT IN|<>|!=)'
+         OR p.prosrc ~* 'IF[[:space:]]+NOT[[:space:]]*\(' )
     AND p.prosrc !~* 'auth\.uid\(\)[[:space:]]*IS NULL'
     AND p.prosrc !~* 'v_[a-z_]+[[:space:]]+IS NULL[[:space:]]+THEN'
     AND p.prosrc !~* 'COALESCE\([[:space:]]*v_[a-z_]*role'
     AND p.prosrc !~* 'AND[[:space:]]+role[[:space:]]+(IN|=)'
     AND p.prosrc !~* 'IS DISTINCT FROM'
+    -- `IS NOT TRUE` es la forma con la que sql/722 cerro el catalogo:
+    -- trata NULL como "no autorizado". Sin esta exclusion, la funcion
+    -- YA CORREGIDA saldria como falso positivo, porque su lista blanca
+    -- se escribe `AND p.role IN (...)` y la exclusion de abajo busca
+    -- `AND role`, sin el alias de tabla.
+    AND p.prosrc !~* 'IS NOT TRUE'
     AND p.prosrc !~* 'EXISTS[[:space:]]*\([^)]*\)[[:space:]]*INTO'
     AND p.proname <> ALL (v_excepciones);
-  IF v_n = 0 THEN v_pass := v_pass + 1; v_rep := v_rep || '  [OK]   [C1] ningun guard fail-open por NULL' || E'\n';
-  ELSE v_fail := v_fail + 1; v_rep := v_rep || '  [FAIL] [C1] ' || v_n || ' con guard fail-open: ' || v_lista || E'\n'; END IF;
+  -- DEUDA CONOCIDA Y DECLARADA (descubierta al enmendar C1 para la 3a forma):
+  --   update_group_photo(uuid,text) y update_group_video(uuid,text) tienen el
+  --   MISMO defecto que 722 corrigio en el catalogo:
+  --     SELECT role INTO v_caller_role FROM profiles WHERE id = auth.uid();
+  --     IF NOT (owner_id = auth.uid() OR v_caller_role = 'admin' OR ...) THEN
+  --   Con anon los tres terminos son NULL, NOT(NULL OR NULL OR NULL) = NULL,
+  --   el IF no entra y se llega al UPDATE de `groups`. El trigger de 3.6B no
+  --   lo frena: `photo_status`/`video_status` SI estan en su lista, pero el
+  --   trigger tiene rama de backend y estas funciones son SECDEF de postgres;
+  --   `profile_image`/`promo_video` no estan en la lista siquiera.
+  --   Efecto: anon puede reemplazar la foto de perfil y el video promocional
+  --   de cualquier grupo. No es dinero. NO se incluyeron en sql/728 porque el
+  --   manifiesto de 3.6C quedo cerrado en 20; van a ETAPA 3.6E (sql/733).
+  --   ESTE BASELINE ES TEMPORAL: existe solo para detectar drift mientras
+  --   3.6E no se aplica. Una vez aplicada sql/733, C1 debe dar 0 y la rama
+  --   del baseline deja de usarse — no es una excepcion permanente.
+  -- Este canario compara el CONJUNTO EXACTO, no el conteo: si aparece una
+  -- funcion distinta, o desaparece una de estas dos, FALLA.
+  IF COALESCE(v_lista,'') = 'update_group_photo, update_group_video' THEN
+    v_pass := v_pass + 1;
+    v_rep := v_rep || '  [OK*]  [C1] BASELINE PRE-3.6E: sin fail-open NUEVO, pero siguen las 2 declaradas (update_group_photo, update_group_video). El objetivo final es 0: cuando sql/733 se aplique, este canario debe reportar el caso de abajo.' || E'\n';
+  ELSIF v_n = 0 THEN
+    v_pass := v_pass + 1;
+    v_rep := v_rep || '  [OK]   [C1] ningun guard fail-open por NULL en las 3 formas sintacticas (3.6E aplicada: objetivo 0 alcanzado)' || E'\n';
+  ELSE
+    v_fail := v_fail + 1;
+    v_rep := v_rep || '  [FAIL] [C1] el conjunto fail-open cambio a ' || v_n || ': ' || COALESCE(v_lista,'(nulo)')
+                   || ' · esperaba exactamente update_group_photo, update_group_video' || E'\n';
+  END IF;
 
   -- ══════════════════════════════════════════════════════════════════════
   -- [C2] SUPERFICIE ADMIN — ninguna admin_* nueva abierta a anon
@@ -96,7 +140,7 @@ BEGIN
   -- ══════════════════════════════════════════════════════════════════════
   -- [C3] IDENTIDAD POR PARAMETRO — el defecto de cancel_reservation
   -- ══════════════════════════════════════════════════════════════════════
-  SELECT count(*), string_agg(p.proname, ', ' ORDER BY p.proname)
+  SELECT count(*), string_agg(p.oid::regprocedure::text, ', ' ORDER BY p.oid::regprocedure::text)
   INTO v_n, v_lista
   FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
   WHERE n.nspname = 'public' AND p.prosecdef
@@ -107,8 +151,37 @@ BEGIN
     AND p.prosrc !~* 'auth\.uid\(\)[^;]{0,160}(p_actor_override|p_client_id|p_user_id|p_admin_id|p_owner_id|p_actor_id)'
     AND p.prosrc ~* '(INSERT INTO|UPDATE |DELETE FROM)'
     AND p.proname <> ALL (v_excepciones);
-  IF v_n = 0 THEN v_pass := v_pass + 1; v_rep := v_rep || '  [OK]   [C3] ninguna RPC de escritura confia en una identidad por parametro' || E'\n';
-  ELSE v_fail := v_fail + 1; v_rep := v_rep || '  [FAIL] [C3] ' || v_n || ' confian en un parametro de identidad: ' || v_lista || E'\n'; END IF;
+  -- BASELINE EXACTO Y DOCUMENTADO (no es una excepcion de seguridad, es una
+  -- limitacion conocida de este detector sintactico):
+  --
+  --  1. admin_set_profile_verified(uuid,boolean,text)
+  --     `p_user_id` es el OBJETIVO de la operacion (`WHERE id = p_user_id`),
+  --     no la identidad de quien llama. La autorizacion del caller la da el
+  --     guard fail-closed de sql/730 sobre auth.uid(), y precede a la
+  --     escritura. El detector no distingue objetivo de llamador.
+  --
+  --  2. log_fraud_signal(uuid,text,jsonb)
+  --     Hace `v_uid := auth.uid()`, rechaza si v_uid IS NULL, rechaza con
+  --     `p_user_id IS DISTINCT FROM v_uid` (NULL-safe) y ADEMAS inserta
+  --     `v_uid`, no el parametro. Es mas estricto de lo que C3 exige. El
+  --     detector no lo ve porque su exclusion busca p_user_id y auth.uid()
+  --     a menos de 160 caracteres, y aqui la comparacion pasa por una
+  --     variable: no sigue la indireccion.
+  --
+  -- Se compara el CONJUNTO EXACTO de firmas canonicas, no el conteo: si
+  -- aparece una tercera, si una cambia de firma, o si reaparece
+  -- resolve_shared_event_id, este control FALLA.
+  IF COALESCE(v_lista,'') = 'admin_set_profile_verified(uuid,boolean,text), log_fraud_signal(uuid,text,jsonb)' THEN
+    v_pass := v_pass + 1;
+    v_rep := v_rep || '  [OK]   [C3] solo los 2 falsos positivos documentados del detector (admin_set_profile_verified, log_fraud_signal); ninguno alcanzable por anon' || E'\n';
+  ELSE
+    v_fail := v_fail + 1;
+    v_rep := v_rep || '  [FAIL] [C3] el conjunto cambio: ' || v_n || ' -> ' || COALESCE(v_lista,'(vacio)')
+                   || ' . Esperaba exactamente «admin_set_profile_verified(uuid,boolean,text), log_fraud_signal(uuid,text,jsonb)». '
+                   || CASE WHEN v_n = 0 THEN 'Se encogio a 0: probablemente se corrigieron o se mejoro el detector; revisar y actualizar este baseline.'
+                           WHEN v_n > 2 THEN 'Aparecio al menos una funcion nueva que confia en un parametro de identidad: revisar YA.'
+                           ELSE 'Cambio la composicion del conjunto: revisar cual entro y cual salio.' END || E'\n';
+  END IF;
 
   -- ══════════════════════════════════════════════════════════════════════
   -- [C4] SECDEF QUE ESCRIBEN SIN NINGUNA VERIFICACION DE IDENTIDAD
@@ -132,12 +205,17 @@ BEGIN
   -- ══════════════════════════════════════════════════════════════════════
   SELECT count(*) INTO v_n FROM information_schema.role_table_grants
   WHERE table_schema = 'public' AND privilege_type = 'TRUNCATE' AND grantee IN ('anon','authenticated');
-  -- NOTA: hoy esto es 252 porque sql/728 (ETAPA 3.6C) sigue SIN APLICAR.
-  -- Cuando 728 entre, cambiar el umbral a 0 y esta linea sobra.
-  IF v_n <= 252 THEN v_pass := v_pass + 1;
-    v_rep := v_rep || '  [OK]   [C5] TRUNCATE para anon/authenticated = ' || v_n || ' (no crecio; se retira en sql/728)' || E'\n';
+  -- POSTCONDICION de sql/728 (ETAPA 3.6C): cero. Antes de 728 eran 252
+  -- (125 para anon y 127 para authenticated; el conjunto de anon es
+  -- subconjunto estricto, los 2 extra son event_requests y pricing_config).
+  -- Si vuelve a subir, una tabla nueva nacio con el default del esquema
+  -- `arwdDxtm`: es exactamente lo que este canario existe para detectar,
+  -- porque los defaults de `supabase_admin` no se pueden cerrar (42501).
+  IF v_n = 0 THEN v_pass := v_pass + 1;
+    v_rep := v_rep || '  [OK]   [C5] TRUNCATE para anon/authenticated = 0' || E'\n';
   ELSE v_fail := v_fail + 1;
-    v_rep := v_rep || '  [FAIL] [C5] TRUNCATE crecio a ' || v_n || '. Una tabla nueva nacio con el default del esquema.' || E'\n'; END IF;
+    v_rep := v_rep || '  [FAIL] [C5] TRUNCATE para anon/authenticated = ' || v_n
+                   || '. Si es 252, sql/728 aun no se aplico; si es un numero pequeno, una tabla nueva nacio abierta.' || E'\n'; END IF;
 
   -- ══════════════════════════════════════════════════════════════════════
   -- [C6] ESCRITURA DE anon SOBRE TABLAS — linea base por conteo
