@@ -22,6 +22,18 @@
 -- Con el defecto, una quote de 10 h daba 4 h 15 min (como si fueran 3 h).
 -- ═══════════════════════════════════════════════════════════════════════════
 
+-- ── LIMITACION CORREGIDA EN ESTA VERSION ──────────────────────────────────
+-- `pg_temp.actuar_como()` solo fija `request.jwt.claims`, asi que `auth.uid()`
+-- devuelve el usuario simulado pero `current_user` sigue siendo `postgres`.
+-- Eso prueba la LOGICA de las RPC, pero NO prueba la capa de permisos: ni los
+-- privilegios por columna de sql/726, ni los GRANT de sql/724/730.
+-- Se CONSERVA tal cual para no alterar las pruebas que ya pasan, y se agrega
+-- la seccion [S*] con `set_config('role', ...)` para cambiar el rol de verdad.
+-- Disciplina de esa seccion: cambiar de rol -> ejecutar -> VOLVER a postgres ->
+-- registrar. Nunca se llama a pg_temp.chk() con un rol distinto de postgres,
+-- porque `_r` es una tabla temporal cuyo dueño es postgres.
+-- ═══════════════════════════════════════════════════════════════════════════
+
 BEGIN;
 
 CREATE TEMP TABLE _r (i serial, nombre text, ok boolean, detalle text) ON COMMIT DROP;
@@ -36,6 +48,15 @@ RETURNS void LANGUAGE sql AS $$
   SELECT set_config('request.jwt.claims',
     json_build_object('sub', p_uid::text, 'role', 'authenticated')::text, true);
 $$;
+
+-- Captura el SQLSTATE de un intento sin abortar la suite. Se usa en [S*] para
+-- distinguir "rechazado por permisos" (42501) de "rechazado por logica".
+CREATE OR REPLACE FUNCTION pg_temp.intenta(p_sql text) RETURNS text
+LANGUAGE plpgsql AS $$
+BEGIN
+  EXECUTE p_sql; RETURN 'OK';
+EXCEPTION WHEN OTHERS THEN RETURN SQLSTATE;
+END $$;
 
 -- Crea una quote sintetica ya "cotizada", lista para aceptar.
 CREATE OR REPLACE FUNCTION pg_temp.mkq(p_group uuid, p_client uuid, p_date date, p_horas int)
@@ -318,6 +339,166 @@ BEGIN
   PERFORM pg_temp.chk('[P9] al aprobar, el grupo nace con su precio "desde"',
     (SELECT price_from = 2500 FROM public.groups WHERE id = (v_res->>'group_id')::uuid),
     v_res::text);
+
+  -- ═══════════════════════════════════════════════════════════════════════
+  -- [S*] PERMISOS REALES — con el rol `authenticated` de verdad, no solo JWT
+  -- ═══════════════════════════════════════════════════════════════════════
+  -- Esto es lo que la version anterior de 723 NO probaba. Comprueba las tres
+  -- capas juntas: privilegios por columna (726), trigger de guarda (726) y
+  -- GRANT de EXECUTE (724/730).
+  DECLARE
+    v_rc   TEXT;
+    v_js   JSONB;
+    v_desc TEXT;
+  BEGIN
+    -- ── [S1] proveedor autenticado legitimo: su catalogo permitido ───────
+    PERFORM set_config('request.jwt.claims',
+      json_build_object('sub', u_owner::text, 'role','authenticated')::text, true);
+    PERFORM set_config('role','authenticated',true);
+    v_js := public.set_group_commercial_catalog(g_main, 4, 4, 950, NULL, 18000);
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S1] proveedor autenticado REAL publica su catalogo por la RPC',
+      COALESCE((v_js->>'ok')::boolean,false)
+      AND (SELECT min_hours = 4 AND included_hours = 4 AND extra_hour_price = 950
+                  AND price_from = 18000 FROM public.groups WHERE id = g_main),
+      'la RPC es SECURITY DEFINER: escribe columnas que el rol NO tiene concedidas · ' || COALESCE(v_js::text,''));
+
+    -- ── [S2] proveedor autenticado: UPDATE directo de columna PROTEGIDA ──
+    PERFORM set_config('role','authenticated',true);
+    v_rc := pg_temp.intenta(format('UPDATE public.groups SET price_from = 1 WHERE id = %L', g_main));
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S2] proveedor autenticado NO puede escribir price_from por UPDATE directo',
+      v_rc = '42501' AND (SELECT price_from = 18000 FROM public.groups WHERE id = g_main),
+      'SQLSTATE=' || v_rc || ' · el catalogo solo se escribe por su RPC');
+
+    PERFORM set_config('role','authenticated',true);
+    v_rc := pg_temp.intenta(format('UPDATE public.groups SET is_plus_active = true WHERE id = %L', g_main));
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S2b] proveedor autenticado NO puede auto-concederse Plus',
+      v_rc = '42501' AND (SELECT NOT COALESCE(is_plus_active,false) FROM public.groups WHERE id = g_main),
+      'SQLSTATE=' || v_rc);
+
+    -- ── [S2c] pero SI puede editar una columna de su perfil ─────────────
+    PERFORM set_config('role','authenticated',true);
+    v_rc := pg_temp.intenta(format('UPDATE public.groups SET description = ''desc 723'' WHERE id = %L', g_main));
+    PERFORM set_config('role','none',true);
+    SELECT description INTO v_desc FROM public.groups WHERE id = g_main;
+    PERFORM pg_temp.chk('[S2c] y SI puede editar su propio perfil (description)',
+      v_rc = 'OK' AND v_desc = 'desc 723',
+      'SQLSTATE=' || v_rc || ' · description=' || COALESCE(v_desc,'(null)'));
+
+    -- ── [S3] cliente autenticado sobre el catalogo de un grupo AJENO ────
+    PERFORM set_config('request.jwt.claims',
+      json_build_object('sub', u_cli::text, 'role','authenticated')::text, true);
+    PERFORM set_config('role','authenticated',true);
+    v_js := public.set_group_commercial_catalog(g_main, 1, 1, 1, NULL, 1);
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S3] cliente autenticado NO puede tocar el catalogo de otro',
+      (v_js->>'error') = 'not_allowed'
+      AND (SELECT price_from = 18000 FROM public.groups WHERE id = g_main),
+      COALESCE(v_js::text,''));
+
+    -- ── [S4] autenticado sin privilegios llamando una RPC de Admin ──────
+    -- Post-730 el guard es fail-closed: sin rol admin no hay fila -> not_admin.
+    PERFORM set_config('request.jwt.claims',
+      json_build_object('sub', u_cli::text, 'role','authenticated')::text, true);
+    PERFORM set_config('role','authenticated',true);
+    v_js := public.admin_get_provider_applications('pending');
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S4] cliente autenticado NO puede leer la cola de solicitudes de Admin',
+      COALESCE((v_js->>'ok')::boolean, true) = false
+      AND (v_js->>'error') = 'not_admin'
+      AND (v_js->'items') IS NULL,
+      'sin filas ni PII · ' || COALESCE(v_js::text,''));
+
+    -- ── [S5] anon NO puede ni invocarla (segunda capa, sql/730) ─────────
+    PERFORM pg_temp.chk('[S5] anon no tiene EXECUTE sobre admin_get_provider_applications',
+      NOT has_function_privilege('anon','public.admin_get_provider_applications(text)','EXECUTE'),
+      'cerrada por el PASO 2 de sql/730');
+
+    PERFORM set_config('request.jwt.claims', json_build_object('role','anon')::text, true);
+    PERFORM set_config('role','anon',true);
+    v_rc := pg_temp.intenta('SELECT public.admin_get_provider_applications(''pending'')');
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S5b] y una llamada real desde anon se rechaza por permisos',
+      v_rc = '42501', 'SQLSTATE=' || v_rc);
+
+    -- ── [S6] admin autenticado conserva su flujo ────────────────────────
+    PERFORM set_config('request.jwt.claims',
+      json_build_object('sub', u_admin::text, 'role','authenticated')::text, true);
+    PERFORM set_config('role','authenticated',true);
+    v_js := public.admin_get_provider_applications('pending');
+    PERFORM set_config('role','none',true);
+    PERFORM pg_temp.chk('[S6] admin autenticado SIGUE leyendo la cola, y ve price_from',
+      COALESCE((v_js->>'ok')::boolean,false) = true
+      AND (v_js->'items') IS NOT NULL
+      AND (v_js->'items')::text LIKE '%price_from%',
+      'el guard fail-closed de 730 no estorba al admin real');
+
+    -- ── [S8..S10] el guard del catalogo es fail-closed (corregido en 722) ──
+    -- Estos tres son el bypass por NULL que 722 cierra. Usuarios sinteticos:
+    -- uno SIN fila en profiles y otro con role NULL.
+    DECLARE
+      u_sin_perfil UUID := gen_random_uuid();
+      u_role_null  UUID := gen_random_uuid();
+      u_owner2     UUID := gen_random_uuid();
+      g_otro       UUID := gen_random_uuid();
+    BEGIN
+      INSERT INTO auth.users (id) VALUES (u_sin_perfil), (u_role_null), (u_owner2);
+      -- on_auth_user_created puede haber creado perfiles: se ajustan a mano.
+      DELETE FROM public.profiles WHERE id = u_sin_perfil;
+      INSERT INTO public.profiles (id, full_name, role) VALUES (u_role_null, 'RoleNull 723', NULL)
+        ON CONFLICT (id) DO UPDATE SET role = NULL, full_name = 'RoleNull 723';
+      INSERT INTO public.profiles (id, full_name, role) VALUES (u_owner2, 'Dueno2 723', 'group')
+        ON CONFLICT (id) DO UPDATE SET role = 'group';
+      INSERT INTO public.groups (id, name, owner_id, state, country, genre)
+      VALUES (g_otro, 'Grupo Otro 723', u_owner2, 'Durango', 'México', 'Banda');
+
+      PERFORM pg_temp.chk('[S8] precondicion: el usuario sintetico NO tiene fila en profiles',
+        NOT EXISTS (SELECT 1 FROM public.profiles WHERE id = u_sin_perfil));
+      PERFORM pg_temp.chk('[S8] precondicion: el otro tiene role NULL',
+        EXISTS (SELECT 1 FROM public.profiles WHERE id = u_role_null AND role IS NULL));
+
+      -- [S8] autenticado SIN fila en profiles sobre un grupo AJENO
+      PERFORM set_config('request.jwt.claims',
+        json_build_object('sub', u_sin_perfil::text, 'role','authenticated')::text, true);
+      PERFORM set_config('role','authenticated',true);
+      v_js := public.set_group_commercial_catalog(g_otro, 1, 1, 1, NULL, 1);
+      PERFORM set_config('role','none',true);
+      PERFORM pg_temp.chk('[S8] autenticado SIN perfil NO puede editar el catalogo de un grupo ajeno',
+        (v_js->>'error') = 'not_allowed'
+        AND (SELECT min_hours IS NULL AND price_from IS NULL FROM public.groups WHERE id = g_otro),
+        'era el bypass por NULL que cierra 722 · ' || COALESCE(v_js::text,''));
+
+      -- [S9] autenticado con role NULL sobre un grupo AJENO
+      PERFORM set_config('request.jwt.claims',
+        json_build_object('sub', u_role_null::text, 'role','authenticated')::text, true);
+      PERFORM set_config('role','authenticated',true);
+      v_js := public.set_group_commercial_catalog(g_otro, 2, 2, 2, NULL, 2);
+      PERFORM set_config('role','none',true);
+      PERFORM pg_temp.chk('[S9] autenticado con role NULL NO puede editar el catalogo de un grupo ajeno',
+        (v_js->>'error') = 'not_allowed'
+        AND (SELECT min_hours IS NULL AND price_from IS NULL FROM public.groups WHERE id = g_otro),
+        COALESCE(v_js::text,''));
+
+      -- [S10] el DUEÑO sin fila en profiles SIGUE pudiendo administrar su grupo
+      UPDATE public.groups SET owner_id = u_sin_perfil WHERE id = g_otro;
+      PERFORM set_config('request.jwt.claims',
+        json_build_object('sub', u_sin_perfil::text, 'role','authenticated')::text, true);
+      PERFORM set_config('role','authenticated',true);
+      v_js := public.set_group_commercial_catalog(g_otro, 3, 3, 700, NULL, 9000);
+      PERFORM set_config('role','none',true);
+      PERFORM pg_temp.chk('[S10] el DUEÑO sin fila en profiles SIGUE administrando su grupo',
+        COALESCE((v_js->>'ok')::boolean,false) = true
+        AND (SELECT min_hours = 3 AND price_from = 9000 FROM public.groups WHERE id = g_otro),
+        'el arreglo cierra el bypass administrativo, NO rompe al dueño · ' || COALESCE(v_js::text,''));
+    END;
+
+    -- ── [S7] el rol volvio solo; nada persiste tras el ROLLBACK ─────────
+    PERFORM pg_temp.chk('[S7] el rol volvio a postgres y los set_config son is_local',
+      current_user = session_user,
+      'current_user=' || current_user || ' session_user=' || session_user);
+  END;
 
   -- ═══════════ REPORTE ═══════════
   DECLARE

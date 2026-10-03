@@ -99,13 +99,18 @@ BEGIN
      <> '59d981aa1793176834b22c09b0f9c21e' THEN
     RAISE EXCEPTION 'client_accept_quote cambio (md5 <> 59d981aa...). Reauditar antes de aplicar 722.';
   END IF;
+  -- md5 refrescado tras sql/730 (ETAPA 3.6D): esta funcion es una de las 54 a
+  -- las que 730 le puso el guard fail-closed, asi que su cuerpo cambio.
+  -- Antes de 730 era 1e6f02b8de3dc3a64f5f6c981f3e9e26.
   IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = to_regprocedure('public.admin_approve_provider_application(uuid,text,text,text)'))
-     <> '1e6f02b8de3dc3a64f5f6c981f3e9e26' THEN
-    RAISE EXCEPTION 'admin_approve_provider_application cambio (md5 <> 1e6f02b8...). Reauditar.';
+     <> '3c6be8692e0b55df27631cbf75af2e60' THEN
+    RAISE EXCEPTION 'admin_approve_provider_application cambio (md5 <> 3c6be869...). Reauditar.';
   END IF;
+  -- md5 refrescado tras sql/730 (ETAPA 3.6D): tambien es una de las 54.
+  -- Antes de 730 era 36c689b14e4d87ed0890f00c922c51c5.
   IF (SELECT md5(prosrc) FROM pg_proc WHERE oid = to_regprocedure('public.admin_get_provider_applications(text)'))
-     <> '36c689b14e4d87ed0890f00c922c51c5' THEN
-    RAISE EXCEPTION 'admin_get_provider_applications cambio (md5 <> 36c689b1...). Reauditar.';
+     <> 'f861a4b375e73cd95aa9055ba41901cf' THEN
+    RAISE EXCEPTION 'admin_get_provider_applications cambio (md5 <> f861a4b3...). Reauditar.';
   END IF;
   IF (SELECT md5(prosrc) FROM pg_proc
       WHERE oid = to_regprocedure('public.submit_provider_application(text,text,text,integer,numeric,text,text,text,text,numeric,numeric,integer)'))
@@ -193,10 +198,11 @@ SECURITY DEFINER
 SET search_path TO 'public'
 AS $function$
 DECLARE
-  v_uid    UUID := auth.uid();
-  v_role   TEXT;
-  v_group  RECORD;
-  v_avisos TEXT[] := '{}';
+  v_uid       UUID := auth.uid();
+  v_role      TEXT;
+  v_group     RECORD;
+  v_permitido BOOLEAN;
+  v_avisos    TEXT[] := '{}';
 BEGIN
   IF v_uid IS NULL THEN
     RETURN jsonb_build_object('ok', false, 'error', 'not_authenticated');
@@ -208,15 +214,31 @@ BEGIN
     RETURN jsonb_build_object('ok', false, 'error', 'group_not_found');
   END IF;
 
-  SELECT p.role INTO v_role FROM public.profiles p WHERE p.id = v_uid;
+  -- El rol se lee con LISTA BLANCA: solo los dos roles administrativos que esta
+  -- autorizacion usa de verdad. Si el usuario no tiene fila en `profiles`, o su
+  -- `role` es NULL, o su rol no es administrativo, `v_role` queda NULL y por
+  -- construccion no puede autorizar nada.
+  SELECT p.role INTO v_role
+  FROM public.profiles p
+  WHERE p.id = v_uid
+    AND p.role IN ('admin', 'admin_ops');
 
-  -- Dueño del grupo, Admin global, o admin_ops SOLO en su pais.
-  IF NOT (
-       v_group.owner_id = v_uid
-    OR v_role = 'admin'
+  -- Autorizacion POSITIVA: una de las tres condiciones tiene que cumplirse
+  -- expresamente. La regla legitima es la misma de siempre — dueño del grupo,
+  -- admin global, o admin_ops SOLO en su pais — y el chequeo de dueño sigue
+  -- siendo independiente de `profiles`, igual que antes: un dueño legitimo
+  -- administra su grupo aunque su perfil no exista o su role sea NULL.
+  v_permitido :=
+       (v_group.owner_id = v_uid)
+    OR (v_role = 'admin')
     OR (v_role = 'admin_ops'
-        AND public.country_code_of(v_group.country) = public.admin_ops_country(v_uid))
-  ) THEN
+        AND public.country_code_of(v_group.country) = public.admin_ops_country(v_uid));
+
+  -- `IS NOT TRUE` en vez de `NOT (...)`: con tres términos que pueden ser NULL,
+  -- `NOT (false OR NULL OR NULL)` evalua a NULL y un IF sobre NULL NO ENTRA, o
+  -- sea que el rechazo se saltaba. `IS NOT TRUE` trata NULL como "no autorizado"
+  -- y cierra ese bypass sin tocar ninguno de los tres permisos legitimos.
+  IF v_permitido IS NOT TRUE THEN
     RETURN jsonb_build_object('ok', false, 'error', 'not_allowed');
   END IF;
 
@@ -448,6 +470,36 @@ BEGIN
   ) THEN
     RAISE EXCEPTION '722 reabrio alguna funcion de webhook que sql/724 habia cerrado. Abortando.';
   END IF;
+  -- ── El guard del catalogo tiene que quedar fail-closed ──────────────────
+  -- No basta con que la RPC exista: su autorizacion no puede decidirse con un
+  -- NOT(...) sobre una expresion que pueda ser NULL.
+  -- OJO: estas 4 aserciones van envueltas en COALESCE(..., true) a proposito.
+  -- Si la funcion no existiera, `prosrc` seria NULL, `NULL NOT LIKE ...` seria
+  -- NULL y el IF NO entraria: la asercion pasaria en falso. Es el mismo defecto
+  -- que esta migracion corrige, asi que aqui tampoco se comete.
+  DECLARE
+    v_cat TEXT;
+  BEGIN
+    SELECT prosrc INTO v_cat FROM pg_proc WHERE oid = to_regprocedure('public.set_group_commercial_catalog(uuid,numeric,numeric,numeric,integer,numeric)');
+    IF v_cat IS NULL THEN
+      RAISE EXCEPTION 'La RPC del catalogo de 6 argumentos no existe. Abortando.';
+    END IF;
+    IF COALESCE(v_cat NOT LIKE '%v_permitido IS NOT TRUE%', true) THEN
+      RAISE EXCEPTION 'La RPC del catalogo no quedo fail-closed (falta IS NOT TRUE). Abortando.';
+    END IF;
+    IF COALESCE(v_cat NOT LIKE '%AND p.role IN (''admin'', ''admin_ops'')%', true) THEN
+      RAISE EXCEPTION 'La RPC del catalogo no quedo con la lista blanca de roles en el WHERE. Abortando.';
+    END IF;
+    IF COALESCE(v_cat LIKE '%IF NOT (%v_role = ''admin''%', true) THEN
+      RAISE EXCEPTION 'La RPC del catalogo conserva el NOT(...) fail-open. Abortando.';
+    END IF;
+    -- El chequeo de dueño NO debe depender de profiles: un dueño legitimo sin
+    -- perfil tiene que seguir administrando su grupo.
+    IF COALESCE(v_cat NOT LIKE '%(v_group.owner_id = v_uid)%', true) THEN
+      RAISE EXCEPTION 'Se perdio el chequeo de dueño independiente de profiles. Abortando.';
+    END IF;
+  END;
+
   -- Y la cola de Admin tampoco debe abrirse a anon.
   IF has_function_privilege('anon', 'public.admin_get_provider_applications(text)', 'EXECUTE') THEN
     RAISE EXCEPTION 'admin_get_provider_applications quedo abierta a anon. Abortando.';
