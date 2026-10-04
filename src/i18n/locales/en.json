@@ -1566,6 +1566,16 @@
       "label": "START CODE",
       "hint": "Show it to the group when they arrive"
     },
+    "eventPin": {
+      "label": "EVENT PIN",
+      "hint": "Share it with your providers when they are about to start their service. It is the same for all of them.",
+      "loading": "Getting the event PIN…",
+      "error": "We could not get the event PIN.",
+      "retry": "Retry",
+      "privateLabel": "PRIVATE PIN",
+      "privateHint": "Only visible to the client.",
+      "exportNotice": "Check the PIN in Daricefy"
+    },
     "footer": {
       "main": "Daricefy — Music is in your hands",
       "confirmed": "✅ Booking confirmed"

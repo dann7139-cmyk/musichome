@@ -1566,6 +1566,16 @@
       "label": "CÓDIGO DE INICIO",
       "hint": "Muéstralo al grupo al llegar al evento"
     },
+    "eventPin": {
+      "label": "PIN DEL EVENTO",
+      "hint": "Compártelo con tus proveedores cuando vayan a iniciar su servicio. Es el mismo para todos.",
+      "loading": "Obteniendo el PIN del evento…",
+      "error": "No pudimos obtener el PIN del evento.",
+      "retry": "Reintentar",
+      "privateLabel": "PIN PRIVADO",
+      "privateHint": "Sólo visible para el cliente.",
+      "exportNotice": "Consulta el PIN en Daricefy"
+    },
     "footer": {
       "main": "Daricefy — La música está en tus manos",
       "confirmed": "✅ Reservación confirmada"

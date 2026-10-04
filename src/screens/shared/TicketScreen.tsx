@@ -13,6 +13,8 @@ import * as MediaLibrary from 'expo-media-library';
 import { ArrowLeft, Calendar, Clock, CreditCard, Download, Gift, Music2, Share2 } from 'lucide-react-native';
 import { useTranslation } from 'react-i18next';
 import { FONTS } from '../../config/theme';
+import { supabase } from '../../config/supabase';
+import { useAuth } from '../../context/AuthContext';
 
 // ── Tokens de diseño ──────────────────────────────────────────────────────────
 const OUTER_BG    = '#050A13';
@@ -173,8 +175,99 @@ export default function TicketScreen({ navigation, route }: any) {
   const genre      = r.group?.genre ?? null;
   const photoUri   = r.group?.profile_image ?? null;
   const folio      = r.folio ?? '—';
-  const code       = r.arrival_code ?? null;
-  const digits     = code ? code.split('') : ['?', '?', '?', '?'];
+
+  // ── PIN del evento (Fase B) ─────────────────────────────────────────────────
+  // Si la reservación pertenece a un evento, el código ya NO se lee de
+  // reservations.arrival_code: se pide con client_get_event_pin(event_id), que
+  // es fail-closed sobre events.client_id = auth.uid(). Un evento = un PIN,
+  // el mismo para todos sus proveedores.
+  //
+  // El discriminador NO es "¿soy admin?" sino "¿soy el cliente de ESTA
+  // reservación?". Es la misma condición que aplica el servidor, así que cubre
+  // a admin, admin_ops y cualquier actor futuro sin enumerar roles.
+  //
+  // Reservaciones realmente legacy (event_id NULL) conservan arrival_code.
+  // NUNCA se cae a arrival_code cuando hay event_id: eso mantendría el secreto
+  // legacy como comportamiento normal de la app nueva.
+  const { user }   = useAuth();
+  const hasEvent   = !!r.event_id;
+  const isOwner    = !!user?.id && user.id === r.client_id;
+  type PinState    = 'legacy' | 'loading' | 'ok' | 'error' | 'private';
+
+  // El resultado de la llamada se guarda SIEMPRE anclado al event_id que lo
+  // produjo. Así la limpieza al cambiar de ticket es por DERIVACIÓN, no por un
+  // setState de limpieza: si r.event_id cambia, el resultado anterior deja de
+  // corresponder y el PIN desaparece en el mismo render, sin depender de que
+  // React Navigation monte una instancia nueva. Y al derivarse en render no
+  // hace falta sincronizar nada desde el efecto (sin set-state-in-effect).
+  type Outcome =
+    | { eventId: string; kind: 'ok'; pin: string }
+    | { eventId: string; kind: 'private' }
+    | { eventId: string; kind: 'error' };
+  const [outcome,   setOutcome]   = useState<Outcome | null>(null);
+  const [reloadKey, setReloadKey] = useState(0);
+
+  // Solo vale si pertenece a ESTA reservación.
+  const current = outcome && outcome.eventId === r.event_id ? outcome : null;
+
+  const pinState: PinState = !hasEvent
+    ? 'legacy'
+    : !isOwner
+      ? 'private'
+      : (current ? current.kind : 'loading');
+  const pinValue: string | null = !hasEvent
+    ? (r.arrival_code ?? null)
+    : (current && current.kind === 'ok' ? current.pin : null);
+
+  // Solo se llama la RPC en el camino del CLIENTE con evento: nunca como Admin
+  // y nunca para reservaciones legacy. Patrón canónico de React para fetch en
+  // efectos (IIFE async + bandera `ignore` local): si la pantalla se desmonta,
+  // cambia la reservación o se reintenta, la respuesta en vuelo se descarta.
+  useEffect(() => {
+    if (!hasEvent || !isOwner) return;
+    const eventId: string = r.event_id;
+    let ignore = false;
+    (async () => {
+      try {
+        const { data, error } = await supabase.rpc('client_get_event_pin', {
+          p_event_id: eventId,
+        });
+        if (ignore) return;
+        // Contrato real de Fase A:
+        //   éxito -> { ok: true,  pin: '<4 dígitos>' }
+        //   fallo  -> { ok: false, error: 'no_autorizado' }
+        if (error) { setOutcome({ eventId, kind: 'error' }); return; }
+        if (data?.ok === false) {
+          // Negativa funcional del servidor: no es transitorio, así que no se
+          // ofrece reintentar y NUNCA se revela arrival_code.
+          setOutcome({ eventId, kind: 'private' });
+          return;
+        }
+        // Se exige la forma exacta antes de guardar o pintar nada. Un PIN
+        // vacío, con letras, o de longitud distinta de 4 se trata como error
+        // seguro (con Reintentar), nunca como PIN válido y nunca cayendo a
+        // arrival_code. No se registra el PIN ni la respuesta en ningún log.
+        const pin: unknown = data?.pin;
+        if (typeof pin === 'string' && /^\d{4}$/.test(pin)) {
+          setOutcome({ eventId, kind: 'ok', pin });
+        } else {
+          setOutcome({ eventId, kind: 'error' });
+        }
+      } catch {
+        if (!ignore) setOutcome({ eventId, kind: 'error' });
+      }
+    })();
+    return () => { ignore = true; };
+  }, [hasEvent, isOwner, r.event_id, reloadKey]);
+
+  const retryPin = () => {
+    setOutcome(null);                 // nunca se reutiliza el resultado anterior
+    setReloadKey(k => k + 1);
+  };
+
+  const digits = pinState === 'ok' || pinState === 'legacy'
+    ? (pinValue ? pinValue.split('') : ['?', '?', '?', '?'])
+    : ['•', '•', '•', '•'];
   // 🍽️📸🪑 Código de "servicio terminado" (sql/639, 2026-09-10) — solo para
   // categorías sin duración predecible. r.service_done_code puede venir
   // undefined si quien navegó aquí no lo incluyó en su select (mismo
@@ -236,9 +329,15 @@ export default function TicketScreen({ navigation, route }: any) {
   };
 
   // ── Compartir ────────────────────────────────────────────────────────────────
+  // Para reservaciones CON evento se captura exportRef — el mismo canvas
+  // protegido que usa Descargar — porque ticketRef es el ticket VISIBLE y ahí
+  // sí se pintan los cuatro dígitos: compartirlo filtraría el PIN privado en
+  // una imagen, que además no se puede revocar. Las reservaciones legacy
+  // (event_id NULL) conservan su captura de ticketRef para no cambiar su
+  // ticket. Lo único que cambia aquí es el ref; Share.share queda igual.
   const handleShare = async () => {
     try {
-      const uri = await captureRef(ticketRef, { format: 'jpg', quality: 0.9 });
+      const uri = await captureRef(hasEvent ? exportRef : ticketRef, { format: 'jpg', quality: 0.9 });
       await Share.share({
         url:     uri,
         message: t('ticketScreen.share.message', { group: groupName, date: r.event_date ?? '', folio }),
@@ -446,13 +545,39 @@ export default function TicketScreen({ navigation, route }: any) {
               <Text style={[s.folioValue, { color: FOLIO_COLOR }]}>{folio}</Text>
             </View>
 
-            {/* Código de inicio */}
+            {/* Código de inicio (legacy) / PIN del evento (Fase B) */}
             <View style={s.codeSection}>
-              <Text style={s.codeLabel}>{t('ticketScreen.code.label')}</Text>
-              <View style={s.digitsRow}>
-                {digits.map((d: string, i: number) => <DigitBox key={i} digit={d} />)}
-              </View>
-              <Text style={s.codeHint}>{t('ticketScreen.code.hint')}</Text>
+              <Text style={s.codeLabel}>
+                {pinState === 'legacy'
+                  ? t('ticketScreen.code.label')
+                  : pinState === 'private'
+                    ? t('ticketScreen.eventPin.privateLabel')
+                    : t('ticketScreen.eventPin.label')}
+              </Text>
+
+              {pinState === 'private' ? (
+                <Text style={s.codeHint}>{t('ticketScreen.eventPin.privateHint')}</Text>
+              ) : pinState === 'error' ? (
+                <>
+                  <Text style={s.codeHint}>{t('ticketScreen.eventPin.error')}</Text>
+                  <Pressable onPress={retryPin} hitSlop={8}>
+                    <Text style={s.codeRetry}>{t('ticketScreen.eventPin.retry')}</Text>
+                  </Pressable>
+                </>
+              ) : (
+                <>
+                  <View style={s.digitsRow}>
+                    {digits.map((d: string, i: number) => <DigitBox key={i} digit={d} />)}
+                  </View>
+                  <Text style={s.codeHint}>
+                    {pinState === 'loading'
+                      ? t('ticketScreen.eventPin.loading')
+                      : pinState === 'legacy'
+                        ? t('ticketScreen.code.hint')
+                        : t('ticketScreen.eventPin.hint')}
+                  </Text>
+                </>
+              )}
             </View>
 
             {/* 🍽️📸🪑 Código de servicio terminado (sql/639) — solo para
@@ -609,12 +734,27 @@ export default function TicketScreen({ navigation, route }: any) {
                   <Text style={[s.folioValue, { color: FOLIO_COLOR }]}>{folio}</Text>
                 </View>
 
+                {/* CANVAS DE EXPORTACION — el PIN privado NUNCA sale aqui.
+                    Este bloque es lo que captura captureRef para el JPG que se
+                    descarga a la galeria y se comparte, asi que para eventos se
+                    imprime un aviso en lugar de los digitos: una imagen no se
+                    puede revocar, y rotar el PIN no borraria las copias.
+                    Las reservaciones legacy (event_id NULL) conservan su
+                    exportacion actual con arrival_code. */}
                 <View style={s.codeSection}>
-                  <Text style={s.codeLabel}>{t('ticketScreen.code.label')}</Text>
-                  <View style={s.digitsRow}>
-                    {digits.map((d: string, i: number) => <DigitBox key={`ex-${i}`} digit={d} />)}
-                  </View>
-                  <Text style={s.codeHint}>{t('ticketScreen.code.hint')}</Text>
+                  <Text style={s.codeLabel}>
+                    {hasEvent ? t('ticketScreen.eventPin.label') : t('ticketScreen.code.label')}
+                  </Text>
+                  {hasEvent ? (
+                    <Text style={s.codeHint}>{t('ticketScreen.eventPin.exportNotice')}</Text>
+                  ) : (
+                    <>
+                      <View style={s.digitsRow}>
+                        {digits.map((d: string, i: number) => <DigitBox key={`ex-${i}`} digit={d} />)}
+                      </View>
+                      <Text style={s.codeHint}>{t('ticketScreen.code.hint')}</Text>
+                    </>
+                  )}
                 </View>
 
                 {needsServiceCodeUi && serviceCode && (
@@ -903,6 +1043,11 @@ const s = StyleSheet.create({
   },
   codeHint: {
     fontFamily: FONTS.body, fontSize: 9, color: T_MUTED, textAlign: 'center',
+  },
+  // Reintentar la carga del PIN del evento (Fase B)
+  codeRetry: {
+    fontFamily: FONTS.bodyMedium, fontSize: 10, color: T_GREEN,
+    textAlign: 'center', marginTop: 4, textDecorationLine: 'underline',
   },
 
   // Footer del ticket
