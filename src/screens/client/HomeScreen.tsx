@@ -2,7 +2,7 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
 import * as WebBrowser from 'expo-web-browser';
 import VideoPlayer from '../../components/ui/VideoPlayer';
-import { Bell, ChevronLeft, ChevronRight, MapPin, Navigation, Search, Star, TrendingUp, Volume2, VolumeX, X, Zap } from 'lucide-react-native';
+import { Bell, ChevronLeft, ChevronRight, MapPin, Navigation, PartyPopper, Search, Star, TrendingUp, Volume2, VolumeX, X, Zap } from 'lucide-react-native';
 import { useIsFocused } from '@react-navigation/native';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
@@ -1000,6 +1000,37 @@ export default function HomeScreen({ navigation, route }: any) {
               onUseHere={() => { setLocationMode('here'); setLocationBannerDismissed(true); }}
               onUseHome={() => { setLocationMode('home'); setLocationBannerDismissed(true); }}
             />
+          )}
+
+          {/* ✨ ARMA MI FIESTA — entrada principal (petición real 2026-10-05).
+              Va DESPUÉS del bloque de búsqueda/ubicación y ANTES de la fila de
+              Express + Otra ciudad, y a propósito NO es un tercer botón dentro
+              de esa fila: es una función mayor de Daricefy, no una variante de
+              "empezar". Banner horizontal para que se note sin empujar la
+              lista de proveedores hacia abajo. El CTA de Reservas se conserva
+              como entrada secundaria. */}
+          {!giftMode && !search && (
+            <Pressable
+              style={({ pressed }) => [styles.partyCta, pressed && styles.actionCardPressed]}
+              onPress={() => navigation.navigate('PartyBuilder')}
+              accessibilityRole="button"
+              accessibilityLabel={t('home.buildPartyTitle')}
+              accessibilityHint={t('home.buildPartySub')}
+            >
+              <View style={styles.partyCtaIcon}>
+                <PartyPopper size={20} color={COLORS.green} />
+              </View>
+              <View style={styles.partyCtaBody}>
+                <View style={styles.partyCtaTitleRow}>
+                  <Text style={styles.partyCtaTitle}>{t('home.buildPartyTitle')}</Text>
+                  <View style={styles.partyCtaChip}>
+                    <Text style={styles.partyCtaChipTx}>{t('home.buildPartyBadge')}</Text>
+                  </View>
+                </View>
+                <Text style={styles.partyCtaSub}>{t('home.buildPartySub')}</Text>
+              </View>
+              <ChevronRight size={18} color={COLORS.green} />
+            </Pressable>
           )}
 
           {/* ⚡ Express + 🌎 Otra ciudad — dos formas de empezar */}
@@ -2061,6 +2092,36 @@ const styles = StyleSheet.create({
   giftEntrySub:   { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, marginTop: 1, flexShrink: 1 },
   giftEntrySubRow:    { flexDirection: 'row', alignItems: 'center', gap: 5, marginTop: 1 },
   giftEntryGiftEmoji: { fontSize: 14 },
+
+  // ── ✨ Arma mi fiesta — entrada principal ──
+  // Mismos tokens que las tarjetas de acción de abajo (card, RADIUS.lg,
+  // border, H_PAD) pero en banda horizontal y con el acento verde de la app,
+  // para que lea como función destacada sin inventar otro sistema visual.
+  // Sin minHeight: lo define el contenido, así escala con Dynamic Type.
+  partyCta: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    marginHorizontal: H_PAD, marginBottom: 14,
+    backgroundColor: 'rgba(0,230,118,0.07)', borderRadius: RADIUS.lg,
+    borderWidth: 1.2, borderColor: 'rgba(0,230,118,0.45)',
+    paddingHorizontal: 14, paddingVertical: 13,
+  },
+  partyCtaIcon: {
+    width: 40, height: 40, borderRadius: RADIUS.md,
+    backgroundColor: COLORS.greenMuted,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  partyCtaBody: { flex: 1 },
+  partyCtaTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
+  partyCtaTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text },
+  partyCtaChip: {
+    backgroundColor: COLORS.greenMuted, borderRadius: RADIUS.full,
+    paddingHorizontal: 7, paddingVertical: 2,
+  },
+  partyCtaChipTx: { fontFamily: FONTS.bodySemiBold, fontSize: 9, color: COLORS.green, letterSpacing: 1 },
+  partyCtaSub: {
+    fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2,
+    marginTop: 3, lineHeight: 15,
+  },
 
   // ── ⚡/🌎 Tarjetas de acción (Express + Otra ciudad) ──
   actionRow: { flexDirection: 'row', gap: 10, marginHorizontal: H_PAD, marginBottom: 14 },

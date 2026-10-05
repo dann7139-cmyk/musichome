@@ -272,7 +272,10 @@
     "noProvidersYetSub": "Let us know and we'll reach out as soon as one is available",
     "notifyMe": "Notify me",
     "interestSent": "Done, we'll notify you",
-    "interestErrorBody": "Couldn't send it, try again"
+    "interestErrorBody": "Couldn't send it, try again",
+    "buildPartyTitle": "Build my party",
+    "buildPartyBadge": "NEW",
+    "buildPartySub": "Tell us what you need and we help you build your event with real providers."
   },
   "booking": {
     "title": "Book",
@@ -356,7 +359,7 @@
     "arrives_at": "🕐 Arriving at {{time}}",
     "myEventTitle": "🎉 My event — {{date}}",
     "defaultProvider": "Provider",
-    "buildPartyTitle": "Build your party",
+    "buildPartyTitle": "Build my party",
     "buildPartyTextEmpty": "Create your event and add everything you need, all in one place.",
     "buildPartyText": "Create an event and add the services you need.",
     "addAnotherProvider": "Add another provider"
@@ -2446,6 +2449,19 @@
       "noSession": "Your session expired. Please sign in again.",
       "generic": "Please try again."
     }
+  },
+  "partyNeeds": {
+    "headerTitle": "What do you need for your party?",
+    "headerSubEmpty": "Pick one or more services",
+    "headerSubCount": "Selected: {{count}}",
+    "lead": "Mark everything you want for your event. You can pick several services, and later we show you which real providers are available for each one.",
+    "genreLabel": "Which type?",
+    "summaryTitle": "Your party so far",
+    "continue": "Continue",
+    "continueNote": "No quote is sent yet. In the next step you will see the provider proposal before deciding.",
+    "exploreAlone": "Explore on my own",
+    "nextStageTitle": "One step missing",
+    "nextStageBody": "We kept your selection of {{count}} service(s) on this screen. The provider proposal is not enabled yet; for now you can use \"Explore on my own\" to request quotes as usual."
   },
   "myEvent": {
     "headerTitle": "My event",

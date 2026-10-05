@@ -272,7 +272,10 @@
     "noProvidersYetSub": "Avísanos y te contactamos en cuanto tengamos uno disponible",
     "notifyMe": "Avísame",
     "interestSent": "Listo, te avisamos",
-    "interestErrorBody": "No se pudo enviar, intenta de nuevo"
+    "interestErrorBody": "No se pudo enviar, intenta de nuevo",
+    "buildPartyTitle": "Arma mi fiesta",
+    "buildPartyBadge": "NUEVO",
+    "buildPartySub": "Dinos qué necesitas y te ayudamos a armar tu evento con proveedores reales."
   },
   "booking": {
     "title": "Reservar",
@@ -356,7 +359,7 @@
     "arrives_at": "🕐 Llegan a las {{time}}",
     "myEventTitle": "🎉 Mi evento — {{date}}",
     "defaultProvider": "Proveedor",
-    "buildPartyTitle": "Arma tu fiesta",
+    "buildPartyTitle": "Arma mi fiesta",
     "buildPartyTextEmpty": "Crea tu evento y ve agregando todo lo que necesites, en un solo lugar.",
     "buildPartyText": "Crea un evento y agrega los servicios que necesites.",
     "addAnotherProvider": "Agregar otro proveedor"
@@ -2446,6 +2449,19 @@
       "noSession": "Tu sesión expiró. Vuelve a entrar.",
       "generic": "Intenta de nuevo."
     }
+  },
+  "partyNeeds": {
+    "headerTitle": "¿Qué necesitas para tu fiesta?",
+    "headerSubEmpty": "Elige uno o más servicios",
+    "headerSubCount": "Seleccionados: {{count}}",
+    "lead": "Marca todo lo que quieras para tu evento. Puedes elegir varios servicios, y más adelante te mostramos qué proveedores reales hay para cada uno.",
+    "genreLabel": "¿De qué tipo?",
+    "summaryTitle": "Tu fiesta hasta ahora",
+    "continue": "Continuar",
+    "continueNote": "Todavía no se envía ninguna cotización. En el siguiente paso verás la propuesta de proveedores antes de decidir.",
+    "exploreAlone": "Explorar por mi cuenta",
+    "nextStageTitle": "Falta el último paso",
+    "nextStageBody": "Guardamos tu selección de {{count}} servicio(s) en esta pantalla. La propuesta de proveedores todavía no está activada; por ahora puedes usar «Explorar por mi cuenta» para cotizar como siempre."
   },
   "myEvent": {
     "headerTitle": "Mi evento",

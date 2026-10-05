@@ -135,9 +135,12 @@ export default function PartyBuilderScreen({ navigation }: any) {
       return;
     }
 
-    // Al hub de servicios YA EXISTENTE, con el contexto del evento. De aquí en
-    // adelante el event_id viaja por la cadena que ya funcionaba desde sql/585.
-    navigation.replace('EventCategoryPicker', {
+    // A "¿Qué necesitas para tu fiesta?" (2026-10-05): esta pantalla se queda
+    // dedicada a los datos básicos del evento y la selección de servicios vive
+    // en PartyNeeds. El hub tradicional (EventCategoryPicker) sigue disponible
+    // desde ahí con "Explorar por mi cuenta", y recibe exactamente los mismos
+    // tres parámetros, así la cadena de sql/585 no pierde su contexto.
+    navigation.replace('PartyNeeds', {
       eventId:      data.event_id,
       eventDate:    eventDate,
       eventAddress: address.trim(),
