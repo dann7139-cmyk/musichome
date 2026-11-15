@@ -212,6 +212,58 @@ export const EQUIPMENT_CATEGORIES = new Set<string>(['grupo', 'solista', 'dj', '
 // solo se les pregunta/declara sonido, no el resto del equipo.
 export const SOUND_ONLY_CATEGORIES = new Set<string>(['comediante', 'mc']);
 
+// Categorías que se PRESENTAN: ocupan un escenario o un espacio durante una
+// actuación con hora de inicio y duración, y por eso necesitan que el cliente
+// vea su montaje y desmontaje (si no los ve, cree que el hueco que deja entre
+// dos grupos es mayor de lo que es).
+//
+// Es EQUIPMENT_CATEGORIES + SOUND_ONLY_CATEGORIES menos 'luzSonido':
+//   · 'luzSonido' queda FUERA a propósito. También ocupa el escenario y es el
+//     que más tarda en montar, pero su horario no es una presentación: es una
+//     VENTANA que tiene que cubrir a la música a la que sirve, con pruebas de
+//     sonido y cambios entre grupos. Modelar eso es otra etapa; meterlo aquí
+//     ahora le pondría la etiqueta "presentación", que es falsa.
+//   · comida, renta, terraza y fotografos tampoco: son ventanas de servicio y
+//     pueden coincidir con la música sin que eso sea un conflicto.
+//
+// NO se usa para validar ni para bloquear nada: hoy solo decide qué desglose
+// de horario se le muestra al cliente.
+export const STAGE_PERFORMANCE_CATEGORIES = new Set<string>([
+  'grupo', 'solista', 'dj', 'espectaculo', 'comediante', 'mc',
+]);
+
+/** true si esta categoría se presenta en un escenario (ver el conjunto arriba). */
+export function isStagePerformanceCategory(categoryKey: string | null | undefined): boolean {
+  return !!categoryKey && STAGE_PERFORMANCE_CATEGORIES.has(categoryKey);
+}
+
+// Categorías que PUEDEN tocar por tandas, con descansos entre ellas: son las
+// únicas a las que tiene sentido explicarle al cliente "tanto de música y
+// tanto de descanso" (`break_type` A/B/D y `generateBreakSchedule`).
+//
+// Es EQUIPMENT_CATEGORIES menos 'luzSonido': un equipo de sonido no descansa,
+// está encendido toda la ventana que cubre.
+//
+// Quedan FUERA, y cada uno por su razón:
+//   · 'luzSonido'  → es equipo, no actuación.
+//   · 'comediante' y 'mc' → están en NON_MUSICIAN_GENRES: `sql/622` dice que
+//     trabajan CORRIDO todo el evento, no por tandas. Ocupan escenario (sí
+//     entran en STAGE_PERFORMANCE_CATEGORIES) pero no descansan por tandas:
+//     son dos ejes distintos y hay que no confundirlos.
+//   · comida, renta, fotografos, terraza → ventanas de servicio continuo.
+//
+// `break_type` llega hoy en 'A' por DEFAULT de la columna a TODAS las
+// categorías, así que este conjunto es lo que impide explicarle tandas de
+// músico a una taquiza. No valida ni bloquea: solo decide qué se explica.
+export const BREAK_CAPABLE_CATEGORIES = new Set<string>([
+  'grupo', 'solista', 'dj', 'espectaculo',
+]);
+
+/** true si a esta categoría le aplican los descansos por tandas. */
+export function categoryCanHaveBreaks(categoryKey: string | null | undefined): boolean {
+  return !!categoryKey && BREAK_CAPABLE_CATEGORIES.has(categoryKey);
+}
+
 // Comida/Renta cobran por CONTRATO, no por hora (petición real 2026-09-05:
 // "el proveedor de comida va por el contrato, ya sabe que se tardará mucho
 // o poco, ahí no es horas"). Al cliente no se le pregunta duración — se

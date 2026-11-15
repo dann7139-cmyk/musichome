@@ -357,3 +357,222 @@ export function generateBreakSchedule(
 
   return segments;
 }
+
+/**
+ * Cuánta MÚSICA, cuánto DESCANSO y cuánto reloj suma un contrato.
+ *
+ * ── POR QUÉ EXISTE ────────────────────────────────────────────────────────
+ * Son tres números distintos y es facilísimo equivocarse al calcularlos a
+ * mano. Pasó de verdad: el texto de `BREAK_OPTIONS` en EventTimerScreen usa
+ * `60h − 15(h−1)` para la música del tipo A, que da 15 min MÁS de los que el
+ * grupo toca en realidad (para 3 h dice 2 h 30 cuando son 2 h 15).
+ *
+ * Por eso esto NO recalcula nada: SUMA los segmentos que produce
+ * `generateBreakSchedule`, que es la misma distribución que el servidor
+ * genera con `event_break_boundaries` (verificado segmento a segmento). Un
+ * texto que use esta función no puede contradecir al motor.
+ *
+ * La fecha de inicio da igual para las duraciones, así que se usa una fija.
+ *
+ * Tipo A, 3 h contratadas → música 135, descanso 30 (2 pausas), total 165.
+ * Tipo B, 3 h contratadas → música 165, descanso 15 (1 pausa),  total 180.
+ * Tipo D, 3 h contratadas → música 180, descanso 0,              total 180.
+ */
+export interface ResumenDescansos {
+  /** Minutos que el grupo realmente toca. */
+  musicaMin: number;
+  /** Minutos de descanso sumados. */
+  descansoMin: number;
+  /** Cuántas pausas son. */
+  numDescansos: number;
+  /** Minutos de reloj, de la primera nota a la última. */
+  totalMin: number;
+}
+
+export function resumirDescansos(
+  contractHours: number,
+  breakType: string,
+  extraHours: number = 0,
+): ResumenDescansos | null {
+  if (!Number.isFinite(contractHours) || contractHours <= 0) return null;
+
+  const segs = generateBreakSchedule(
+    new Date(2000, 0, 1, 12, 0, 0), // fecha irrelevante: solo se miden duraciones
+    contractHours,
+    breakType,
+    extraHours,
+  );
+  if (segs.length === 0) return null;
+
+  let musicaMin = 0;
+  let descansoMin = 0;
+  let numDescansos = 0;
+  for (const sg of segs) {
+    const dur = sg.toMin - sg.fromMin;
+    if (sg.type === 'break') {
+      descansoMin += dur;
+      numDescansos += 1;
+    } else {
+      musicaMin += dur;
+    }
+  }
+
+  return {
+    musicaMin,
+    descansoMin,
+    numDescansos,
+    totalMin: segs[segs.length - 1].toMin,
+  };
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// PISO POR HORA — "quiero ganar aunque sea $250 por hora libres"
+// ─────────────────────────────────────────────────────────────────────────────
+//
+// Petición real (2026-09-24): "Yo quiero ganar aunque sea $250 por hora libres.
+// O sea, si contraté tres horas, pues ya la aplicación que lo calcule... Lo de
+// Stripe también. Para que a mí me queden libres."
+//
+// QUÉ RESUELVE: el markup del 20% se queda corto en eventos baratos. En una
+// tocada de $3,000 por 3 horas, el 20% son $600 brutos — pero después de que
+// Stripe se lleva lo suyo quedan ~$446, o sea ~$149 por hora. El señor que
+// consigue tocadas en su colonia se lleva $200/hora en efectivo, sin pagar
+// terminal. O sea que hoy Daricefy gana MENOS que él haciendo mucho más.
+//
+// CÓMO FUNCIONA: la comisión es el MAYOR de dos cosas
+//   1. el 20% de siempre (no cambia nada para eventos de precio normal), o
+//   2. lo que haga falta cobrar para que, YA DESCONTADO STRIPE, queden
+//      $250 limpios por cada hora contratada.
+//
+// El punto donde se cruzan (3 horas) es ~$5,027 de precio del grupo: arriba de
+// eso manda el 20% y esto no toca nada; abajo, entra el piso. Los grupos reales
+// de hoy ($9,000–$15,000) no se ven afectados en absoluto.
+//
+// EL PISO NO APLICA A: horas extra, paquetes, ni nada que se invierta después
+// con `/1.20` (admin_propose_extra_hours, ExtraHoursScreen, etc.). Un MAX() no
+// se puede invertir dividiendo, así que esos caminos siguen en 20% puro — por
+// eso `calcClientPrice()` se queda exactamente como estaba y esto es una
+// función aparte que hay que pedir a propósito.
+
+/** Costo real de Stripe. NO es estimado: verificado contra el estado de cuenta
+ *  del usuario — un cargo de MXN 30.00 pago MXN 4.73 de comision, y
+ *  (30 x 0.036 + 3) x 1.16 = 4.7328. */
+export const STRIPE_COST: Record<string, { pct: number; fixed: number; tax: number }> = {
+  MXN: { pct: 0.036, fixed: 3,    tax: 0.16 },
+  USD: { pct: 0.029, fixed: 0.30, tax: 0    },
+  CAD: { pct: 0.029, fixed: 0.30, tax: 0    },
+};
+
+export interface PricingConfig {
+  stripePct: number;
+  stripeFixed: number;
+  stripeTax: number;
+  hourlyFloorNet: number;  // lo que debe quedar LIMPIO por hora contratada
+  markupRate: number;      // el markup de siempre
+  maxMarkupRate: number;   // techo: lo maximo que el cliente ve encima
+}
+
+// Estos son los valores vivos, pero la fuente de verdad es la tabla
+// `pricing_config` de la BD (sql/683) — la app la lee con usePricingConfig().
+export const PRICING_DEFAULTS: Record<string, PricingConfig> = {
+  MXN: { stripePct: 0.036, stripeFixed: 3,    stripeTax: 0.16, hourlyFloorNet: 250, markupRate: 0.20, maxMarkupRate: 0.35 },
+  USD: { stripePct: 0.029, stripeFixed: 0.30, stripeTax: 0,    hourlyFloorNet: 0,   markupRate: 0.20, maxMarkupRate: 0.35 },
+  CAD: { stripePct: 0.029, stripeFixed: 0.30, stripeTax: 0,    hourlyFloorNet: 0,   markupRate: 0.20, maxMarkupRate: 0.35 },
+};
+
+/**
+ * Config de respaldo = EL COMPORTAMIENTO DE HOY (20% plano, sin piso).
+ *
+ * Es a proposito y es lo que hace seguro este cambio: el grupo escribe
+ * quotes.total_amount directo desde JS, sin pasar por el servidor. Si la app
+ * se recargara ANTES de correr sql/683, con el piso en duro cotizaria distinto
+ * que el concierge — dos precios para lo mismo. Con este respaldo, mientras la
+ * tabla `pricing_config` no exista la app cobra exactamente como siempre, y el
+ * piso se enciende solo cuando el SQL ya esta puesto. No importa el orden.
+ */
+export const PRICING_FALLBACK: PricingConfig = {
+  stripePct: 0.036, stripeFixed: 3, stripeTax: 0.16,
+  hourlyFloorNet: 0, markupRate: 0.20, maxMarkupRate: 0.35,
+};
+
+/**
+ * Redondea a 2 decimales IGUAL que ROUND(numeric, 2) de Postgres.
+ *
+ * `Math.round(n * 100) / 100` NO sirve aqui: en coma flotante
+ * 619.425 * 100 = 61942.499999999993, asi que redondea a 619.42 mientras
+ * Postgres —que usa decimal exacto— da 619.43. Salio en la prueba real contra
+ * la base: 232 de 234 casos coincidian y 2 diferian por un centavo.
+ * `toPrecision(15)` quita el ruido del flotante antes de redondear.
+ */
+export function round2(n: number): number {
+  if (!Number.isFinite(n)) return n;
+  const signo = n < 0 ? -1 : 1;
+  return signo * Math.round(Number((Math.abs(n) * 100).toPrecision(15))) / 100;
+}
+
+/** Lo que Stripe cobra por mover `total`. */
+export function stripeCost(total: number, cfg: PricingConfig = PRICING_FALLBACK): number {
+  return (total * cfg.stripePct + cfg.stripeFixed) * (1 + cfg.stripeTax);
+}
+
+export interface QuotePricing {
+  groupNet: number;       // lo que recibe el grupo — nunca cambia
+  commission: number;     // lo que se le carga encima al cliente
+  clientTotal: number;    // lo que paga el cliente
+  stripeFee: number;      // lo que se lleva Stripe del total
+  netToPlatform: number;  // lo que le queda LIMPIO a Daricefy
+  netPerHour: number;     // ...dividido entre las horas contratadas
+  floorApplied: boolean;  // true = mando el piso, false = mando el markup
+  cappedByMax: boolean;   // true = el techo recorto el piso
+  effectiveRate: number;  // comision / groupNet
+}
+
+/**
+ * Precio al cliente con el piso por hora aplicado.
+ *
+ * @param groupNet  lo que pide el grupo (base + traslado), su ganancia integra
+ * @param hours     horas contratadas — el piso es por hora
+ * @param cfg       config de la BD; sin ella se comporta como hoy (20% plano)
+ */
+export function calcQuotePricing(
+  groupNet: number,
+  hours: number,
+  cfg: PricingConfig = PRICING_FALLBACK,
+): QuotePricing {
+  const hrs = hours > 0 ? hours : 1;
+  const r2  = round2;
+
+  // fee(T) = k*T + f, donde T = groupNet + comision
+  const k = cfg.stripePct   * (1 + cfg.stripeTax);
+  const f = cfg.stripeFixed * (1 + cfg.stripeTax);
+
+  const c20 = r2(groupNet * cfg.markupRate);
+
+  // Comision minima para que queden `piso x horas` limpios:
+  //   neto = C - k*(groupNet + C) - f  =>  C = (objetivo + k*groupNet + f) / (1 - k)
+  const objetivo = cfg.hourlyFloorNet * hrs;
+  const cPiso    = objetivo > 0 ? r2((objetivo + k * groupNet + f) / (1 - k)) : 0;
+
+  // El piso sube la comision, pero el techo manda. El markup de siempre
+  // siempre cabe bajo el techo, asi que esto jamas puede dejar la comision por
+  // debajo de lo que se cobra hoy.
+  const techo      = r2(groupNet * cfg.maxMarkupRate);
+  const deseada    = Math.max(c20, cPiso);
+  const commission = Math.min(deseada, Math.max(techo, c20));
+
+  const clientTotal = r2(groupNet + commission);
+  const stripeFee   = r2(stripeCost(clientTotal, cfg));
+  const net         = r2(commission - stripeFee);
+
+  return {
+    groupNet,
+    commission,
+    clientTotal,
+    stripeFee,
+    netToPlatform: net,
+    netPerHour:    r2(net / hrs),
+    floorApplied:  commission > c20,
+    cappedByMax:   deseada > commission,
+    effectiveRate: groupNet > 0 ? commission / groupNet : 0,
+  };
+}
