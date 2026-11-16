@@ -3,10 +3,10 @@
   "main": "index.js",
   "version": "1.0.0",
   "scripts": {
-    "start": "expo start --go",
+    "start": "expo start --dev-client",
     "reset-project": "node ./scripts/reset-project.js",
-    "android": "expo start --go --android",
-    "ios": "expo start --go --ios",
+    "android": "expo start --dev-client --android",
+    "ios": "expo start --dev-client --ios",
     "web": "expo start --web",
     "lint": "expo lint"
   },
