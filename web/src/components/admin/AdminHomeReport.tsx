@@ -235,7 +235,20 @@ export default function AdminHomeReport({ onNavigateTab }: { onNavigateTab: (tab
               key={a.key}
               onClick={() => {
                 if (a.nav === "soon") { window.alert(`"${a.label}" todavía no tiene su propia vista en la web — por ahora, usa la app.`); return; }
-                if (a.nav === "self") return; // Disputas ya se ve abajo en este mismo Resumen
+                if (a.nav === "self") {
+                  // Hallazgo real (2026-09-23, "que funcione cada botón"): antes
+                  // este click no hacía nada — Disputas se ve más abajo en este
+                  // mismo Resumen, pero nunca se llevaba ahí a la vista.
+                  // El contenedor #disputas-section se renderiza SIEMPRE (solo su
+                  // contenido es condicional), así que getElementById nunca
+                  // devuelve null: el estado vacío se decide por las colecciones.
+                  if (openDisputes.length === 0 && pendingVerif.length === 0) {
+                    window.alert("No hay disputas abiertas ni verificaciones pendientes ahorita.");
+                    return;
+                  }
+                  document.getElementById("disputas-section")?.scrollIntoView({ behavior: "smooth", block: "start" });
+                  return;
+                }
                 onNavigateTab(a.nav);
               }}
               className="flex flex-col items-center gap-2 rounded-2xl border border-brand-border bg-brand-card p-4 text-center transition-colors hover:border-brand-green/40"
@@ -322,7 +335,7 @@ export default function AdminHomeReport({ onNavigateTab }: { onNavigateTab: (tab
       )}
 
       {/* ── DISPUTAS / VERIFICACIONES ─────────────────────────────────── */}
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div id="disputas-section" className="grid gap-4 lg:grid-cols-2">
         {openDisputes.length > 0 && (
           <EventListCard title="Disputas abiertas" items={openDisputes.map((d: any) => ({ title: d.reservation?.group?.name ?? "Grupo", sub: d.reason ?? "" }))} />
         )}
