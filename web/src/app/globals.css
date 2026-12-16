@@ -4,15 +4,45 @@
 @tailwind components;
 @tailwind utilities;
 
+/* Canales RGB sueltos, NO hex: tailwind.config.js los compone con
+   `rgb(var(--x) / <alpha-value>)`, que es lo único que permite a Tailwind
+   3.4 resolver los modificadores de opacidad (bg-brand-green/10, etc.).
+   Con el hex directo esas 97 clases no generaban ninguna regla CSS.
+   Los colores son exactamente los mismos de siempre. */
 :root {
-  --bg:     #040404;
-  --card:   #0e0e0e;
-  --card2:  #151515;
-  --border: #1f1f1f;
-  --green:  #00E676;
-  --green2: #00C853;
-  --muted:  #6b6b6b;
-  --text:   #e5e5e5;
+  --bg:     4 4 4;          /* #040404 */
+  --card:   14 14 14;       /* #0e0e0e */
+  --card2:  21 21 21;       /* #151515 */
+  --border: 31 31 31;       /* #1f1f1f */
+  --green:  0 230 118;      /* #00E676 */
+  --green2: 0 200 83;       /* #00C853 */
+  --muted:  107 107 107;    /* #6b6b6b */
+  --text:   229 229 229;    /* #e5e5e5 */
+}
+
+/* Modo día del panel de admin (2026-09-23) — SOLO se activa dentro del
+   contenedor que lleva data-theme="light" (page.tsx del dashboard admin),
+   nunca en <html>, para no afectar el sitio público (marketing/login/
+   cliente) que nunca pidió esto. Un selector de atributo funciona sin
+   importar en qué nivel del DOM viva. */
+[data-theme="light"] {
+  --bg:     246 246 248;    /* #f6f6f8 */
+  --card:   255 255 255;    /* #ffffff */
+  --card2:  238 240 242;    /* #eef0f2 */
+  --border: 224 225 230;    /* #e0e1e6 */
+  --green:  0 181 89;       /* #00b559 */
+  --green2: 0 156 76;       /* #009c4c */
+  --muted:  91 93 102;      /* #5b5d66 */
+  --text:   16 17 20;       /* #101114 */
+}
+
+/* Muchísimo texto del panel usa la utilidad `text-white` de Tailwind
+   (pensada para el fondo oscuro de siempre) — en modo día esas tarjetas
+   se vuelven blancas/claras, así que ese texto se volvería invisible.
+   Se sobreescribe SOLO dentro de data-theme="light" para que se vea negro
+   ahí, sin tocar el resto del sitio (que sigue con blanco real). */
+[data-theme="light"] .text-white {
+  color: rgb(var(--text));
 }
 
 * { box-sizing: border-box; padding: 0; margin: 0; }
@@ -20,18 +50,19 @@
 html, body {
   max-width: 100vw;
   overflow-x: hidden;
-  background: var(--bg);
-  color: var(--text);
+  background: rgb(var(--bg));
+  color: rgb(var(--text));
   font-family: "Inter", system-ui, sans-serif;
   -webkit-font-smoothing: antialiased;
 }
 
 ::-webkit-scrollbar { width: 6px; }
-::-webkit-scrollbar-track { background: var(--bg); }
-::-webkit-scrollbar-thumb { background: #2a2a2a; border-radius: 3px; }
-::-webkit-scrollbar-thumb:hover { background: #3a3a3a; }
-:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
-::selection { background: rgba(0,230,118,0.2); color: #fff; }
+::-webkit-scrollbar-track { background: rgb(var(--bg)); }
+::-webkit-scrollbar-thumb { background: var(--scroll-thumb, #2a2a2a); border-radius: 3px; }
+::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover, #3a3a3a); }
+:focus-visible { outline: 2px solid rgb(var(--green)); outline-offset: 2px; }
+::selection { background: rgba(0,230,118,0.2); color: var(--selection-text, #fff); }
+[data-theme="light"] { --scroll-thumb: #c7c8ce; --scroll-thumb-hover: #adaeb6; --selection-text: #0a0a0a; }
 
 /* ── Rising beam animation ──────────────────────────────────────────────── */
 @keyframes beamRise {
