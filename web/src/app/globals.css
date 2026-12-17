@@ -20,12 +20,17 @@
   --text:   229 229 229;    /* #e5e5e5 */
 }
 
-/* Modo día del panel de admin (2026-09-23) — SOLO se activa dentro del
-   contenedor que lleva data-theme="light" (page.tsx del dashboard admin),
-   nunca en <html>, para no afectar el sitio público (marketing/login/
-   cliente) que nunca pidió esto. Un selector de atributo funciona sin
-   importar en qué nivel del DOM viva. */
-[data-theme="light"] {
+/* Modo día del panel de admin — SOLO dentro del subárbol que lleva la
+   clase .admin-theme-root (el dashboard admin), y solo cuando <html>
+   tiene data-admin-theme="light". El sitio público (marketing/login/
+   cliente) nunca se ve afectado.
+
+   El interruptor vive en <html> y NO en el propio panel a propósito: un
+   script de pre-pintado (layout.tsx) lo coloca antes del primer pintado,
+   así el panel nace ya en claro y no hay destello oscuro→claro. La clase
+   .admin-theme-root es fija en el marcado, idéntica en servidor y
+   cliente, de modo que no introduce discordancia de hidratación. */
+html[data-admin-theme="light"] .admin-theme-root {
   --bg:     246 246 248;    /* #f6f6f8 */
   --card:   255 255 255;    /* #ffffff */
   --card2:  238 240 242;    /* #eef0f2 */
@@ -34,15 +39,36 @@
   --green2: 0 156 76;       /* #009c4c */
   --muted:  91 93 102;      /* #5b5d66 */
   --text:   16 17 20;       /* #101114 */
+
+  /* Verde SOLO para texto. El --green de arriba (#00b559) se queda para
+     fondos, bordes y sombras, que con 3:1 cumplen de sobra; pero como
+     TEXTO sobre fondo claro da 2.71 — y dentro de una píldora
+     `bg-brand-green/10` baja hasta 1.96, muy por debajo del 4.5 que WCAG
+     AA exige para texto normal. #05683A da 5.00 en el peor caso medido. */
+  --green-ink: 5 104 58;    /* #05683A */
+
+  --selection-text: #0a0a0a;
 }
 
 /* Muchísimo texto del panel usa la utilidad `text-white` de Tailwind
    (pensada para el fondo oscuro de siempre) — en modo día esas tarjetas
    se vuelven blancas/claras, así que ese texto se volvería invisible.
-   Se sobreescribe SOLO dentro de data-theme="light" para que se vea negro
+   Se sobreescribe SOLO dentro del panel en claro para que se vea negro
    ahí, sin tocar el resto del sitio (que sigue con blanco real). */
-[data-theme="light"] .text-white {
+html[data-admin-theme="light"] .admin-theme-root .text-white {
   color: rgb(var(--text));
+}
+
+/* Mismo mecanismo para el verde como TEXTO: así los 61 usos de
+   `text-brand-green` del panel no hay que tocarlos uno por uno, y los
+   fondos/bordes verdes siguen con su color de siempre. Se incluyen las
+   variantes hover/group-hover porque Tailwind las emite como clases
+   distintas (`.hover\:text-brand-green:hover`) que el selector de arriba
+   no alcanzaría. */
+html[data-admin-theme="light"] .admin-theme-root .text-brand-green,
+html[data-admin-theme="light"] .admin-theme-root .hover\:text-brand-green:hover,
+html[data-admin-theme="light"] .admin-theme-root .group:hover .group-hover\:text-brand-green {
+  color: rgb(var(--green-ink));
 }
 
 * { box-sizing: border-box; padding: 0; margin: 0; }
@@ -62,7 +88,17 @@ html, body {
 ::-webkit-scrollbar-thumb:hover { background: var(--scroll-thumb-hover, #3a3a3a); }
 :focus-visible { outline: 2px solid rgb(var(--green)); outline-offset: 2px; }
 ::selection { background: rgba(0,230,118,0.2); color: var(--selection-text, #fff); }
-[data-theme="light"] { --scroll-thumb: #c7c8ce; --scroll-thumb-hover: #adaeb6; --selection-text: #0a0a0a; }
+
+/* La barra de desplazamiento del documento y el fondo del <body> viven
+   FUERA del subárbol del panel: se pintan desde <html>, así que no pueden
+   heredar las variables de .admin-theme-root. Se anclan aquí, en el mismo
+   atributo de <html> que activa el modo día. */
+html[data-admin-theme="light"] {
+  --body-bg:            #f6f6f8;
+  --scroll-thumb:       #c7c8ce;
+  --scroll-thumb-hover: #adaeb6;
+}
+html[data-admin-theme="light"] ::-webkit-scrollbar-track { background: #f6f6f8; }
 
 /* ── Rising beam animation ──────────────────────────────────────────────── */
 @keyframes beamRise {
