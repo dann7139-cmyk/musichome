@@ -15,6 +15,7 @@ import TalentsManager from "@/components/admin/TalentsManager";
 import FinancesManager from "@/components/admin/FinancesManager";
 import ReportsManager from "@/components/admin/ReportsManager";
 import AdminStatsPanel from "@/components/admin/AdminStatsPanel";
+import ThemeToggle from "@/components/admin/ThemeToggle";
 
 // Leaflet map: carga dinámica (no SSR) para evitar errores de window
 import dynamic2 from "next/dynamic";
@@ -136,6 +137,68 @@ function AdminDashboardInner() {
   const [expandedStatCats,   setExpandedStatCats]   = useState<Set<string>>(new Set());
 
   // ── Sync tab → URL ────────────────────────────────────────────────────────
+  // Modo día/noche — petición real 2026-09-23: "ponle un botón por si
+  // quiero cambiar a día... ahora se ve oscuro, pero si lo cambio a día
+  // será blanco, nomás que las letras cambien a negras". Todo el panel ya
+  // usa colores `brand-*` que leen variables CSS; la clase
+  // .admin-theme-root (abajo) acota el cambio a este árbol y no toca el
+  // sitio público (marketing/login/cliente).
+  //
+  // El interruptor real es el atributo data-admin-theme de <html>, que un
+  // script de pre-pintado (layout.tsx) coloca ANTES del primer pintado —
+  // por eso el panel nace ya en claro en vez de parpadear al hidratar.
+  // Aquí solo se refleja ese estado para dibujar el botón.
+  const [theme, setTheme] = useState<"dark" | "light">("dark");
+
+  const applyTheme = useCallback((next: "dark" | "light") => {
+    setTheme(next);
+    if (next === "light") document.documentElement.setAttribute("data-admin-theme", "light");
+    else                  document.documentElement.removeAttribute("data-admin-theme");
+  }, []);
+
+  useEffect(() => {
+    // Fuente de verdad al montar: localStorage, no el atributo del DOM.
+    //
+    // En la PRIMERA carga el script de pre-pintado ya dejó el atributo
+    // puesto y esto solo lo confirma. Pero al volver al panel por
+    // navegación interna de Next el script NO se reejecuta, y además el
+    // cleanup de abajo retiró el atributo al salir — leer el DOM daría
+    // "dark" y se perdería la preferencia. Leerla de localStorage cubre
+    // los dos caminos.
+    //
+    // Va dentro de useEffect, después de hidratar, así que el primer
+    // render del cliente sigue coincidiendo con el del servidor: no
+    // introduce discordancia de hidratación.
+    let guardado: "dark" | "light" = "dark";
+    try {
+      guardado = window.localStorage.getItem("daricefy-admin-theme") === "light" ? "light" : "dark";
+    } catch { /* almacenamiento bloqueado → se queda en oscuro */ }
+    applyTheme(guardado);
+
+    // Si se cambia el tema en otra pestaña, esta se entera.
+    const onStorage = (e: StorageEvent) => {
+      if (e.key !== "daricefy-admin-theme") return;
+      applyTheme(e.newValue === "light" ? "light" : "dark");
+    };
+    window.addEventListener("storage", onStorage);
+
+    // El atributo vive en <html>, así que sobreviviría a una navegación
+    // cliente fuera del panel y dejaría el sitio público en claro. Se
+    // retira al desmontar.
+    return () => {
+      window.removeEventListener("storage", onStorage);
+      document.documentElement.removeAttribute("data-admin-theme");
+    };
+  }, [applyTheme]);
+
+  const toggleTheme = () => {
+    const next = theme === "dark" ? "light" : "dark";
+    applyTheme(next);
+    // Puede lanzar si el navegador bloquea el almacenamiento del sitio;
+    // el tema igual se aplica, solo no se recuerda.
+    try { window.localStorage.setItem("daricefy-admin-theme", next); } catch { /* sin persistencia */ }
+  };
+
   const changeTab = useCallback((newTab: Tab) => {
     setTab(newTab);
     setTabMenuOpen(false);
@@ -365,7 +428,7 @@ function AdminDashboardInner() {
 
   if (!authorized || loading) {
     return (
-      <div className="min-h-screen bg-brand-bg">
+      <div className="min-h-screen bg-brand-bg admin-theme-root">
         <Navbar />
         <div className="flex min-h-[60vh] flex-col items-center justify-center gap-3">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-brand-border border-t-brand-green" />
@@ -382,17 +445,20 @@ function AdminDashboardInner() {
   // cotizaciones de conserjería, solicitudes, visa — todo dentro del panel).
   if (myProfile?.role === "admin_ops") {
     return (
-      <div className="min-h-screen bg-brand-bg">
+      <div className="min-h-screen bg-brand-bg admin-theme-root">
         <Navbar />
         <main className="mx-auto max-w-7xl px-4 pb-20 pt-24 sm:px-6 lg:px-8">
-          <div className="mb-6">
-            <h1 className="text-xl font-extrabold text-white sm:text-2xl">
-              Panel — {myProfile.admin_country_scope === "US" ? "Estados Unidos" : myProfile.admin_country_scope === "MX" ? "México" : myProfile.admin_country_scope}
-            </h1>
-            <p className="text-sm text-brand-muted">
-              Solo ves lo que corresponde a tu país
-              {myProfile.admin_can_manage_payouts === false ? " · sin acceso a dinero" : ""}
-            </p>
+          <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
+            <div>
+              <h1 className="text-xl font-extrabold text-white sm:text-2xl">
+                Panel — {myProfile.admin_country_scope === "US" ? "Estados Unidos" : myProfile.admin_country_scope === "MX" ? "México" : myProfile.admin_country_scope}
+              </h1>
+              <p className="text-sm text-brand-muted">
+                Solo ves lo que corresponde a tu país
+                {myProfile.admin_can_manage_payouts === false ? " · sin acceso a dinero" : ""}
+              </p>
+            </div>
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
           </div>
           <AdminOpsPanel profile={myProfile} />
         </main>
@@ -418,7 +484,7 @@ function AdminDashboardInner() {
   const currentTab = TABS.find(t => t.key === tab)!;
 
   return (
-    <div className="min-h-screen bg-brand-bg">
+    <div className="min-h-screen bg-brand-bg admin-theme-root">
       <Navbar />
       <main className="mx-auto max-w-7xl px-4 pb-20 pt-24 sm:px-6 lg:px-8">
 
@@ -430,9 +496,12 @@ function AdminDashboardInner() {
             </h1>
             <p className="text-sm text-brand-muted">DARICEFY · Admin</p>
           </div>
-          <span className="rounded-full bg-brand-green/15 px-3 py-1.5 text-xs font-semibold text-brand-green">
-            ● Sistema activo
-          </span>
+          <div className="flex items-center gap-2">
+            <span className="rounded-full bg-brand-green/15 px-3 py-1.5 text-xs font-semibold text-brand-green">
+              ● Sistema activo
+            </span>
+            <ThemeToggle theme={theme} onToggle={toggleTheme} />
+          </div>
         </div>
 
         {/* ── Errores de query visibles ────────────────────────────── */}
@@ -926,7 +995,7 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
 export default function AdminDashboard() {
   return (
     <Suspense fallback={
-      <div className="min-h-screen bg-brand-bg">
+      <div className="min-h-screen bg-brand-bg admin-theme-root">
         <Navbar />
         <div className="flex min-h-[60vh] items-center justify-center">
           <div className="h-10 w-10 animate-spin rounded-full border-2 border-brand-border border-t-brand-green" />
