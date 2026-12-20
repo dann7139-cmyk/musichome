@@ -8,7 +8,9 @@
     "android": "expo start --dev-client --android",
     "ios": "expo start --dev-client --ios",
     "web": "expo start --web",
-    "lint": "expo lint"
+    "lint": "expo lint",
+    "test:calendar": "node --experimental-strip-types --test scripts/adminCalendar.test.cjs",
+    "check:shared": "node web/scripts/sync-shared.mjs --check"
   },
   "dependencies": {
     "@expo-google-fonts/dancing-script": "^0.4.2",

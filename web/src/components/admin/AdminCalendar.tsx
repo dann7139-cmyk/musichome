@@ -2,10 +2,13 @@
 
 import { useCallback, useState } from "react";
 import { supabase } from "@/lib/supabase";
-import spanish from "../../../../src/i18n/locales/es.json";
-import english from "../../../../src/i18n/locales/en.json";
-import { civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, monthCells, providerLines, type CalendarEntry, type Translate } from "../../../../shared/adminCalendar";
-import { useAdminCalendar, useCalendarRead } from "../../../../shared/useAdminCalendar";
+// Copias generadas de los modulos que se comparten con la app movil. La fuente
+// canonica vive en la raiz del repositorio; aqui se importan desde dentro de
+// web/ porque el despliegue sube solo esta carpeta y un import hacia arriba
+// falla en Vercel. Ver web/scripts/sync-shared.mjs.
+import i18n from "@/shared/adminCalendarI18n.json";
+import { civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, monthCells, providerLines, type CalendarEntry, type Translate } from "@/shared/adminCalendar";
+import { useAdminCalendar, useCalendarRead } from "@/shared/useAdminCalendar";
 
 const panel = "rounded-2xl border border-brand-border bg-brand-card p-4 sm:p-5";
 const button = "min-h-11 rounded-xl border border-brand-border bg-brand-card2 px-3 py-2 text-sm font-semibold text-brand-text hover:border-brand-green";
@@ -59,7 +62,7 @@ function Detail({ item, tr, locale, close }: { item: CalendarEntry; tr: Translat
 export default function AdminCalendar() {
   const [language, setLanguage] = useState<"es" | "en">("es");
   const tr: Translate = (key, fallback) => {
-    let value: unknown = language === "en" ? english.adminCalendarScreen : spanish.adminCalendarScreen;
+    let value: unknown = language === "en" ? i18n.en : i18n.es;
     for (const part of key.split(".")) value = (value as Record<string, unknown> | undefined)?.[part];
     return typeof value === "string" ? value : fallback ?? key;
   };
