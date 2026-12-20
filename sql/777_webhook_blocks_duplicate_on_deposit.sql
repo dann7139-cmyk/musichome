@@ -1,0 +1,83 @@
+-- ═══════════════════════════════════════════════════════════════════════════
+-- sql/777 — EL WEBHOOK BLOQUEA UN COBRO DUPLICADO SOBRE UNA RESERVA CON ANTICIPO
+-- ═══════════════════════════════════════════════════════════════════════════
+--
+-- APLICADO EN PRODUCCION EL 2026-12-20.
+--   md5 previo : c32015cff0ec4d87db6326eed906f74b
+--   md5 nuevo  : 0dcdbfe1fc792645f95a6ec2accf95fc
+--
+-- ─────────────────────────────────────────────────────────────────────────────
+-- EL HUECO QUE CIERRA
+-- ─────────────────────────────────────────────────────────────────────────────
+--   confirm_reservation_payment_v2 tiene una cascada de decision. Su rama D4
+--   es la que detecta un COBRO DUPLICADO y lo bloquea:
+--
+--       -- D4. Reserva ya pagada con OTRO payment_id (cobro duplicado)
+--       ELSIF v_res.payment_status IN ('paid', 'fully_paid') THEN
+--          v_result := 'payment_blocked_refund_pending';
+--
+--   Esa lista NO incluia 'deposit_paid'. Y con sql/773 aplicado, 'deposit_paid'
+--   es un estado en el que SI hay dinero cobrado y SI se acredito al proveedor.
+--
+--   LA SECUENCIA QUE ROMPIA, y no es rebuscada:
+--     1. El cliente genera una referencia OXXO o SPEI para su reserva.
+--        Esas referencias siguen siendo pagables DURANTE DIAS.
+--     2. No la paga. En su lugar te transfiere el anticipo y tu lo apruebas.
+--        La reserva queda en 'deposit_paid', con el proveedor acreditado.
+--     3. Dias despues alguien paga esa referencia. Llega el webhook.
+--     4. D4 no reconocia 'deposit_paid', asi que la cascada seguia de largo y
+--        terminaba en _apply_confirmed_credit: ACREDITABA AL PROVEEDOR OTRA VEZ
+--        y marcaba la reserva como 'paid'.
+--
+--   Resultado: el proveedor cobraba casi el doble y el cliente pagaba dos veces,
+--   sin que nada lo marcara como anomalia.
+--
+-- ─────────────────────────────────────────────────────────────────────────────
+-- EL CAMBIO: TRES PALABRAS
+-- ─────────────────────────────────────────────────────────────────────────────
+--       ELSIF v_res.payment_status IN ('paid', 'fully_paid') THEN
+--   pasa a
+--       ELSIF v_res.payment_status IN ('paid', 'fully_paid', 'deposit_paid') THEN
+--
+--   Nada mas. Se aplico con `replace()` sobre el propio prosrc de la funcion y
+--   `EXECUTE format(%L)`, sin transcribir el cuerpo, y con el md5 anclado antes
+--   y verificado despues.
+--
+--   POR QUE ESA RAMA ES LA CORRECTA Y NO OTRA: esa rama hace
+--   `v_block_paysts := FALSE`, es decir NO sobrescribe payment_status. Asi el
+--   anticipo NO se pierde: la reserva se queda en 'deposit_paid' y el cobro
+--   duplicado entra en cola de reembolso integro al cliente, que es justo lo
+--   que debe pasar.
+--
+--   'deposit_pending' NO se agrega a proposito: ahi el cliente subio un
+--   comprobante pero nadie lo ha confirmado, no hay dinero acreditado, y pagar
+--   con tarjeta en ese momento es legitimo.
+--
+-- ─────────────────────────────────────────────────────────────────────────────
+-- PROBADO CONTRA PRODUCCION (en transaccion revertida)
+-- ─────────────────────────────────────────────────────────────────────────────
+--   Reserva en 'deposit_paid' con anticipo de 5,000 + una referencia OXXO
+--   'created' por el total. Llega el pago tardio:
+--     · resultado = payment_blocked_refund_pending
+--     · pending_balance del proveedor: SIN cambio (cero doble acreditacion)
+--     · cartera de Daricefy: SIN cambio
+--     · payment_status: sigue en 'deposit_paid' (el anticipo se conserva)
+--
+-- ─────────────────────────────────────────────────────────────────────────────
+-- VERIFICACION (solo lectura)
+-- ─────────────────────────────────────────────────────────────────────────────
+--   SELECT position('''paid'', ''fully_paid'', ''deposit_paid''' IN prosrc) > 0
+--     FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+--    WHERE n.nspname='public' AND p.proname='confirm_reservation_payment_v2';
+--   Esperado: true
+--
+-- ─────────────────────────────────────────────────────────────────────────────
+-- SI HAY QUE REVERTIRLO
+-- ─────────────────────────────────────────────────────────────────────────────
+--   Se hace al reves, con la misma tecnica:
+--       replace(prosrc, '''paid'', ''fully_paid'', ''deposit_paid''',
+--                       '''paid'', ''fully_paid''')
+--   anclando el md5 a 0dcdbfe1fc792645f95a6ec2accf95fc.
+--   NO SE RECOMIENDA mientras el flujo de anticipos este activo: revertirlo
+--   reabre la doble acreditacion descrita arriba.
+-- ═══════════════════════════════════════════════════════════════════════════
