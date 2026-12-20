@@ -2,6 +2,7 @@ import {
   AlertCircle,
   BarChart2,
   Bell,
+  CalendarDays,
   Briefcase,
   DollarSign,
   Map,
@@ -95,6 +96,11 @@ export default function AdminDashboardScreen({ navigation }: any) {
   const [topGroups,    setTopGroups]    = useState<{ name: string; count: number; revenue: number }[]>([]);
   const [liveEvents,   setLiveEvents]   = useState<any[]>([]);
   const [todayEvents,  setTodayEvents]  = useState<any[]>([]);
+  // Contrataciones de HOY que aún no tienen el pago confirmado. Estado propio y
+  // separado a propósito: una cotización aceptada NO es un evento pagado, y
+  // mezclarla en `todayEvents` haría que el badge de ese panel la rotulara
+  // «Confirmada» (su ternario solo distingue in_progress del resto).
+  const [todayPending, setTodayPending] = useState<any[]>([]);
   const [pendingVerif, setPendingVerif] = useState<any[]>([]);
   const [openDisputes,  setOpenDisputes]  = useState<any[]>([]);
   const [pendingMedia,  setPendingMedia]  = useState(0);
@@ -197,7 +203,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
       withdrawalsPending
     );
 
-    const [resAll, verData, todayData, disputeData, liveData, groupsData, clientsData, reqData] = await Promise.all([
+    const [resAll, verData, todayData, disputeData, liveData, groupsData, clientsData, reqData, todayPendingData] = await Promise.all([
       supabase.from('reservations').select('status, total_price, created_at, group_id, group:groups(name)'),
       supabase.from('verification_requests').select('id, group:groups(name)').eq('status', 'pending').limit(5),
       supabase.from('reservations').select('id, event_time, group:groups(name), client:profiles(full_name), status').eq('event_date', todayStr).in('status', ['confirmed', 'in_progress']).order('event_time'),
@@ -206,6 +212,17 @@ export default function AdminDashboardScreen({ navigation }: any) {
       supabase.from('groups').select('id', { count: 'exact', head: true }).eq('is_active', true),
       supabase.from('profiles').select('id', { count: 'exact', head: true }).eq('role', 'client'),
       supabase.from('event_requests').select('id', { count: 'exact', head: true }).eq('status', 'open'),
+      // Consulta INDEPENDIENTE: la de arriba (`todayData`) no se toca, así que
+      // el KPI «Eventos hoy» y su panel conservan exactamente su valor actual.
+      // `accepted` es el estado con el que nace toda reserva creada al aceptar
+      // una cotización (client_accept_quote, sql/757:243), y `pending_payment`
+      // el de las que esperan cobro: ambas son contrataciones reales de hoy que
+      // el administrador no veía en ninguna parte.
+      supabase.from('reservations')
+        .select('id, event_time, group:groups(name), client:profiles(full_name), status')
+        .eq('event_date', todayStr)
+        .in('status', ['accepted', 'pending_payment'])
+        .order('event_time'),
     ]);
 
     // 📊 Números de DINERO desde la FUENTE ÚNICA (sql/490) — mismas cifras
@@ -254,6 +271,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
     setTopGroups(top);
     setLiveEvents(liveData.data ?? []);
     setTodayEvents(todayData.data ?? []);
+    setTodayPending(todayPendingData.data ?? []);
     setPendingVerif(verData.data ?? []);
     setOpenDisputes(disputeData.data ?? []);
 
@@ -633,6 +651,10 @@ export default function AdminDashboardScreen({ navigation }: any) {
               <Pressable style={s.iconBtn} onPress={() => navigation.navigate('AdminTicketSearch')}>
                 <Text style={{ fontSize: 15 }}>📂</Text>
               </Pressable>
+              {/* 🗓 Calendario mensual de eventos (solo lectura) */}
+              <Pressable accessibilityRole="button" accessibilityLabel={t('adminCalendarScreen.headerTitle')} style={s.iconBtn} onPress={() => navigation.navigate('AdminCalendar')}>
+                <Text style={{ fontSize: 15 }}>🗓</Text>
+              </Pressable>
               <Pressable style={s.iconBtn} onPress={onRefresh}>
                 <RefreshCw size={16} color={COLORS.muted2} />
               </Pressable>
@@ -726,6 +748,13 @@ export default function AdminDashboardScreen({ navigation }: any) {
               <Text style={s.kpiLabel}>Eventos hoy</Text>
               <Text style={[s.kpiValue, { color: '#CE93D8' }]}>{todayEvents.length}</Text>
               <Text style={s.kpiSub}>{liveEvents.length} en curso ahora</Text>
+              {/* Línea secundaria: no altera el número principal, y solo
+                  aparece si de verdad hay contrataciones pendientes hoy. */}
+              {todayPending.length > 0 && (
+                <Text style={[s.kpiSub, { color: COLORS.orange }]}>
+                  +{todayPending.length} sin pago confirmado
+                </Text>
+              )}
             </LinearGradient>
           </View>
 
@@ -743,7 +772,12 @@ export default function AdminDashboardScreen({ navigation }: any) {
               <Text style={s.alertTitle}>⚠️ Requieren atención</Text>
               <View style={s.alertChips}>
                 {pendingTransfers > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminHome')}>
+                  // Bug real (2026-09-20): navegaba a 'AdminHome' — la MISMA
+                  // pantalla de tabs donde ya está este botón (Panel es un tab
+                  // de AdminHome), así que tocarlo no hacía nada visible. Las
+                  // 3 colas que arman este número (pagos, propinas, retiros)
+                  // viven en AdminFinancial (FinancialScreen.tsx).
+                  <Pressable style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial')}>
                     <Text style={[s.alertChipNum, { color: COLORS.green }]}>{pendingTransfers}</Text>
                     <Text style={s.alertChipLbl}>💸 Transferencias</Text>
                   </Pressable>
@@ -850,6 +884,32 @@ export default function AdminDashboardScreen({ navigation }: any) {
                     <Text style={s.eventSub}>{r.client?.full_name ?? '—'}{r.event_time ? ` · ${r.event_time}` : ''}</Text>
                   </View>
                   <Badge label={r.status === 'in_progress' ? 'En curso' : 'Confirmada'} variant={r.status === 'in_progress' ? 'blue' : 'green'} dot />
+                </View>
+              ))}
+            </View>
+          )}
+
+          {/* ── HOY · CONTRATACIONES SIN PAGO CONFIRMADO ──────────────────────
+              Panel independiente. Etiqueta honesta por estado: nunca dice
+              «Confirmada» sobre algo que no lo está. Solo se renderiza si hay
+              alguna, así que sin contrataciones pendientes el dashboard queda
+              idéntico a antes. */}
+          {todayPending.length > 0 && (
+            <View style={s.section}>
+              <View style={s.sectionHeader}>
+                <Text style={s.sectionTitle}>Hoy · contrataciones sin pago confirmado</Text>
+              </View>
+              {todayPending.map(r => (
+                <View key={r.id} style={[s.eventRow, { borderLeftColor: COLORS.orange }]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={s.eventGroup}>{r.group?.name ?? '—'}</Text>
+                    <Text style={s.eventSub}>{r.client?.full_name ?? '—'}{r.event_time ? ` · ${r.event_time}` : ''}</Text>
+                  </View>
+                  <Badge
+                    label={r.status === 'pending_payment' ? 'Pago pendiente' : 'Aceptada'}
+                    variant="orange"
+                    dot
+                  />
                 </View>
               ))}
             </View>
@@ -1244,6 +1304,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
               {([
                 { icon: Shield,    label: 'Verificaciones', colors: ['#0d2a5e','#061530'], ic: '#40C4FF',  screen: 'AdminVerifications' },
                 { icon: AlertCircle, label: 'Disputas',     colors: ['#3d0d0d','#200606'], ic: COLORS.red, screen: 'AdminDisputes' },
+                { icon: CalendarDays, label: t('adminCalendarScreen.headerTitle'), colors: ['#002213','#000f09'], ic: COLORS.green, screen: 'AdminCalendar' },
                 { icon: Users,     label: 'Proveedores',    colors: ['#3d2a00','#1a1200'], ic: COLORS.gold,   screen: 'AdminGroups' },
                 { icon: Briefcase, label: 'Talentos',       colors: ['#1a0d3d','#0d0617'], ic: '#CE93D8',     screen: 'Talentos'    },
                 { icon: BarChart2, label: 'Estadísticas',   colors: ['#1a0d2e','#0d0617'], ic: '#CE93D8',  screen: 'AdminStats' },
