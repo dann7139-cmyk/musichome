@@ -90,6 +90,10 @@ import PartyBuilderScreen from '../src/screens/client/PartyBuilderScreen';
 // "¿Qué necesitas para tu fiesta?" — paso 2 de Arma mi fiesta. Va en los
 // MISMOS 4 stacks que PartyBuilder porque es su destino directo.
 import PartyNeedsScreen from '../src/screens/client/PartyNeedsScreen';
+// "Tu propuesta" — paso 3 de Arma mi fiesta. Va en los MISMOS 4 stacks que
+// PartyNeeds porque es su destino directo; si faltara uno, ese rol crashearia
+// al tocar "Continuar".
+import PartyProposalScreen from '../src/screens/client/PartyProposalScreen';
 import MyEventScreen from '../src/screens/client/MyEventScreen';
 import ClientQuoteDetailScreen from '../src/screens/client/ClientQuoteDetailScreen';
 import QuotePaymentScreen from '../src/screens/client/QuotePaymentScreen';
@@ -163,6 +167,7 @@ import GiftRevealScreen from '../src/screens/shared/GiftRevealScreen';
 import AdminTicketSearchScreen from '../src/screens/admin/AdminTicketSearchScreen';
 import AdminEventDetailScreen from '../src/screens/admin/EventDetailScreen';
 import AdminEventsReviewScreen from '../src/screens/admin/EventsReviewScreen';
+import AdminCalendarScreen from '../src/screens/admin/AdminCalendarScreen';
 import AdminOpsHomeScreen from '../src/screens/admin/AdminOpsHomeScreen';
 import AdminSettingsScreen from '../src/screens/admin/AdminSettingsScreen';
 
@@ -527,7 +532,9 @@ function ExploreStack() {
       <Stack.Screen name="EventInfo" component={EventInfoScreen} />
       <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
       <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
+      <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
       <Stack.Screen name="MyEvent" component={MyEventScreen} />
+      <Stack.Screen name="GuidedRequest"       component={GuidedRequestScreen} />
       <Stack.Screen name="OpenRequest"         component={OpenRequestScreen} />
       <Stack.Screen name="GroupsMap"           component={GroupsMapScreen} />
       <Stack.Screen name="QuoteForm"           component={QuoteFormScreen} />
@@ -1086,6 +1093,7 @@ export default function AppNavigator() {
             <Stack.Screen name="AdminTicketSearch"   component={AdminTicketSearchScreen} />
             <Stack.Screen name="AdminEventDetail"    component={AdminEventDetailScreen} />
             <Stack.Screen name="AdminEventsReview"   component={AdminEventsReviewScreen} />
+            <Stack.Screen name="AdminCalendar"       component={AdminCalendarScreen} />
             <Stack.Screen name="Wallet"             component={WalletScreen} />
             <Stack.Screen name="Withdraw"           component={WithdrawScreen} />
             <Stack.Screen name="Notifications"      component={NotificationsScreen} />
@@ -1173,6 +1181,7 @@ export default function AppNavigator() {
             <Stack.Screen name="EventInfo" component={EventInfoScreen} />
             <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
             <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
+            <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
             <Stack.Screen name="MyEvent" component={MyEventScreen} />
             <Stack.Screen name="ClientReservations"    component={ClientReservationsScreen} />
             <Stack.Screen name="GuidedRequest"         component={GuidedRequestScreen} />
@@ -1201,6 +1210,7 @@ export default function AppNavigator() {
             <Stack.Screen name="EventInfo" component={EventInfoScreen} />
             <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
             <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
+            <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
             <Stack.Screen name="MyEvent" component={MyEventScreen} />
             <Stack.Screen name="ClientReservations"      component={ClientReservationsScreen} />
             <Stack.Screen name="GroupReservationDetail"  component={GroupConfirmBookingScreen} />
@@ -1234,6 +1244,7 @@ export default function AppNavigator() {
             <Stack.Screen name="EventInfo" component={EventInfoScreen} />
             <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
             <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
+            <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
             <Stack.Screen name="MyEvent" component={MyEventScreen} />
             <Stack.Screen name="FollowedGroups"     component={FollowedGroupsScreen} />
             <Stack.Screen

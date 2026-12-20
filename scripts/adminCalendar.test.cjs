@@ -1,0 +1,170 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { calendarView, civilDate, dateKey, detailLines, entryLines, loadDetail, loadMonth, makeEntries,
+  monthCells, moveMonth, providerCount, providerLines } = require('../shared/adminCalendar.ts');
+
+const event = {
+  id: 'a', name: 'Boda', event_date: '2026-12-18', event_time: '18:00:00', end_time: '01:00:00',
+  event_estado: 'Jalisco', event_municipio: null, status: 'active', event_type: 'boda', client: null,
+};
+const booking = { id: '1', event_id: 'a', group_id: 'g1', event_country: 'MX', event_city: 'Guadalajara',
+  status: 'confirmed', payment_status: 'deposit_pending', quote: null };
+const legacy = { ...booking, id: 'legacy', event_id: null, event_date: event.event_date, event_time: null, client: null };
+const signal = () => new AbortController().signal;
+const tr = (key, fallback) => fallback ?? key;
+
+test('civil dates, midnight, leap year and December to January', () => {
+  assert.equal(dateKey(civilDate('2024-02-29')), '2024-02-29');
+  assert.equal(monthCells('2024-02').filter(Boolean).length, 29);
+  assert.equal(monthCells('2025-02').filter(Boolean).length, 28);
+  assert.equal(monthCells('2026-11')[0], '2026-11-01');
+  assert.equal(moveMonth('2026-12-31', 1), '2027-01-01');
+  assert.equal(moveMonth('2027-01-31', -1), '2026-12-01');
+  for (const timezone of ['America/Mexico_City', 'America/Los_Angeles', 'UTC']) {
+    const old = process.env.TZ;
+    try {
+      process.env.TZ = timezone;
+      for (const day of ['2026-03-08', '2026-11-01', '2027-01-01']) assert.equal(dateKey(civilDate(day)), day);
+    } finally {
+      if (old) process.env.TZ = old;
+      else delete process.env.TZ;
+    }
+  }
+});
+
+test('one canonical event, distinct providers and independent legacy bookings', () => {
+  const rows = Array.from({ length: 5 }, (_, i) => ({ ...booking, id: String(i), group_id: 'g' + i }));
+  rows.push({ ...booking, id: 'repeat' }, { ...booking, id: 'pending', group_id: 'g1', status: 'pending_payment' },
+    { ...booking, id: 'cancelled', group_id: 'cancelled', status: 'cancelled' });
+  const entries = makeEntries([event, { ...event, id: 'b', event_time: '09:00:00' }], rows,
+    [legacy, { ...legacy, id: 'legacy2' }]);
+  assert.deepEqual(entries.map(e => e.id), ['b', 'a', 'legacy', 'legacy2']);
+  assert.equal(providerCount(entries[1]), 5);
+  const { totals } = calendarView(entries, {}, event.event_date);
+  assert.deepEqual(totals, { month: 2, today: 2, confirmed: 1, pending: 1, upcoming: 0, legacy: 2 });
+  const filtered = calendarView(entries, { country: 'MX', type: 'boda', region: 'Jalisco', city: 'Guadalajara', status: 'active' }, '2026-12-17');
+  assert.deepEqual(filtered.days[event.event_date].map(x => x.id), ['a']);
+  assert.equal(filtered.totals.upcoming, 1);
+  assert.equal(calendarView(entries, { country: 'CA' }, event.event_date).totals.month, 0);
+});
+
+test('conflicting countries, quote snapshots, unknown values and overnight end time', () => {
+  const [e] = makeEntries([event], [booking, { ...booking, id: '2', event_country: 'US' }], []);
+  assert.equal(e.country, null);
+  const lines = entryLines(e, tr, 'es-MX');
+  assert.match(lines.when, /18:00 – 01:00/);
+  assert.deepEqual(lines.facts.find(([k]) => k === 'payments'), ['payments', 'deposit_pending']);
+  assert.ok(!lines.facts.some(([k]) => k === 'client'));
+  const facts = providerLines({ total_price: null, reservation_id: 'quote-1', status: 'quoted', group_name: null, genre: null }, tr, 'en-US');
+  assert.deepEqual(facts, [['quote', 'quoted']]);
+  assert.equal(makeEntries([], [], [{ ...legacy, quote: { event_type: 'boda', event_estado: 'Jalisco' } }])[0].type, 'boda');
+});
+
+// Exercise URL construction and response decoding in both installed SDKs.
+// Every request is served in memory. No Supabase environment or token is used.
+for (const directory of ['..', '../web']) {
+  const { createClient } = require(require.resolve('@supabase/supabase-js', { paths: [require('node:path').resolve(__dirname, directory)] }));
+  const client = (fetch) => createClient('https://calendar.invalid', 'test-only', {
+    auth: { autoRefreshToken: false, persistSession: false }, global: { fetch },
+  });
+  test(directory + ' paginates a month above the server cap and scopes linked bookings to parent dates', async () => {
+    const events = Array.from({ length: 1003 }, (_, i) => ({ ...event, id: String(i).padStart(4, '0') }));
+    const db = client(async (input, options) => {
+      assert.equal(options.method, 'GET');
+      const url = new URL(input);
+      const params = url.searchParams;
+      const linked = params.get('select').includes('!inner');
+      const dateColumn = linked ? 'events.event_date' : 'event_date';
+      assert.deepEqual(params.getAll(dateColumn), ['gte.2026-12-01', 'lt.2027-01-01']);
+      assert.equal(params.get('order'), 'id.asc');
+      const table = url.pathname.split('/').pop();
+      if (table === 'reservations' && !linked) assert.equal(params.get('event_id'), 'is.null');
+      const records = table === 'events' ? events : linked ? [{ ...booking, event_id: '0001' }] : [legacy];
+      const after = params.get('id')?.slice(3) ?? '';
+      return Response.json(records.filter(row => row.id > after).slice(0, 73));
+    });
+    const entries = await loadMonth(db, '2026-12', signal());
+    assert.equal(entries.length, 1004);
+    assert.equal(calendarView(entries, {}, event.event_date).totals.month, 1003);
+    assert.equal(providerCount(entries.find(e => e.id === '0001')), 1);
+  });
+  test(directory + ' preserves errors, distinguishes missing detail, handles legacy quote schemas', async () => {
+    const denied = client(async () => Response.json({ message: 'denied' }, { status: 403 }));
+    await assert.rejects(loadMonth(denied, '2026-12', signal()));
+    const missing = client(async input => Response.json(String(input).includes('/rpc/') ? { ok: false, error: 'not_found' } : []));
+    assert.equal(await loadDetail(missing, 'event', 'deleted', signal()), null);
+    const older = client(async input => {
+      if (new URL(input).pathname.endsWith('/payment_receipts')) return Response.json({ message: 'denied' }, { status: 403 });
+      const params = new URL(input).searchParams;
+      assert.equal(params.get('event_id'), 'is.null');
+      if (params.get('select').includes('preset_package_name')) {
+        return Response.json({ code: '42703', message: 'column preset_package_name does not exist' }, { status: 400 });
+      }
+      return Response.json(params.getAll('id').length > 1 ? [] : [legacy]);
+    });
+    const detail = await loadDetail(older, 'reservation', 'legacy', signal());
+    assert.equal(detail.entry.id, 'legacy');
+    assert.equal(detail.providers.length, 1);
+    assert.equal(detail.receiptsUnavailable, true);
+  });
+  test(directory + ' reads receipts only for the selected event and preserves unlisted reservations', async () => {
+    const reads = [];
+    const row = { ...legacy, event_id: event.id, id: 'unlisted', currency_code: 'USD', total_price: 100,
+      status: 'confirmed', payment_status: 'paid', hours_count: 3.5, event_time: '23:30', msi_months: 3 };
+    const db = client(async (input, options) => {
+      const url = new URL(input), params = url.searchParams;
+      const table = url.pathname.split('/').pop();
+      reads.push([table, options.method]);
+      if (table === 'admin_get_event_detail') return Response.json({ ok: true, providers: [], sound_summary: null });
+      if (table === 'events') return Response.json([event]);
+      if (table === 'reservations') {
+        assert.equal(params.get('event_id'), 'eq.a');
+        return Response.json(params.has('id') ? [] : [row]);
+      }
+      assert.equal(table, 'payment_receipts');
+      assert.equal(params.get('reservation.event_id'), 'eq.a');
+      assert.equal(params.get('money_state'), 'eq.credited');
+      assert.equal(params.get('settlement_status'), 'eq.credited');
+      return Response.json(params.has('id') ? [] : [{ id: 'receipt', reservation_id: row.id, currency: 'USD', amount_minor: 10000, method: 'card' }]);
+    });
+    const d = await loadDetail(db, 'event', event.id, signal());
+    assert.equal(d.receiptsUnavailable, false);
+    assert.equal(d.providers.length, 1);
+    const facts = Object.fromEntries(providerLines(d.providers[0], tr, 'en-US'));
+    assert.equal(facts.scheduledService, '12/18/2026 · 23:30 – 12/19/2026 · 03:00');
+    assert.equal(facts.paymentMethod, 'card');
+    assert.equal(facts.installments, '3');
+    assert.equal(facts.creditedReceipt, '100.00 USD');
+    assert.equal(facts.bookingDue, '0.00 USD');
+    assert.equal(Object.fromEntries(detailLines(d, tr, 'en-US').facts).contractTotal, '100.00 USD');
+    assert.ok(reads.every(([table, method]) => table === 'admin_get_event_detail' || method === 'GET'));
+  });
+}
+
+test('contract totals separate currencies, exclude quotes and cancellations, flag missing prices', () => {
+  const contract = (id, price, currency, status = 'confirmed') => ({ reservation_id: id, booking:
+    { ...legacy, status, id, total_price: price, currency_code: currency }, status });
+  const detail = { entry: makeEntries([event], [], [])[0], providers: [
+    contract('1', 0.1, 'USD'), contract('2', 0.2, 'USD'), contract('3', 200, 'MXN'),
+    contract('4', 500, 'USD', 'cancelled'), { reservation_id: 'quote-only', status: 'quoted', total_price: 900 },
+  ] };
+  const total = () => Object.fromEntries(detailLines(detail, tr, 'en-US').facts).contractTotal;
+  assert.equal(total(), '200.00 MXN · 0.30 USD');
+  detail.providers.push(contract('5', null, 'USD'));
+  assert.equal(total(), 'incompleteTotal');
+  detail.providers.pop();
+  detail.providers.push(contract('6', 100, null));
+  assert.equal(total(), 'incompleteTotal');
+});
+
+test('ambiguous states, absent receipts and other currencies never produce a balance', () => {
+  for (const [status, currency, receipts] of [
+    ['deposit_pending', 'MXN', []], ['deposit_paid', 'MXN', []], ['paid', 'MXN', []],
+    ['paid', 'USD', [{ currency: 'MXN', amount_minor: 4200 }]],
+    ['paid', 'MXN', [{ currency: 'MXN', amount_minor: 4000 }]],
+    ['refunded', 'MXN', [{ currency: 'MXN', amount_minor: 4200 }]],
+  ]) {
+    const p = { reservation_id: '1', booking: { ...legacy, total_price: 42, payment_status: status, currency_code: currency, receipts } };
+    assert.ok(!Object.fromEntries(providerLines(p, tr, 'es-MX')).bookingDue);
+  }
+});
