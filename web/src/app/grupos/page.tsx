@@ -6,7 +6,7 @@ import Image from "next/image";
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
 import { supabase, Group } from "@/lib/supabase";
-import { CATEGORY_LABELS, NON_MUSICIAN_GENRES } from "@/lib/genreCategories";
+import { CATEGORY_LABELS, genreMatches, isMusicianGenre } from "@/lib/genreCategories";
 
 // Los 3 países donde opera Daricefy (mismos valores que guarda groups.country
 // en la app móvil). El estado ya NO es una lista fija de ciudades — se llena
@@ -264,7 +264,7 @@ function GroupCard({
   );
 }
 
-// ── Deck de Recomendados / Destacados / Populares ────────────────────────────
+// ── Deck de Destacados / Recomendados / Destacados ───────────────────────────
 // Mismo diseño real que el Explorador de la app (HomeScreen.tsx: MiniDeck/
 // DeckCard) — un solo renglón de 3 columnas, cada una con UNA tarjeta que va
 // rotando sola entre sus grupos (nunca varias apiladas). Antes la web no
@@ -272,17 +272,18 @@ function GroupCard({
 // cuadrícula normal (hallazgo real 2026-09-19: "el diseño del explorador en
 // la web ya está mal", comparado con la app).
 interface DeckSection {
-  key: "reco" | "dest" | "pop";
+  key: string;
+  tone: "gold" | "green";
   label: string;
   items: Group[];
 }
 
-function DeckCard({ group, variant }: { group: Group; variant: DeckSection["key"] }) {
+function DeckCard({ group, tone }: { group: Group; tone: DeckSection["tone"] }) {
   return (
     <Link
       href={`/grupos/${group.id}`}
       className={`relative block aspect-[1/1.32] w-full overflow-hidden rounded-xl bg-brand-card2 ${
-        variant === "dest" ? "ring-2 ring-[#C9A84C]/70 shadow-[0_0_14px_rgba(201,168,76,0.35)]" : ""
+        tone === "gold" ? "ring-2 ring-[#C9A84C]/70 shadow-[0_0_14px_rgba(201,168,76,0.35)]" : ""
       }`}
     >
       {group.profile_image ? (
@@ -312,34 +313,72 @@ function DeckColumn({ section }: { section: DeckSection }) {
   }, [n]);
 
   const labelCls =
-    section.key === "reco"
-      ? "border-brand-green/50 bg-brand-green/10 text-brand-green"
-      : section.key === "dest"
+    section.tone === "gold"
       ? "border-[#C9A84C]/55 bg-[#C9A84C]/15 text-[#E6C25A]"
-      : "border-white/25 bg-white/[0.06] text-white";
+      : "border-brand-green/50 bg-brand-green/10 text-brand-green";
 
   return (
     <div className="flex flex-col items-center gap-2">
       <span className={`w-full rounded-lg border px-2 py-1 text-center text-[11px] font-bold ${labelCls}`}>
         {section.label}
       </span>
-      <DeckCard group={section.items[idx % n]} variant={section.key} />
+      <DeckCard group={section.items[idx % n]} tone={section.tone} />
     </div>
   );
 }
 
-function ExplorerDeck({ sponsored, recommended, byRating }: { sponsored: Group[]; recommended: Group[]; byRating: Group[] }) {
-  const destacados = sponsored.slice(0, 20);
-  const destIds = new Set(destacados.map((g) => g.id));
-  const recomendados = recommended.filter((r) => !destIds.has(r.id)).slice(0, 20);
-  const recIds = new Set(recomendados.map((g) => g.id));
-  const populares = byRating.filter((g) => !destIds.has(g.id) && !recIds.has(g.id)).slice(0, 20);
+/**
+ * Reparte una lista alternando por estado (round-robin): uno de Jalisco, uno
+ * de Nuevo León, uno de Texas, otro de Jalisco… Petición real 2026-09-23:
+ * "en la web, si tengo en Jalisco que salgan unos, después otros estados de
+ * Estados Unidos y así". Sin esto, el estado con más patrocinados se queda
+ * con todas las tarjetas visibles y los de estados chicos nunca salen,
+ * aunque hayan pagado lo mismo. Es determinista (no aleatorio) para no
+ * romper el render del servidor de Next.
+ */
+function interleaveByState(list: Group[]): Group[] {
+  const buckets = new Map<string, Group[]>();
+  list.forEach((g) => {
+    const key = (g.state ?? "").trim().toLowerCase() || "—";
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(g);
+    else buckets.set(key, [g]);
+  });
 
-  // 💎 El Destacado (más caro) va AL CENTRO — el lugar de honor, igual que en la app.
+  const queues = Array.from(buckets.values());
+  const out: Group[] = [];
+  let added = true;
+  while (added) {
+    added = false;
+    for (const queue of queues) {
+      const next = queue.shift();
+      if (next) { out.push(next); added = true; }
+    }
+  }
+  return out;
+}
+
+function ExplorerDeck({ sponsored, recommended }: { sponsored: Group[]; recommended: Group[] }) {
+  // Petición real 2026-09-23: quitar "Populares" (era el único bloque que NO
+  // generaba ingreso — solo mejor calificados) y dejar
+  // Destacados · Recomendados · Destacados, sin repetir grupo entre las dos
+  // columnas doradas. El reparto alternado (par → izquierda, impar →
+  // derecha) sale de UNA sola lista, así que cada grupo cae en exactamente
+  // una columna. Antes de repartir se mezcla por estado (interleaveByState),
+  // porque cuando el visitante no ha elegido estado la lista trae
+  // patrocinados de todos los estados y países.
+  const destacados = interleaveByState(sponsored).slice(0, 20);
+  const destIzq = destacados.filter((_, i) => i % 2 === 0);
+  const destDer = destacados.filter((_, i) => i % 2 === 1);
+
+  const destIds = new Set(destacados.map((g) => g.id));
+  const recomendados = interleaveByState(recommended.filter((r) => !destIds.has(r.id))).slice(0, 20);
+
+  // 💚 Recomendados va AL CENTRO, flanqueado por los dos Destacados.
   const sections: DeckSection[] = [
-    { key: "reco" as const, label: "Recomendados", items: recomendados },
-    { key: "dest" as const, label: "Destacados",   items: destacados },
-    { key: "pop"  as const, label: "Populares",    items: populares },
+    { key: "dest1", tone: "gold" as const,  label: "Destacados",   items: destIzq },
+    { key: "reco",  tone: "green" as const, label: "Recomendados", items: recomendados },
+    { key: "dest2", tone: "gold" as const,  label: "Destacados",   items: destDer },
   ].filter((s) => s.items.length > 0);
 
   if (sections.length === 0) return null;
@@ -438,12 +477,11 @@ export default function GruposPage() {
     if (state)    q = q.eq("state", state);
     if (selectedCatKey) {
       const cat = CATEGORY_LABELS.find((c) => c.key === selectedCatKey);
-      if (cat) {
-        // Género exacto elegido (Norteño, Sierreño...) filtra preciso;
-        // sin elegir uno, se comporta como siempre (toda la categoría).
-        if (selectedGenre) q = q.eq("genre", selectedGenre);
-        else q = q.in("genre", cat.genres);
-      }
+      // Siempre se trae TODA la categoría — un grupo puede tocar más de un
+      // estilo ("Norteño/Sierreño"), así que filtrar por género exacto aquí
+      // (.eq a un texto que puede venir compuesto) lo dejaba fuera aunque sí
+      // aplicara. El género elegido se afina abajo con genreMatches().
+      if (cat) q = q.in("genre", cat.genres);
     }
     if (search)   q = q.ilike("name", `%${search}%`);
 
@@ -452,7 +490,8 @@ export default function GruposPage() {
     if (sort === "price_desc") q = q.order("price_from", { ascending: false, nullsFirst: false });
 
     const { data } = await q.limit(48);
-    setGroups((data as Group[]) ?? []);
+    const rows = (data as Group[]) ?? [];
+    setGroups(selectedGenre ? rows.filter((g) => genreMatches(g.genre, selectedGenre)) : rows);
     setLoading(false);
   }, [country, state, selectedCatKey, selectedGenre, search, sort]);
 
@@ -478,7 +517,7 @@ export default function GruposPage() {
   // rota solo con `currentAdIndex` (ver efecto de arriba).
   const activeBanner = bannerAds.length > 0 ? bannerAds[currentAdIndex % bannerAds.length] : null;
 
-  // ── Deck de Recomendados/Destacados/Populares, acotado a la categoría/
+  // ── Deck de Destacados/Recomendados/Destacados, acotado a la categoría/
   // género elegidos — mismo criterio que HomeScreen.tsx de la app: sin
   // categoría elegida ("Todos"), esta fila muestra SOLO músicos; con una
   // categoría, solo grupos de esa categoría (o del género exacto si se
@@ -490,13 +529,10 @@ export default function GruposPage() {
     ? (selectedGenre ? [selectedGenre] : activeCat?.genres ?? null)
     : null;
   const deckGenreFilter = (g: Group) =>
-    activeGenres ? activeGenres.includes(g.genre ?? "") : !NON_MUSICIAN_GENRES.has(g.genre ?? "");
+    activeGenres ? activeGenres.some((t) => genreMatches(g.genre, t)) : isMusicianGenre(g.genre);
 
   const deckSponsored   = sponsoredGroups.filter(deckGenreFilter);
   const deckRecommended = recommendedGroups.filter(deckGenreFilter);
-  const deckByRating     = [...groups]
-    .filter(deckGenreFilter)
-    .sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
 
   return (
     <div className="min-h-screen bg-brand-bg">
@@ -636,8 +672,8 @@ export default function GruposPage() {
           </select>
         </div>
 
-        {/* ── DECK: Recomendados · Destacados · Populares ─────────────────── */}
-        <ExplorerDeck sponsored={deckSponsored} recommended={deckRecommended} byRating={deckByRating} />
+        {/* ── DECK: Destacados · Recomendados · Destacados ────────────────── */}
+        <ExplorerDeck sponsored={deckSponsored} recommended={deckRecommended} />
 
         {/* ── BANNER ADS — dos cuadros lado a lado ─────────────────────────
             Petición real (2026-09-19): "quiero que aparezcan dos en esa

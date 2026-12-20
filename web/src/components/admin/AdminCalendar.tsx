@@ -1,0 +1,142 @@
+"use client";
+
+import { useCallback, useState } from "react";
+import { supabase } from "@/lib/supabase";
+import spanish from "../../../../src/i18n/locales/es.json";
+import english from "../../../../src/i18n/locales/en.json";
+import { civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, monthCells, providerLines, type CalendarEntry, type Translate } from "../../../../shared/adminCalendar";
+import { useAdminCalendar, useCalendarRead } from "../../../../shared/useAdminCalendar";
+
+const panel = "rounded-2xl border border-brand-border bg-brand-card p-4 sm:p-5";
+const button = "min-h-11 rounded-xl border border-brand-border bg-brand-card2 px-3 py-2 text-sm font-semibold text-brand-text hover:border-brand-green";
+
+function Facts({ rows }: { rows: [string, string][] }) {
+  return <dl className="mt-2 space-y-1 text-sm">{rows.map(([label, value], i) =>
+    <div key={i} className="flex flex-wrap justify-between gap-x-3">
+      <dt className="text-brand-muted">{label}</dt><dd className="break-words text-brand-text">{value}</dd>
+    </div>)}</dl>;
+}
+function DayList({ entries, tr, locale, open }: { entries: CalendarEntry[]; tr: Translate; locale: string; open: (entry: CalendarEntry) => void }) {
+  const [limit, setLimit] = useState(25);
+  return <div className="space-y-3">{entries.slice(0, limit).map(e => {
+    const lines = entryLines(e, tr, locale);
+    return <article key={e.kind + e.id} className="rounded-xl border border-brand-border bg-brand-card2 p-4">
+      <p className="text-xs font-semibold text-brand-green">{lines.when}</p>
+      <h4 className="mt-1 text-lg font-bold">{entryTitle(e, tr)}</h4>
+      {(e.name || e.kind === "reservation") && e.type && <p className="text-sm">{fieldLabel("type", e.type, tr)}</p>}
+      <Facts rows={lines.facts} /><button className={button + " mt-3"} onClick={() => open(e)}>{tr("detail")} ›</button>
+    </article>;
+  })}
+    {entries.length > limit && <button className={button} onClick={() => setLimit(n => n + 25)}>{tr("more")} ({entries.length - limit})</button>}
+  </div>;
+}
+function Detail({ item, tr, locale, close }: { item: CalendarEntry; tr: Translate; locale: string; close: () => void }) {
+  const read = useCallback((signal: AbortSignal) => loadDetail(supabase, item.kind, item.id, signal), [item.kind, item.id]);
+  const query = useCalendarRead(read, true);
+  const d = query.value;
+  const lines = d && detailLines(d, tr, locale);
+  return <section className={panel}>
+    <button autoFocus className={button} onClick={close}>‹ {tr("back")}</button>
+    {query.loading && <p role="status" className="mt-3">{tr("loading")}</p>}
+    {query.failed && <div role="alert" className="mt-3">{tr("error")} <button className={button} onClick={query.refresh}>{tr("retry")}</button></div>}
+    {d === null && <p>{tr("notFound")}</p>}
+    {d && lines && <>
+      <h2 className="mt-4 text-xl font-bold">{entryTitle(d.entry, tr)}</h2>
+      <p className="text-brand-green">{lines.when}</p>
+      {(d.entry.name || d.entry.kind === "reservation") && d.entry.type && <p>{fieldLabel("type", d.entry.type, tr)}</p>}
+      {d.address && <p>{d.address}</p>}
+      <Facts rows={lines.facts} />
+      {d.sound?.needs_review && <p className="my-3 rounded-xl bg-brand-card2 p-3">
+        {tr("soundReview")} · {[d.sound.max_needs_sound && tr("equipment." + d.sound.max_needs_sound, d.sound.max_needs_sound), ...(d.sound.requested_by ?? [])].filter(Boolean).join(" · ")}</p>}
+      <h3 className="my-4 font-bold">{tr("contractsAndQuotes")} · {d.providers.length}</h3>
+      <div className="grid gap-3 md:grid-cols-2">{d.providers.map(p => <article key={p.reservation_id} className={panel}>
+        <h4 className="font-semibold">{p.group_name || "—"}</h4><Facts rows={providerLines(p, tr, locale)} />
+      </article>)}</div>
+    </>}
+  </section>;
+}
+
+export default function AdminCalendar() {
+  const [language, setLanguage] = useState<"es" | "en">("es");
+  const tr: Translate = (key, fallback) => {
+    let value: unknown = language === "en" ? english.adminCalendarScreen : spanish.adminCalendarScreen;
+    for (const part of key.split(".")) value = (value as Record<string, unknown> | undefined)?.[part];
+    return typeof value === "string" ? value : fallback ?? key;
+  };
+  const locale = language === "en" ? "en-US" : "es-MX";
+  const cal = useAdminCalendar(supabase, true);
+  const [detail, setDetail] = useState<CalendarEntry | null>(null);
+  const [openPanel, setOpenPanel] = useState<"filters" | "summary" | null>(null);
+  const rows = cal.days[cal.selected] ?? [];
+  const ready = !cal.loading && !cal.failed;
+  const activeFilters = Object.values(cal.filters).filter(Boolean).length;
+  return <div lang={language} className="space-y-4 text-brand-text">
+    <header className="flex flex-wrap items-center justify-between gap-3">
+      <h2 className="text-xl font-bold">{tr("headerTitle")}</h2>
+      <div className="flex gap-2">
+        <select aria-label={tr("language")} className={button} value={language} onChange={e => setLanguage(e.target.value as "en" | "es")}>
+          <option value="es">Español</option><option value="en">English</option>
+        </select>
+        {!detail && <button className={button} onClick={cal.refresh}>{tr("refresh")}</button>}
+      </div>
+    </header>
+    {detail ? <Detail item={detail} tr={tr} locale={locale} close={() => setDetail(null)} /> : <>
+      <div className="flex flex-wrap items-center gap-2">
+        <button className={button} onClick={cal.goToday}>{tr("today")}</button>
+        <button className={button} aria-expanded={openPanel === "filters"} onClick={() => setOpenPanel(openPanel === "filters" ? null : "filters")}>
+          {tr("filters")}{activeFilters > 0 && ` (${activeFilters})`}
+        </button>
+        <button className={button} aria-expanded={openPanel === "summary"} onClick={() => setOpenPanel(openPanel === "summary" ? null : "summary")}>{tr("summary")}</button>
+      </div>
+      {ready && openPanel === "summary" && <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:flex">{(["month","today","upcoming","confirmed","pending","legacy"] as const).map(key =>
+        (key !== "legacy" || cal.totals.legacy > 0) && (key !== "today" || cal.month === cal.today.slice(0, 7)) &&
+        <div key={key} className="flex-1 rounded-xl border border-brand-border bg-brand-card p-3">
+          <dt className="text-xs text-brand-muted">{tr(key)}</dt><dd className="mt-1 text-xl font-bold">{cal.totals[key]}</dd>
+        </div>)}</dl>}
+      {openPanel === "filters" && <fieldset className="flex flex-wrap items-end gap-2 rounded-xl border border-brand-border p-3">
+        <legend className="px-2 text-sm font-semibold">{tr("filters")}</legend>
+        {filterKeys.map(k => <label key={k} className="flex min-w-32 flex-1 flex-col gap-1 text-xs text-brand-muted">
+          {tr(k)}<select value={cal.filters[k] || ""} className={button + " w-full"} onChange={e => cal.setFilters({ ...cal.filters, [k]: e.target.value })}>
+            <option value="">{tr("all")}</option>
+            {Array.from(new Set([...(cal.filters[k] ? [cal.filters[k]!] : []), ...cal.options[k]])).map(v => <option key={v} value={v}>{fieldLabel(k, v, tr)}</option>)}
+          </select></label>)}
+        <button className={button} disabled={!activeFilters} onClick={() => cal.setFilters({})}>{tr("clear")}</button>
+      </fieldset>}
+      <div className="grid items-start gap-4 lg:grid-cols-2">
+        <section className="min-w-0 rounded-2xl border border-brand-border bg-brand-card px-2 py-4 sm:p-5">
+          <div className="mb-4 flex items-center justify-between gap-2">
+            <button className={button} aria-label={tr("previous")} onClick={() => cal.changeMonth(-1)}>‹</button>
+            <h3 className="text-center text-lg font-bold">{civilDate(cal.month).toLocaleDateString(locale, {month:"long", year:"numeric"})}</h3>
+            <button className={button} aria-label={tr("next")} onClick={() => cal.changeMonth(1)}>›</button>
+          </div>
+          <div className="grid grid-cols-7 gap-x-0.5 gap-y-1 text-center sm:gap-x-1">
+            {["sun","mon","tue","wed","thu","fri","sat"].map(d => <span key={d} className="pb-2 text-xs font-semibold text-brand-muted">{tr("daysShort." + d)}</span>)}
+            {monthCells(cal.month).map((key, i) => {
+              if (!key) return <span key={i} />;
+              const list = cal.days[key] ?? [];
+              const count = list.filter(e => e.kind === "event").length;
+              const legacy = list.length > count;
+              return <button key={key} aria-label={[key, ready && (tr("event") + " " + count), legacy && tr("legacy")].filter(Boolean).join(", ")}
+                aria-pressed={key === cal.selected} aria-current={key === cal.today ? "date" : undefined}
+                className={"relative flex min-h-14 min-w-0 flex-col items-center justify-center gap-0.5 rounded-lg border " +
+                  (key === cal.selected ? "border-brand-green bg-brand-green/15" : list.length ? "border-brand-green/40" : "border-transparent")}
+                onClick={() => cal.select(key)}>
+                {key === cal.today && <span aria-hidden className="absolute right-1.5 top-1.5 h-1 w-1 rounded-full bg-amber-500" />}
+                <span className="text-base font-semibold leading-5 tabular-nums">{Number(key.slice(8))}</span>
+                <span className="flex min-h-4 items-center">{!!list.length && <span className="rounded-full bg-brand-green/15 px-1.5 text-[10px] font-bold leading-4 text-brand-green">{count || ""}{legacy ? "◇" : ""}</span>}</span>
+              </button>;
+            })}
+          </div>
+          {cal.totals.legacy > 0 && <p className="mt-2 text-xs text-brand-muted">{tr("legacyMark")}</p>}
+        </section>
+        <section className={panel} aria-live="polite">
+          <h3 className="mb-3 font-bold capitalize">{civilDate(cal.selected).toLocaleDateString(locale, {weekday:"long", day:"numeric", month:"long"})}</h3>
+          {cal.loading && <p role="status">{tr("loading")}</p>}
+          {cal.failed && <div role="alert">{tr("error")} <button className={button} onClick={cal.refresh}>{tr("retry")}</button></div>}
+          {ready && !rows.length && <p className="text-sm text-brand-muted">{tr(cal.totals.month + cal.totals.legacy ? "emptyDay" : activeFilters ? "noMatches" : "emptyMonth")}</p>}
+          <DayList key={cal.selected} entries={rows} tr={tr} locale={locale} open={setDetail} />
+        </section>
+      </div>
+    </>}
+  </div>;
+}

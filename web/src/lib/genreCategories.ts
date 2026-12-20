@@ -79,6 +79,39 @@ export function splitGenres(genre: string | null | undefined): string[] {
   return genre.split("/").map((g) => g.trim()).filter(Boolean);
 }
 
+// ── Helpers del EDITOR de género del panel admin (2026-12) ──────────────────
+// Ojo: NO sustituyen a splitGenres(). Existen porque hay géneros de catálogo
+// que contienen "/" — hoy 'Sonido / Iluminación' — y splitGenres los parte en
+// trozos inexistentes ('Sonido', 'Iluminación'), con lo que el proveedor cae en
+// "Otro" y el editor le ofrecía géneros musicales. Estas dos funciones prueban
+// PRIMERO el valor completo. splitGenres, genreMatches, isMusicianGenre y
+// categoryForGenre quedan intactas: son espejo de la app móvil y de
+// genre_matches() en SQL, y cambiar esa semántica es otra discusión.
+
+/** Clave de la categoría a la que pertenece el género, o null si no se reconoce.
+ *  NUNCA adivina: devolver null es una respuesta válida y esperada. */
+export function categoryKeyForGenre(genre: string | null | undefined): string | null {
+  if (!genre) return null;
+  const completo = genre.trim();
+  const exacto = CATEGORY_LABELS.find((c) => c.genres.includes(completo));
+  if (exacto) return exacto.key;
+  for (const part of splitGenres(genre)) {
+    const found = CATEGORY_LABELS.find((c) => c.genres.includes(part));
+    if (found) return found.key;
+  }
+  return null;
+}
+
+/** Como splitGenres, pero si el valor COMPLETO es un género de catálogo lo
+ *  devuelve entero. Evita que 'Sonido / Iluminación' se convierta en dos
+ *  piezas y que al guardar se reescriba como 'Sonido/Iluminación'. */
+export function parseGenres(genre: string | null | undefined): string[] {
+  if (!genre) return [];
+  const completo = genre.trim();
+  if (CATEGORY_LABELS.some((c) => c.genres.includes(completo))) return [completo];
+  return splitGenres(genre);
+}
+
 export function genreMatches(groupGenre: string | null | undefined, target: string | null | undefined): boolean {
   if (!groupGenre || !target) return false;
   const t = target.trim().toLowerCase();

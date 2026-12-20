@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, Suspense } from "react";
+import { useEffect, useState, useCallback, useRef, Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Image from "next/image";
 import Navbar from "@/components/Navbar";
@@ -8,8 +8,9 @@ import { supabase, type Profile } from "@/lib/supabase";
 import type { GroupLocation } from "@/components/AdminMap";
 import AdminOpsPanel from "@/components/admin/AdminOpsPanel";
 import AdminHomeReport from "@/components/admin/AdminHomeReport";
-import { categoryForGenre, CATEGORY_LABELS } from "@/lib/genreCategories";
-import { Modal, ActionBtn } from "@/components/admin/ui";
+import { useAuth } from "@/context/AuthContext";
+import { categoryForGenre, CATEGORY_LABELS, categoryKeyForGenre, parseGenres } from "@/lib/genreCategories";
+import { Modal, ActionBtn, inputCls, labelCls } from "@/components/admin/ui";
 import AdsManager from "@/components/admin/AdsManager";
 import TalentsManager from "@/components/admin/TalentsManager";
 import FinancesManager from "@/components/admin/FinancesManager";
@@ -20,8 +21,9 @@ import ThemeToggle from "@/components/admin/ThemeToggle";
 // Leaflet map: carga dinámica (no SSR) para evitar errores de window
 import dynamic2 from "next/dynamic";
 const AdminMap = dynamic2(() => import("@/components/AdminMap"), { ssr: false });
+const AdminCalendar = dynamic2(() => import("@/components/admin/AdminCalendar"), { ssr: false });
 
-type Tab = "overview" | "ads" | "groups" | "users" | "reservations" | "media" | "map" | "ops" | "stats" | "talents" | "reports" | "finances";
+type Tab = "overview" | "ads" | "groups" | "users" | "reservations" | "media" | "map" | "ops" | "stats" | "talents" | "reports" | "finances" | "calendar";
 
 // Bug real reportado 2026-09-19: "le aprieto a méxico y sale un estado de
 // estados unidos, falta poner el país de canadá y estados unidos" — la
@@ -42,6 +44,7 @@ interface GroupRow {
   rating: number | null;
   total_reviews: number | null; created_at: string;
   is_verified: boolean | null;
+  profile_image: string | null;
   // Paridad con la app (2026-09-17) — mismos dos botones que ya existen
   // en AdminGroupsScreen: Plus de cortesía y brillo de marco (sql/665).
   is_plus_active: boolean | null;
@@ -99,6 +102,8 @@ function AdminDashboardInner() {
   const router     = useRouter();
   const params     = useSearchParams();
   const initialTab = (params.get("tab") as Tab | null) ?? "overview";
+  const deferOverview = useRef(initialTab === "calendar");
+  const { user: currentUser, profile: activeProfile } = useAuth();
 
   const [tab,         setTab]         = useState<Tab>(initialTab);
   const [tabMenuOpen, setTabMenuOpen] = useState(false);
@@ -108,6 +113,8 @@ function AdminDashboardInner() {
   // Perfil completo (rol + alcance de país + candado de dinero) — mismo
   // shape que get_my_profile() usa en la app móvil (AuthContext.tsx).
   const [myProfile,   setMyProfile]   = useState<Profile | null>(null);
+  const canReadCalendar = myProfile?.role === "admin" && myProfile.id === currentUser?.id
+    && activeProfile?.role === "admin" && activeProfile.id === myProfile.id;
 
   // Overview stats
   const [stats, setStats] = useState({
@@ -136,7 +143,6 @@ function AdminDashboardInner() {
   const [showGroupStats,     setShowGroupStats]     = useState(false);
   const [expandedStatCats,   setExpandedStatCats]   = useState<Set<string>>(new Set());
 
-  // ── Sync tab → URL ────────────────────────────────────────────────────────
   // Modo día/noche — petición real 2026-09-23: "ponle un botón por si
   // quiero cambiar a día... ahora se ve oscuro, pero si lo cambio a día
   // será blanco, nomás que las letras cambien a negras". Todo el panel ya
@@ -199,6 +205,7 @@ function AdminDashboardInner() {
     try { window.localStorage.setItem("daricefy-admin-theme", next); } catch { /* sin persistencia */ }
   };
 
+  // ── Sync tab → URL ────────────────────────────────────────────────────────
   const changeTab = useCallback((newTab: Tab) => {
     setTab(newTab);
     setTabMenuOpen(false);
@@ -220,6 +227,7 @@ function AdminDashboardInner() {
       const prof = (Array.isArray(profRows) ? profRows[0] : profRows) as Profile | null;
 
       const role = prof?.role ?? session.user.user_metadata?.role;
+      if (initialTab === "calendar" && !prof) { router.replace("/"); return; }
 
       if (role !== "admin" && role !== "admin_ops") { router.replace("/"); return; }
 
@@ -254,7 +262,8 @@ function AdminDashboardInner() {
         setLoading(false);
         return;
       }
-      loadOverview();
+      if (deferOverview.current) setLoading(false);
+      else loadOverview();
     });
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -314,7 +323,7 @@ function AdminDashboardInner() {
   const loadGroups = useCallback(async () => {
     const { data, error } = await supabase
       .from("groups")
-      .select("id, name, city, genre, state, country, is_active, verification_status, rating, total_reviews, created_at, is_verified, is_plus_active, plus_expires_at, plus_subscription_id, admin_highlight")
+      .select("id, name, city, genre, state, country, is_active, verification_status, rating, total_reviews, created_at, is_verified, profile_image, is_plus_active, plus_expires_at, plus_subscription_id, admin_highlight")
       .order("created_at", { ascending: false })
       .limit(200);
     if (error) console.error("[Admin groups]", error.message);
@@ -366,12 +375,16 @@ function AdminDashboardInner() {
 
   useEffect(() => {
     if (!authorized) return;
+    if (deferOverview.current && tab !== "calendar" && myProfile?.role === "admin") {
+      deferOverview.current = false;
+      loadOverview();
+    }
     if (tab === "groups")       loadGroups();
     if (tab === "users")        loadUsers();
     if (tab === "reservations") loadReservations();
     if (tab === "media")        loadMedia();
     if (tab === "map")          loadMap();
-  }, [tab, authorized, loadGroups, loadUsers, loadReservations, loadMedia, loadMap]);
+  }, [tab, authorized, myProfile, loadOverview, loadGroups, loadUsers, loadReservations, loadMedia, loadMap]);
 
   // ── Actions ───────────────────────────────────────────────────────────────
   const approveGroup = async (id: string) => {
@@ -426,6 +439,131 @@ function AdminDashboardInner() {
     setGroups(prev => prev.map(g => (g.id === updated.id ? updated : g)));
   };
 
+  // Editar nombre/género/foto — petición real 2026-09-23: "quiero que
+  // desde la web se pueda editar todo lo del grupo... foto, nombre,
+  // género". Mismo mecanismo exacto que ya usa la app
+  // (src/screens/admin/GroupsScreen.tsx): update directo para nombre/
+  // género, RPC update_group_photo (ya permite rol admin) para la foto.
+  const [editName, setEditName] = useState("");
+  const [editGenres, setEditGenres] = useState<string[]>([]);
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [savingName, setSavingName] = useState(false);
+  const [savingGenre, setSavingGenre] = useState(false);
+  const [savingPhoto, setSavingPhoto] = useState(false);
+
+  // null = el admin no ha elegido categoría en esta sesión del formulario.
+  // Nunca se rellena solo al abrir: si el género no se reconoce, se pide
+  // elegirla a mano en vez de suponer "grupo musical" (que antes dejaba
+  // ofrecerle Norteño o Mariachi a un fotógrafo).
+  const [categoriaElegida, setCategoriaElegida] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (manageTarget) {
+      setEditName(manageTarget.name);
+      setEditGenres(parseGenres(manageTarget.genre));
+      setPhotoFile(null);
+      setCategoriaElegida(null);
+    }
+  }, [manageTarget?.id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const categoriaDetectada = categoryKeyForGenre(manageTarget?.genre);
+  const categoriaActiva    = categoriaElegida ?? categoriaDetectada;
+  const chipsDeCategoria   = CATEGORY_LABELS.find((c) => c.key === categoriaActiva)?.genres ?? [];
+
+  // Los géneros que YA tiene y no pertenecen a la categoría activa se añaden
+  // igualmente como chips: así son visibles y el admin puede retirarlos. Antes
+  // quedaban en el estado sin chip — se conservaban al guardar, pero no había
+  // forma de quitarlos y aun así aparecían en "Se guardará como:".
+  const generosFuera    = editGenres.filter((g) => !chipsDeCategoria.includes(g));
+  const genreChipOptions = [...chipsDeCategoria, ...generosFuera];
+
+  // Comparación por conjunto, no por cadena: abrir y guardar sin tocar nada no
+  // debe reescribir el registro, y en particular no debe convertir
+  // 'Sonido / Iluminación' en 'Sonido/Iluminación'.
+  const generosOriginales = parseGenres(manageTarget?.genre);
+  const hayCambioDeGenero =
+    editGenres.length !== generosOriginales.length ||
+    editGenres.some((g) => !generosOriginales.includes(g));
+
+  const saveNameWeb = async () => {
+    if (!manageTarget) return;
+    const trimmed = editName.trim();
+    if (!trimmed) { window.alert("El nombre no puede quedar vacío."); return; }
+    setSavingName(true);
+    // El `.select()` es imprescindible, no cosmético: cuando RLS no deja
+    // tocar la fila, PostgREST responde 204 SIN error y un update a secas
+    // parecería haber funcionado. Pidiendo la fila de vuelta, `data` llega
+    // null y se distingue "no se escribió nada" de "falló la consulta".
+    const { data, error } = await supabase
+      .from("groups")
+      .update({ name: trimmed })
+      .eq("id", manageTarget.id)
+      .select("id")
+      .maybeSingle();
+    setSavingName(false);
+    if (error) { window.alert("No se pudo guardar el nombre: " + error.message); return; }
+    if (!data) {
+      window.alert(
+        "El nombre NO se guardó: la base de datos no aplicó el cambio (0 filas).\n\n" +
+        "Lo más probable es que tu cuenta no tenga permiso para editar este grupo."
+      );
+      return;
+    }
+    const updated = { ...manageTarget, name: trimmed };
+    setManageTarget(updated);
+    setGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+  };
+
+  const saveGenreWeb = async () => {
+    if (!manageTarget || editGenres.length === 0) return;
+    const joined = editGenres.join("/");
+    setSavingGenre(true);
+    // Mismo motivo que en saveNameWeb: sin `.select()` un update bloqueado
+    // por RLS vuelve como éxito y la interfaz mentiría.
+    const { data, error } = await supabase
+      .from("groups")
+      .update({ genre: joined })
+      .eq("id", manageTarget.id)
+      .select("id")
+      .maybeSingle();
+    setSavingGenre(false);
+    if (error) { window.alert("No se pudo guardar el género: " + error.message); return; }
+    if (!data) {
+      window.alert(
+        "El género NO se guardó: la base de datos no aplicó el cambio (0 filas).\n\n" +
+        "Lo más probable es que tu cuenta no tenga permiso para editar este grupo."
+      );
+      return;
+    }
+    const updated = { ...manageTarget, genre: joined };
+    setManageTarget(updated);
+    setGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+  };
+
+  const savePhotoWeb = async () => {
+    if (!manageTarget || !photoFile) return;
+    setSavingPhoto(true);
+    try {
+      const path = `${manageTarget.id}/profile.jpg`;
+      const { error: upErr } = await supabase.storage
+        .from("group-images")
+        .upload(path, photoFile, { contentType: photoFile.type, upsert: true });
+      if (upErr) throw new Error("No se pudo subir la imagen: " + upErr.message);
+      const { data: pub } = supabase.storage.from("group-images").getPublicUrl(path);
+      const freshUrl = `${pub.publicUrl}?t=${Date.now()}`;
+      const { data, error } = await supabase.rpc("update_group_photo", { p_group_id: manageTarget.id, p_photo_url: freshUrl });
+      if (error || !data?.ok) throw new Error(data?.error ?? error?.message ?? "No se pudo guardar la foto.");
+      const updated = { ...manageTarget, profile_image: freshUrl };
+      setManageTarget(updated);
+      setGroups((prev) => prev.map((g) => (g.id === updated.id ? updated : g)));
+      setPhotoFile(null);
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : "No se pudo guardar la foto.");
+    } finally {
+      setSavingPhoto(false);
+    }
+  };
+
   if (!authorized || loading) {
     return (
       <div className="min-h-screen bg-brand-bg admin-theme-root">
@@ -468,6 +606,8 @@ function AdminDashboardInner() {
 
   const TABS: { key: Tab; label: string; icon: string; badge?: number }[] = [
     { key: "overview",     label: "Resumen",   icon: "📊" },
+    ...(canReadCalendar
+      ? [{ key: "calendar" as const, label: "Calendario de eventos", icon: "🗓️" }] : []),
     { key: "ops",          label: "Operación", icon: "🛠️" },
     { key: "stats",        label: "Estadísticas", icon: "📈" },
     { key: "ads",          label: "Anuncios",  icon: "📢", badge: stats.pendingAds   },
@@ -481,7 +621,7 @@ function AdminDashboardInner() {
     { key: "finances",     label: "Finanzas",  icon: "💰" },
   ];
 
-  const currentTab = TABS.find(t => t.key === tab)!;
+  const currentTab = TABS.find(t => t.key === tab) ?? TABS[0];
 
   return (
     <div className="min-h-screen bg-brand-bg admin-theme-root">
@@ -502,6 +642,17 @@ function AdminDashboardInner() {
             </span>
             <ThemeToggle theme={theme} onToggle={toggleTheme} />
           </div>
+          {canReadCalendar && tab !== "calendar" && (
+            <div className="w-full">
+              <button
+                type="button"
+                onClick={() => changeTab("calendar")}
+                className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-brand-green px-4 py-2 text-sm font-semibold text-black focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-green sm:w-auto"
+              >
+                <span aria-hidden="true">🗓️</span> Ver calendario de eventos
+              </button>
+            </div>
+          )}
         </div>
 
         {/* ── Errores de query visibles ────────────────────────────── */}
@@ -591,6 +742,7 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
         {/* ═══ RESUMEN (sql/660 — reporte + acciones rápidas, paridad con
              DashboardScreen.tsx de la app móvil) ══════════════════════ */}
         {tab === "overview" && <AdminHomeReport onNavigateTab={(t) => changeTab(t as Tab)} />}
+        {tab === "calendar" && canReadCalendar && <AdminCalendar key={myProfile.id} />}
 
         {/* ═══ ANUNCIOS ════════════════════════════════════════════════
             2026-09-18 — reemplazado por AdsManager (pestañas por estado,
@@ -769,26 +921,45 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
             ).sort(([a], [b]) => a.localeCompare(b)).map(([cat, rows]) => (
               <div key={cat} className="mb-5">
                 <h4 className="mb-2 text-xs font-semibold uppercase tracking-wide text-brand-muted">{cat} · {rows.length}</h4>
-                <div className="space-y-2">
+                {/* Petición real 2026-09-23: "donde tengo los proveedores
+                    quiero que se vea como en el cel realmente" — mismo
+                    diseño de tarjeta con foto que ya usa GroupsScreen.tsx
+                    de la app (foto circular + punto de activo + ✓
+                    verificado encima, nombre, género, ciudad+rating,
+                    estatus), en vez del renglón de solo texto de antes. */}
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-6">
                   {rows.map(g => (
                     <button
                       key={g.id}
                       onClick={() => setManageTarget(g)}
-                      className={`flex w-full items-center gap-3 rounded-xl border bg-brand-card px-4 py-3 text-left transition-colors hover:border-brand-green/40 ${
+                      className={`flex flex-col items-center gap-1 rounded-2xl border bg-brand-card p-3 text-center transition-colors hover:border-brand-green/40 ${
                         g.admin_highlight ? "border-brand-green/70 shadow-[0_0_10px_rgba(0,230,118,0.35)]" : "border-brand-border"
                       }`}
                     >
-                      <div className="min-w-0 flex-1">
-                        <div className="flex items-center gap-1.5">
-                          <p className="truncate font-semibold text-white">{g.name}</p>
-                          {g.is_verified && <span className="shrink-0 text-xs text-brand-green">✓</span>}
-                          {g.is_plus_active && <span className="shrink-0 text-xs text-brand-green">✨ Plus</span>}
-                        </div>
-                        <p className="truncate text-xs text-brand-muted">
-                          {g.genre ?? "—"} · {g.city ?? "—"} · ★ {g.rating?.toFixed(1) ?? "—"} ({g.total_reviews ?? 0})
-                        </p>
+                      <div className="relative mb-1 h-14 w-14">
+                        {g.profile_image ? (
+                          // eslint-disable-next-line @next/next/no-img-element
+                          <img src={g.profile_image} alt={g.name} className="h-14 w-14 rounded-full border border-brand-border object-cover" />
+                        ) : (
+                          <div className="flex h-14 w-14 items-center justify-center rounded-full border border-brand-border bg-brand-card2 text-lg font-bold text-brand-muted">
+                            {g.name?.charAt(0)?.toUpperCase() ?? "?"}
+                          </div>
+                        )}
+                        <span
+                          className="absolute right-0 top-0 h-3 w-3 rounded-full border-2 border-brand-card"
+                          style={{ background: g.is_active ? "#00E676" : "#EF5350" }}
+                        />
+                        {g.is_verified && (
+                          <span className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-brand-card bg-brand-green text-[9px] text-black">✓</span>
+                        )}
                       </div>
-                      <span className={`shrink-0 rounded-full px-2.5 py-1 text-xs font-medium ${STATUS_COLOR[g.verification_status] ?? "text-brand-muted bg-brand-card2"}`}>
+                      <p className="w-full truncate text-xs font-semibold text-white">{g.name}</p>
+                      <p className="w-full truncate text-[11px] text-brand-muted">{g.genre ?? "—"}</p>
+                      <p className="w-full truncate text-[10px] text-brand-muted">
+                        {g.city ?? "—"}{g.rating != null && Number(g.rating) > 0 ? ` · ★ ${Number(g.rating).toFixed(1)}` : ""}
+                      </p>
+                      {g.is_plus_active && <span className="mt-0.5 text-[10px] text-brand-green">✨ Plus</span>}
+                      <span className={`mt-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${STATUS_COLOR[g.verification_status] ?? "text-brand-muted bg-brand-card2"}`}>
                         {g.is_active ? "active" : g.verification_status}
                       </span>
                     </button>
@@ -805,6 +976,113 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
               <p className="mb-4 text-xs text-brand-muted">
                 {manageTarget?.genre ?? "—"} · {manageTarget?.city ?? "—"}
               </p>
+
+              {/* Información básica — petición real 2026-09-23: editar
+                  foto/nombre/género desde la web, igual que ya se puede
+                  desde la app (GroupsScreen.tsx). */}
+              <div className="mb-4 space-y-4 rounded-xl border border-brand-border bg-brand-bg p-4">
+                <p className="text-sm font-semibold text-white">Información básica</p>
+
+                {/* Foto */}
+                <div className="flex items-center gap-3">
+                  {manageTarget?.profile_image ? (
+                    // eslint-disable-next-line @next/next/no-img-element
+                    <img src={manageTarget.profile_image} alt={manageTarget.name} className="h-14 w-14 shrink-0 rounded-full border border-brand-border object-cover" />
+                  ) : (
+                    <div className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full border border-brand-border bg-brand-card2 text-lg text-brand-muted">🎵</div>
+                  )}
+                  <div className="min-w-0 flex-1">
+                    <input
+                      type="file"
+                      accept="image/*"
+                      onChange={(e) => setPhotoFile(e.target.files?.[0] ?? null)}
+                      className="block w-full text-xs text-brand-muted"
+                    />
+                    {photoFile && (
+                      <ActionBtn label="Guardar foto" color="green" busy={savingPhoto} onClick={savePhotoWeb} />
+                    )}
+                  </div>
+                </div>
+
+                {/* Nombre */}
+                <div>
+                  <label className={labelCls}>Nombre</label>
+                  <div className="flex gap-2">
+                    <input className={inputCls} value={editName} onChange={(e) => setEditName(e.target.value)} />
+                    <ActionBtn label="Guardar" color="green" busy={savingName} disabled={editName.trim() === manageTarget?.name} onClick={saveNameWeb} />
+                  </div>
+                </div>
+
+                {/* Género */}
+                <div>
+                  <label className={labelCls}>Categoría</label>
+                  <div className="mb-2 flex flex-wrap gap-1.5">
+                    {CATEGORY_LABELS.map((c) => (
+                      <button
+                        key={c.key}
+                        onClick={() => setCategoriaElegida(c.key)}
+                        className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                          categoriaActiva === c.key ? "bg-brand-green text-black" : "border border-brand-border text-brand-muted"
+                        }`}
+                      >
+                        {c.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {categoriaDetectada === null && (
+                    <p className="mb-2 rounded-lg border border-brand-border bg-brand-card2 p-2 text-[11px] text-brand-muted">
+                      ⚠️ No se reconoce la categoría de este proveedor
+                      {manageTarget?.genre
+                        ? <> — género actual: <span className="font-semibold text-white">{manageTarget.genre}</span>.</>
+                        : <> — no tiene género registrado.</>}
+                      {" "}Elige una categoría arriba para ver sus géneros. Los géneros
+                      que ya tenga se conservan hasta que los retires tú.
+                    </p>
+                  )}
+
+                  <label className={labelCls}>Género — puedes elegir más de uno</label>
+                  {categoriaActiva === null ? (
+                    <p className="text-[11px] text-brand-muted">Selecciona una categoría para ver sus géneros.</p>
+                  ) : (
+                    <div className="flex flex-wrap gap-1.5">
+                      {genreChipOptions.map((g) => {
+                        const active = editGenres.includes(g);
+                        const fuera  = !chipsDeCategoria.includes(g);
+                        return (
+                          <button
+                            key={g}
+                            title={fuera ? "Género de otra categoría que este proveedor ya tenía" : undefined}
+                            onClick={() => setEditGenres((prev) => (active ? prev.filter((x) => x !== g) : [...prev, g]))}
+                            className={`rounded-full px-2.5 py-1 text-xs font-medium ${
+                              active ? "bg-brand-green text-black" : "border border-brand-border text-brand-muted"
+                            } ${fuera ? "ring-1 ring-yellow-400/60" : ""}`}
+                          >
+                            {fuera ? `↗ ${g}` : g}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {editGenres.length > 0 && (
+                    <p className="mt-1.5 text-[11px] text-brand-muted">Se guardará como: {editGenres.join("/")}</p>
+                  )}
+                  {generosFuera.length > 0 && (
+                    <p className="mt-1 text-[11px] text-yellow-400/80">
+                      ↗ = género de otra categoría que ya tenía. Se conserva salvo que lo retires.
+                    </p>
+                  )}
+                  <div className="mt-2">
+                    <ActionBtn
+                      label="Guardar género"
+                      color="green"
+                      busy={savingGenre}
+                      disabled={editGenres.length === 0 || categoriaActiva === null || !hayCambioDeGenero}
+                      onClick={saveGenreWeb}
+                    />
+                  </div>
+                </div>
+              </div>
 
               <div className="mb-4 space-y-2 rounded-xl border border-brand-border bg-brand-bg p-4">
                 <p className="text-sm font-semibold text-white">Daricefy Plus</p>

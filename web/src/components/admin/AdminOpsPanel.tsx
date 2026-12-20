@@ -256,6 +256,8 @@ function PagosSection() {
   const [upcomingPayments, setUpcomingPayments] = useState<any[]>([]);
   const [giftPayouts, setGiftPayouts] = useState<any[]>([]);
   const [withdrawals, setWithdrawals] = useState<any[]>([]);
+  // Resumen por país (sql/679) — cuánto entregarle al trabajador de cada país.
+  const [totales, setTotales] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [modal, setModal] = useState<PayModal | null>(null);
   const [advanceAmount, setAdvanceAmount] = useState("");
@@ -264,11 +266,12 @@ function PagosSection() {
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
-    const [gp, up, gg, wd] = await Promise.all([
+    const [gp, up, gg, wd, tt] = await Promise.all([
       supabase.rpc("admin_get_pending_group_payments", { p_limit: 50 }),
       supabase.rpc("admin_get_upcoming_group_payments", { p_limit: 50 }),
       supabase.rpc("admin_get_pending_gift_payouts"),
       supabase.rpc("admin_withdrawals_queue", { p_limit: 60 }),
+      supabase.rpc("admin_transfer_totals_by_country"),
     ]);
     if ((gp.data as any)?.ok) setGroupPayments((gp.data as any).items ?? []);
     if ((up.data as any)?.ok) setUpcomingPayments((up.data as any).items ?? []);
@@ -276,6 +279,7 @@ function PagosSection() {
     if (!wd.error && Array.isArray(wd.data)) {
       setWithdrawals((wd.data as any[]).filter((w) => w.status === "pending" || w.status === "processing"));
     }
+    if (!tt.error && Array.isArray(tt.data)) setTotales(tt.data as any[]);
     setLoading(false);
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -337,6 +341,59 @@ function PagosSection() {
 
   return (
     <div className="space-y-6">
+      {/* Cuánto entregarle al trabajador de cada país (sql/679). Petición real
+          2026-09-23: "México, esto es lo que tengo que depositar... para llevar
+          un orden y que si les doy mucho no me roben". Cada país va en SU
+          moneda — nunca se suman entre sí. */}
+      {totales.length > 0 && (
+        <div>
+          <h3 className="mb-3 text-sm font-semibold uppercase tracking-wide text-brand-muted">
+            Por transferir · por país
+          </h3>
+          <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {totales.map((t) => (
+              <div
+                key={t.country_code}
+                className={`rounded-2xl border p-4 ${
+                  Number(t.total_a_transferir) > 0
+                    ? "border-brand-green/40 bg-brand-green/5"
+                    : "border-brand-border bg-brand-card"
+                }`}
+              >
+                <div className="flex items-center justify-between">
+                  <p className="text-sm font-semibold text-white">{t.country}</p>
+                  <span className="rounded-full border border-brand-border px-2 py-0.5 text-[10px] font-medium text-brand-muted">
+                    {t.currency}
+                  </span>
+                </div>
+                <p className="mt-1 text-2xl font-extrabold text-brand-green">
+                  {money(t.total_a_transferir, t.currency)}
+                </p>
+                <p className="text-[11px] text-brand-muted">
+                  Retiros: {t.retiros_count} · {money(t.retiros_amount, t.currency)}
+                  {Number(t.propinas_amount) > 0
+                    ? ` · Propinas: ${money(t.propinas_amount, t.currency)}`
+                    : ""}
+                </p>
+                {Number(t.anticipos_30d) > 0 && (
+                  <p className="mt-1 text-[11px] text-brand-muted">
+                    Anticipos ya dados (30d): {money(t.anticipos_30d, t.currency)}
+                  </p>
+                )}
+                <p className="mt-1 text-[11px] text-brand-muted">
+                  Ya transferido (30d): {money(t.transferido_30d, t.currency)}
+                </p>
+                {t.is_muted && (
+                  <p className="mt-1.5 text-[11px] text-orange-400">
+                    🔕 País silenciado — el dinero se sigue mostrando aquí
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
       <Section title="Próximos eventos pagados (dar anticipo)" count={upcomingPayments.length}>
         <p className="mb-3 text-xs text-brand-muted">
           Ya cobraste el evento pero todavía no sucede. Da un anticipo al proveedor
@@ -409,6 +466,17 @@ function PagosSection() {
                 <p className="font-bold text-brand-green">{money(it.amount, it.currency)}</p>
               </div>
               <p className="text-xs text-brand-muted">{it.expected_method === "stripe_ach" ? "ACH (Stripe)" : "SPEI"} · {it.status}</p>
+              {/* Aviso de anticipo (sql/679). Es informativo: el anticipo YA se
+                  descontó del saldo del grupo cuando se registró, así que el
+                  monto de arriba ya viene neto — no hay que restarlo otra vez. */}
+              {Number(it.anticipos_total) > 0 && (
+                <p className="rounded-lg bg-orange-400/10 px-2.5 py-1.5 text-xs text-orange-400">
+                  💵 Ya recibió {money(it.anticipos_total, it.currency)} de anticipo
+                  {it.anticipos_ultimo_at
+                    ? ` (último: ${new Date(it.anticipos_ultimo_at).toLocaleDateString("es-MX")})`
+                    : ""} — ya descontado de este monto
+                </p>
+              )}
               {it.owner_phone && <a href={`tel:${it.owner_phone}`} className="block text-xs text-brand-green">📞 {it.owner_phone}</a>}
               {it.bank_clabe ? (
                 <div className="rounded-lg bg-brand-bg p-3 text-xs">
@@ -873,7 +941,21 @@ function CotizacionesSection() {
     if (error || !data?.ok) { window.alert(error?.message ?? data?.error ?? "No se pudo enviar la cotización."); return; }
     await release(modal.quote_id);
     setModal(null);
-    window.alert(`Enviada. Total con comisión: $${Number(data.total_amount).toLocaleString("es-MX")}.`);
+    // admin_respond_quote (sql/684) ahora devuelve tambien lo que queda limpio
+    // despues de Stripe y por hora. Si el SQL todavia no esta aplicado esos
+    // campos vienen undefined y se muestra el mensaje de siempre.
+    const limpio = (data as any).net_to_platform;
+    const porHora = (data as any).net_per_hour;
+    window.alert(
+      limpio != null
+        ? `Enviada.
+
+El cliente pagará: $${Number(data.total_amount).toLocaleString("es-MX")}` +
+          `
+Te queda limpio: $${Number(limpio).toLocaleString("es-MX")}` +
+          (porHora != null ? ` ($${Number(porHora).toLocaleString("es-MX")}/hora)` : "")
+        : `Enviada. Total con comisión: $${Number(data.total_amount).toLocaleString("es-MX")}.`
+    );
     load();
   };
 
