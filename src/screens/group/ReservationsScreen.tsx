@@ -1,6 +1,7 @@
 import { ArrowLeft, ChevronRight, Clock, MapPin } from 'lucide-react-native';
 import React, { useEffect, useState } from 'react';
 import {
+  Alert,
   Image,
   Pressable,
   RefreshControl,
@@ -147,6 +148,11 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
   const [userLocation,  setUserLocation]  = useState<{ latitude: number; longitude: number } | null>(null);
   const [groupPhotoUrl, setGroupPhotoUrl] = useState<string | null>(null);
   const [profileClientId, setProfileClientId] = useState<string | null>(null);
+  // sql/775 — eventos pagados con anticipo: quién cobra el resto en efectivo y
+  // cuáles ya se registraron. Se lee por RLS (el dueño ve lo suyo).
+  const [cashPlans,  setCashPlans]  = useState<Record<string, string>>({});
+  const [cashDone,   setCashDone]   = useState<Record<string, any>>({});
+  const [cashSaving, setCashSaving] = useState<string | null>(null);
 
   useEffect(() => { fetchReservations(0); }, []);
 
@@ -234,9 +240,85 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
         setReservations(prev => [...prev, ...merged]);
       }
       setPage(pageNum);
+
+      // sql/775 — sólo para las reservas pagadas con anticipo de esta página.
+      const depositIds = merged
+        .filter((r: any) => r.payment_provider === 'bank_transfer')
+        .map((r: any) => r.id);
+      if (depositIds.length > 0) {
+        const [{ data: planes }, { data: cobros }] = await Promise.all([
+          supabase.from('event_remaining_plan')
+            .select('reservation_id, collector').in('reservation_id', depositIds),
+          supabase.from('event_cash_collections')
+            .select('reservation_id, amount, currency_code, collected_by_role')
+            .in('reservation_id', depositIds),
+        ]);
+        if (planes) {
+          setCashPlans(prev => {
+            const next = { ...prev };
+            planes.forEach((p: any) => { next[p.reservation_id] = p.collector; });
+            return next;
+          });
+        }
+        if (cobros) {
+          setCashDone(prev => {
+            const next = { ...prev };
+            cobros.forEach((c: any) => { next[c.reservation_id] = c; });
+            return next;
+          });
+        }
+      }
     } catch (e: any) {
       console.log('[RES] Exception:', e.message);
     }
+  };
+
+  // sql/775 — el proveedor registra que YA cobró el resto en efectivo al
+  // cliente. Ese dinero es suyo completo: la comisión de Daricefy ya salió del
+  // anticipo, así que no queda debiendo nada.
+  const registrarCobroEfectivo = (r: any) => {
+    const restante = Math.round(((r.total_price ?? 0) - (r.deposit_amount ?? 0)) * 100) / 100;
+    const moneda = (r.currency_code ?? 'MXN').toUpperCase();
+    Alert.alert(
+      '¿Ya cobraste el efectivo?',
+      `Confirma que el cliente te pagó $${restante.toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${moneda} en efectivo al terminar el evento.\n\nEse dinero es tuyo completo, no se descuenta nada.`,
+      [
+        { text: 'Todavía no', style: 'cancel' },
+        {
+          text: 'Sí, ya me pagó',
+          onPress: async () => {
+            setCashSaving(r.id);
+            try {
+              const { data, error } = await supabase.rpc('register_event_cash_collection', {
+                p_reservation_id: r.id,
+                p_amount: restante,
+                p_collected_by_role: 'group',
+                p_note: null,
+              });
+              if (error || (data as any)?.ok === false) {
+                const err = (data as any)?.error ?? error?.message;
+                const msg = err === 'already_collected'        ? 'Ese cobro ya estaba registrado.'
+                  : err === 'event_not_finished'               ? 'El evento todavía no termina.'
+                  : err === 'amount_must_equal_remaining'      ? 'El monto no coincide. Desliza para actualizar y vuelve a intentar.'
+                  : err === 'not_a_deposit_reservation'        ? 'Ese evento no se pagó con anticipo.'
+                  : err === 'payout_blocked'                   ? 'Ese evento tiene el pago detenido. Contacta a Daricefy.'
+                  : err ?? 'No se pudo registrar.';
+                throw new Error(msg);
+              }
+              setCashDone(prev => ({
+                ...prev,
+                [r.id]: { amount: restante, currency_code: moneda, collected_by_role: 'group' },
+              }));
+              Alert.alert('Listo', 'Quedó registrado que cobraste el efectivo.');
+            } catch (e: any) {
+              Alert.alert('No se pudo', e.message ?? 'Error desconocido');
+            } finally {
+              setCashSaving(null);
+            }
+          },
+        },
+      ],
+    );
   };
 
   const loadMore = () => { if (hasMore) fetchReservations(page + 1); };
@@ -362,6 +444,10 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
                     userLocation={userLocation}
                     groupPhotoUrl={groupPhotoUrl}
                     onViewProfile={r.client_id ? () => setProfileClientId(r.client_id) : null}
+                    cashCollector={cashPlans[r.id] ?? 'group'}
+                    cashCollected={cashDone[r.id] ?? null}
+                    cashSaving={cashSaving === r.id}
+                    onRegisterCash={() => registrarCobroEfectivo(r)}
                   />
                 );
               })}
@@ -383,8 +469,20 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
 
 // ─── ReservationCard ──────────────────────────────────────────────────────────
 
-function ReservationCard({ reservation: r, navigation, isHistory, showMap = false, userLocation = null, groupPhotoUrl = null, onViewProfile = null }: any) {
+function ReservationCard({ reservation: r, navigation, isHistory, showMap = false, userLocation = null, groupPhotoUrl = null, onViewProfile = null, cashCollector = 'group', cashCollected = null, cashSaving = false, onRegisterCash = null }: any) {
   const chip = getPaymentChip(r, isHistory);
+
+  // sql/775 — evento pagado con anticipo: falta cobrar el resto en efectivo.
+  // Ese resto es COMPLETO del proveedor; la comisión ya salió del anticipo.
+  const esAnticipo   = r.payment_provider === 'bank_transfer'
+                    && r.deposit_amount != null
+                    && (r.total_price ?? 0) > 0
+                    && Number(r.deposit_amount) < Number(r.total_price);
+  const restoEfvo    = esAnticipo
+    ? Math.round((Number(r.total_price) - Number(r.deposit_amount)) * 100) / 100
+    : 0;
+  const yaTermino    = !!r.event_ended_at || r.status === 'completed';
+  const monedaEfvo   = (r.currency_code ?? 'MXN').toUpperCase();
 
   const d = r.event_date ? new Date(r.event_date + 'T12:00:00') : null;
   const dateShort = d
@@ -459,6 +557,46 @@ function ReservationCard({ reservation: r, navigation, isHistory, showMap = fals
           </Pressable>
         )}
       </View>
+
+      {/* sql/775 — resto en efectivo del evento (sólo si se pagó con anticipo) */}
+      {esAnticipo && (
+        <View style={styles.efvoBox}>
+          {cashCollected ? (
+            <Text style={styles.efvoDone}>
+              ✓ Cobraste ${Number(cashCollected.amount ?? restoEfvo).toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo} en efectivo
+            </Text>
+          ) : cashCollector === 'admin' ? (
+            <>
+              <Text style={styles.efvoTitle}>Daricefy cobra el resto</Text>
+              <Text style={styles.efvoText}>
+                Va un representante al evento a cobrarle al cliente. Después te
+                transfiere lo que te toca.
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text style={styles.efvoTitle}>
+                Cobras ${restoEfvo.toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo} en efectivo
+              </Text>
+              <Text style={styles.efvoText}>
+                Al terminar el evento le cobras al cliente. Ese dinero es tuyo
+                completo.
+              </Text>
+              {yaTermino && onRegisterCash && (
+                <Pressable
+                  style={({ pressed }: any) => [styles.efvoBtn, (pressed || cashSaving) && { opacity: 0.6 }]}
+                  onPress={(e: any) => { e.stopPropagation?.(); onRegisterCash(); }}
+                  disabled={cashSaving}
+                >
+                  <Text style={styles.efvoBtnText}>
+                    {cashSaving ? 'Guardando…' : 'Ya me pagó en efectivo'}
+                  </Text>
+                </Pressable>
+              )}
+            </>
+          )}
+        </View>
+      )}
 
       {/* Fila 3: fecha + hora */}
       <View style={styles.metaRow}>
@@ -604,4 +742,19 @@ const styles = StyleSheet.create({
     alignItems: 'center' as const,
   },
   loadMoreText: { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.muted2 },
+
+  // sql/775 — resto en efectivo del evento
+  efvoBox: {
+    marginTop: 8, padding: 10, borderRadius: RADIUS.md,
+    backgroundColor: 'rgba(0,230,118,0.06)',
+    borderWidth: 1, borderColor: 'rgba(0,230,118,0.22)',
+  },
+  efvoTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
+  efvoText:  { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 3, lineHeight: 16 },
+  efvoDone:  { fontFamily: FONTS.bodySemiBold, fontSize: 12.5, color: COLORS.green },
+  efvoBtn: {
+    marginTop: 8, backgroundColor: COLORS.green, borderRadius: RADIUS.full,
+    paddingVertical: 9, alignItems: 'center',
+  },
+  efvoBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.bg },
 });

@@ -81,7 +81,7 @@ interface Payout {
 }
 
 type DateFilter = '7d' | '30d' | '90d' | 'all';
-type TabView    = 'overview' | 'events' | 'transfers' | 'ads' | 'refunds';
+type TabView    = 'overview' | 'events' | 'transfers' | 'ads' | 'refunds' | 'deposits';
 
 // Reembolso manual (SPEI/efectivo) — cola de admin_manual_refund_queue
 interface ManualRefund {
@@ -183,6 +183,30 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
   const [giftPayoutTransferRef, setGiftPayoutTransferRef] = useState('');
   const [giftPayoutTransferredAt, setGiftPayoutTransferredAt] = useState<Date>(new Date());
   const [giftPayoutSaving, setGiftPayoutSaving]     = useState(false);
+  // ── sql/773 — comprobantes de anticipo que subió el CLIENTE, por revisar ──
+  const [depositProofs, setDepositProofs]   = useState<any[]>([]);
+  const [depositMinPct, setDepositMinPct]   = useState<number>(50);
+  const [proofModal, setProofModal]         = useState<any | null>(null);
+  const [proofAmount, setProofAmount]       = useState('');   // lo que YO verifiqué en el banco
+  const [proofNote, setProofNote]           = useState('');
+  const [proofSaving, setProofSaving]       = useState(false);
+  // ── sql/775 — cobro en efectivo del resto ────────────────────────────────
+  // No hay adeudos del proveedor hacia Daricefy: la comisión se cobró completa
+  // del anticipo, así que el efectivo del evento es íntegro del proveedor.
+  const [cashPending, setCashPending]       = useState<any[]>([]);
+  const [cashModal, setCashModal]           = useState<any | null>(null);
+  const [cashNote, setCashNote]             = useState('');
+  const [cashSaving, setCashSaving]         = useState(false);
+  const [collectorSaving, setCollectorSaving] = useState<string | null>(null);
+  // ── sql/773 — mi cuenta a la que el cliente transfiere el anticipo ───────
+  const [bankInfo, setBankInfo]       = useState<any | null>(null);
+  const [bankModal, setBankModal]     = useState(false);
+  const [bankName, setBankName]       = useState('');
+  const [bankClabe, setBankClabe]     = useState('');
+  const [bankHolder, setBankHolder]   = useState('');
+  const [bankNotes, setBankNotes]     = useState('');
+  const [bankPct, setBankPct]         = useState('50');
+  const [bankSaving, setBankSaving]   = useState(false);
   // Toolbar de las colas (Reembolsos/Transfers): búsqueda + filtros rápidos.
   // Binacional 🇲🇽/🇺🇸 desde sql/470: el país/moneda vienen del servidor.
   const [qSearch, setQSearch] = useState('');
@@ -204,6 +228,153 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
       .createSignedUrl(path, 3600);
     if (signed?.signedUrl) await WebBrowser.openBrowserAsync(signed.signedUrl);
     else Alert.alert(t('adminFinancialScreen.alerts.receiptTitle'), t('adminFinancialScreen.alerts.receiptOpenError'));
+  };
+
+  // Abrir el comprobante que subió el CLIENTE (sql/773). Bucket distinto al de
+  // los comprobantes que subo yo, por eso no reusa openReceipt.
+  const openDepositProof = async (path: string) => {
+    const { data: signed } = await supabase.storage
+      .from('deposit-proofs')
+      .createSignedUrl(path, 3600);
+    if (signed?.signedUrl) await WebBrowser.openBrowserAsync(signed.signedUrl);
+    else Alert.alert('Comprobante', 'No se pudo abrir el comprobante.');
+  };
+
+  // ── sql/773 — aprobar o rechazar un comprobante de anticipo ───────────────
+  // Aprobar MUEVE DINERO: acredita al proveedor su parte proporcional y a
+  // Daricefy su comisión. Por eso pide confirmación y el importe verificado.
+  const handleReviewProof = async (decision: 'approve' | 'reject') => {
+    if (!proofModal) return;
+
+    if (decision === 'reject' && !proofNote.trim()) {
+      Alert.alert('Falta el motivo', 'Escribe por qué lo rechazas: el cliente lo va a leer.');
+      return;
+    }
+
+    let confirmed = 0;
+    if (decision === 'approve') {
+      confirmed = parseFloat(proofAmount);
+      if (!proofAmount || isNaN(confirmed) || confirmed <= 0) {
+        Alert.alert('Importe inválido', 'Escribe el importe que verificaste en tu banco.');
+        return;
+      }
+      const minimo = Number(proofModal.minimo_requerido ?? 0);
+      if (confirmed < minimo) {
+        Alert.alert(
+          'Por debajo del mínimo',
+          `El anticipo debe cubrir al menos ${fmt(minimo)} (${depositMinPct}% del total). Si el cliente transfirió de menos, recházalo y pídele la diferencia.`,
+        );
+        return;
+      }
+    }
+
+    setProofSaving(true);
+    try {
+      const { data, error } = await supabase.rpc('admin_review_deposit_proof', {
+        p_proof_id: proofModal.proof_id,
+        p_decision: decision,
+        p_confirmed_amount: decision === 'approve' ? confirmed : null,
+        p_note: proofNote.trim() || null,
+      });
+      if (error || (data as any)?.ok === false) {
+        const err = (data as any)?.error ?? error?.message;
+        const msg = err === 'below_minimum_deposit' ? 'El importe no alcanza el mínimo del anticipo.'
+          : err === 'already_paid'            ? 'Esa reserva ya está pagada.'
+          : err === 'payout_status_not_eligible' ? 'Esa reserva ya tiene su pago resuelto (liberado, bloqueado o reembolsado). Revísala a mano antes de aprobar un anticipo.'
+          : err === 'proof_already_reviewed'  ? 'Ese comprobante ya fue revisado.'
+          : err === 'group_earnings_unknown'  ? 'La reserva no tiene la ganancia del proveedor registrada: no se puede repartir sin inventar la comisión. Revisa la cotización.'
+          : err === 'currency_mismatch'       ? 'La moneda del comprobante no coincide con la de la reserva.'
+          : err === 'amount_above_total'      ? 'El importe es mayor que el total de la reserva.'
+          : err === 'not_admin'               ? 'Solo el admin puede aprobar anticipos.'
+          : err ?? 'No se pudo registrar la revisión.';
+        throw new Error(msg);
+      }
+
+      if (decision === 'approve') {
+        Alert.alert(
+          'Anticipo confirmado',
+          `El evento quedó confirmado.\n\nTu comisión: ${fmt(Number((data as any).platform_credited ?? 0))}\nLe debes al proveedor: ${fmt(Number((data as any).group_credited ?? 0))}\nFalta cobrar en el evento: ${fmt(Number((data as any).remaining ?? 0))} (completo del proveedor)`,
+        );
+      } else {
+        Alert.alert('Comprobante rechazado', 'Le avisamos al cliente con tu motivo.');
+      }
+
+      setProofModal(null); setProofAmount(''); setProofNote('');
+      await Promise.all([fetchDepositProofs(), fetchOverview(), fetchUpcomingGroupPayments()]);
+    } catch (e: any) {
+      Alert.alert('No se pudo', e.message ?? 'Error desconocido');
+    } finally {
+      setProofSaving(false);
+    }
+  };
+
+  // ── sql/775 — registrar que YO cobré el resto en efectivo ─────────────────
+  // El importe NO se teclea: va el `restante` exacto que calculó el servidor,
+  // porque la RPC exige coincidencia exacta y así no hay forma de equivocarse.
+  const handleRegisterCash = async (quienCobro: 'group' | 'admin') => {
+    if (!cashModal) return;
+    setCashSaving(true);
+    try {
+      const { data, error } = await supabase.rpc('register_event_cash_collection', {
+        p_reservation_id: cashModal.reservation_id,
+        p_amount: Number(cashModal.restante),
+        p_collected_by_role: quienCobro,
+        p_note: cashNote.trim() || null,
+      });
+      if (error || (data as any)?.ok === false) {
+        const err = (data as any)?.error ?? error?.message;
+        const msg = err === 'already_collected'          ? 'Ese resto ya se había registrado como cobrado.'
+          : err === 'event_not_finished'                 ? 'El evento todavía no termina.'
+          : err === 'not_a_deposit_reservation'          ? 'Esa reserva no se pagó con anticipo, así que no hay efectivo que cobrar.'
+          : err === 'payout_blocked'                     ? 'Esa reserva tiene el pago bloqueado o reembolsado: no admite cobro.'
+          : err === 'release_pending'                    ? 'Falta liberar el anticipo de esa reserva (normalmente por verificación de llegada). Libérala primero y vuelve a registrar el cobro.'
+          : err === 'amount_must_equal_remaining'        ? 'El importe no coincide con el saldo restante. Recarga la pantalla.'
+          : err === 'nothing_outstanding'                ? 'No queda saldo por cobrar en esa reserva.'
+          : err === 'not_authorized'                     ? 'No tienes permiso para registrar ese cobro.'
+          : err ?? 'No se pudo registrar el cobro.';
+        throw new Error(msg);
+      }
+
+      const acreditado = Number((data as any).credited_to_group ?? 0);
+      Alert.alert(
+        'Cobro registrado',
+        acreditado > 0
+          ? `Cobraste ${fmt(Number((data as any).amount ?? 0))}. Ese importe es del proveedor y queda pendiente de transferirle.`
+          : `Quedó registrado que el proveedor cobró ${fmt(Number((data as any).amount ?? 0))}. No te debe nada: tu comisión ya la cobraste del anticipo.`,
+      );
+      setCashModal(null); setCashNote('');
+      await Promise.all([fetchCashPending(), fetchOverview(), fetchPendingGroupPayments(), fetchUpcomingGroupPayments()]);
+    } catch (e: any) {
+      Alert.alert('No se pudo', e.message ?? 'Error desconocido');
+    } finally {
+      setCashSaving(false);
+    }
+  };
+
+  // ── sql/775 — marcar si voy yo al evento a cobrar el resto ───────────────
+  // Por omisión cobra el proveedor. Al marcar que voy yo, se le avisa a él y
+  // al cliente para que nadie llegue con otra idea el día del evento.
+  const setCollector = async (item: any, collector: 'group' | 'admin') => {
+    setCollectorSaving(item.reservation_id);
+    try {
+      const { data, error } = await supabase.rpc('admin_set_remaining_collector', {
+        p_reservation_id: item.reservation_id,
+        p_collector: collector,
+        p_note: null,
+      });
+      if (error || (data as any)?.ok === false) {
+        const err = (data as any)?.error ?? error?.message;
+        const msg = err === 'already_collected' ? 'Ese resto ya se cobró.'
+          : err === 'not_a_deposit_reservation' ? 'Esa reserva no se pagó con anticipo.'
+          : err ?? 'No se pudo guardar.';
+        throw new Error(msg);
+      }
+      await fetchCashPending();
+    } catch (e: any) {
+      Alert.alert('No se pudo', e.message ?? 'Error desconocido');
+    } finally {
+      setCollectorSaving(null);
+    }
   };
 
   // Toolbar de cola: KPI de dinero pendiente + búsqueda + filtros rápidos.
@@ -278,7 +449,7 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
     if (isRefresh) setRefreshing(true);
     else setLoading(true);
     try {
-      await Promise.all([fetchOverview(), fetchEventFinancials(), fetchPayouts(), fetchPendingGroupPayments(), fetchUpcomingGroupPayments(), fetchPendingGiftPayouts(), fetchAdIncome(), fetchRefunds()]);
+      await Promise.all([fetchOverview(), fetchEventFinancials(), fetchPayouts(), fetchPendingGroupPayments(), fetchUpcomingGroupPayments(), fetchPendingGiftPayouts(), fetchAdIncome(), fetchRefunds(), fetchDepositProofs(), fetchCashPending(), fetchBankInfo()]);
     } finally {
       setLoading(false);
       setRefreshing(false);
@@ -508,6 +679,76 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
       return;
     }
     setUpcomingGroupPayments((data as any).items ?? []);
+  };
+
+  // ── sql/773 — comprobantes de anticipo por revisar ───────────────────────
+  // Solo lectura. El importe que manda el cliente es DECLARADO: lo que vale es
+  // lo que yo verifique en el banco al aprobar.
+  const fetchDepositProofs = async () => {
+    const { data, error } = await supabase.rpc('admin_get_pending_deposit_proofs', { p_limit: 50 });
+    if (error || !(data as any)?.ok) {
+      console.warn('[FinancialScreen] deposit proofs:', error?.message ?? (data as any)?.error);
+      setDepositProofs([]);
+      return;
+    }
+    setDepositProofs((data as any).items ?? []);
+    if ((data as any).deposit_min_percent != null) {
+      setDepositMinPct(Number((data as any).deposit_min_percent));
+    }
+  };
+
+  // ── sql/773 — mi cuenta de cobro de anticipos ────────────────────────────
+  const fetchBankInfo = async () => {
+    const { data, error } = await supabase.rpc('admin_get_deposit_bank_details');
+    if (error || !(data as any)?.ok) {
+      console.warn('[FinancialScreen] bank details:', error?.message ?? (data as any)?.error);
+      setBankInfo(null);
+      return;
+    }
+    setBankInfo(data);
+  };
+
+  // Guardar la cuenta. La CLABE se valida en el servidor (18 dígitos): si está
+  // mal, el cliente transferiría a una cuenta que no es.
+  const handleSaveBank = async () => {
+    setBankSaving(true);
+    try {
+      const { data, error } = await supabase.rpc('admin_set_deposit_bank_details', {
+        p_banco: bankName.trim(),
+        p_clabe: bankClabe.trim(),
+        p_titular: bankHolder.trim(),
+        p_notas: bankNotes.trim() || null,
+        p_min_pct: bankPct.trim() ? Number(bankPct) : null,
+      });
+      if (error || (data as any)?.ok === false) {
+        const err = (data as any)?.error ?? error?.message;
+        const msg = err === 'clabe_invalid'        ? 'La CLABE debe tener 18 dígitos.'
+          : err === 'bank_required'                ? 'Falta el nombre del banco.'
+          : err === 'holder_required'              ? 'Falta el titular de la cuenta.'
+          : err === 'percent_out_of_range'         ? 'El porcentaje debe estar entre 1 y 100.'
+          : err === 'not_admin'                    ? 'Solo el admin puede cambiar la cuenta de cobro.'
+          : err ?? 'No se pudo guardar.';
+        throw new Error(msg);
+      }
+      setBankModal(false);
+      await fetchBankInfo();
+      Alert.alert('Cuenta guardada', 'Ya puedes recibir anticipos por transferencia. El cliente verá estos datos al pagar.');
+    } catch (e: any) {
+      Alert.alert('No se pudo', e.message ?? 'Error desconocido');
+    } finally {
+      setBankSaving(false);
+    }
+  };
+
+  // ── sql/775 — eventos con anticipo cuyo resto falta cobrar en efectivo ───
+  const fetchCashPending = async () => {
+    const { data, error } = await supabase.rpc('admin_get_pending_cash_collections', { p_limit: 50 });
+    if (error || !(data as any)?.ok) {
+      console.warn('[FinancialScreen] cash pending:', error?.message ?? (data as any)?.error);
+      setCashPending([]);
+      return;
+    }
+    setCashPending((data as any).items ?? []);
   };
 
   // sql/584 — cola de solicitudes de cobro de propinas/regalos acumulados
@@ -830,8 +1071,11 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
           {/* TABS (scrolleables — 5 secciones ya no caben en una fila fija) */}
           <View style={s.tabRow}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.tabRowContent}>
-              {(['overview', 'refunds', 'events', 'ads', 'transfers'] as TabView[]).map(tab => {
+              {(['overview', 'refunds', 'deposits', 'events', 'ads', 'transfers'] as TabView[]).map(tab => {
                 const pendingRefunds = refunds.filter(x => x.status !== 'sent').length;
+                // sql/773+775 — lo que espera una decisión mía en Anticipos:
+                // comprobantes por revisar + efectivo por cobrar + adeudos.
+                const pendingDeposits = depositProofs.length + cashPending.length;
                 return (
                 <Pressable
                   key={tab}
@@ -843,11 +1087,17 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
                       : tab === 'events' ? 'Eventos'
                       : tab === 'ads'    ? '📢 Publicidad'
                       : tab === 'refunds' ? '💸 Reembolsos'
+                      : tab === 'deposits' ? '🧾 Anticipos'
                       : 'Transfers'}
                   </Text>
                   {tab === 'refunds' && pendingRefunds > 0 && (
                     <View style={s.tabBadge}>
                       <Text style={s.tabBadgeTx}>{pendingRefunds}</Text>
+                    </View>
+                  )}
+                  {tab === 'deposits' && pendingDeposits > 0 && (
+                    <View style={s.tabBadge}>
+                      <Text style={s.tabBadgeTx}>{pendingDeposits}</Text>
                     </View>
                   )}
                   {tab === 'transfers' && payouts.filter((x: any) => ['pending','processing'].includes(x.status)).length > 0 && (
@@ -1116,6 +1366,245 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
           )}
 
           {/* ══ TAB: RETIROS DE GRUPOS (cola de trabajo + historial) ══ */}
+          {/* ══ TAB: ANTICIPOS (sql/773 + sql/775) ══ */}
+          {activeTab === 'deposits' && (
+            <>
+              {/* ── 0. Mi cuenta de cobro ── */}
+              <Text style={s.sectionTitle}>Tu cuenta para recibir anticipos</Text>
+              <Text style={s.p1bHint}>
+                Es la cuenta que el cliente ve cuando elige pagar por
+                transferencia. Mientras esté incompleta, esa forma de pago no
+                le aparece.
+              </Text>
+              <View style={s.refundCard}>
+                {bankInfo?.completo ? (
+                  <>
+                    <Text style={s.payoutName}>{bankInfo.banco}</Text>
+                    <Text style={s.payoutType}>CLABE ···{String(bankInfo.clabe ?? '').slice(-4)}</Text>
+                    <Text style={s.payoutType}>{bankInfo.titular}</Text>
+                    <Text style={[s.payoutType, { marginTop: 6 }]}>
+                      Anticipo mínimo: {Number(bankInfo.porcentaje_minimo ?? 50)}% del total
+                    </Text>
+                  </>
+                ) : (
+                  <View style={[s.statusPill, { alignSelf: 'flex-start', backgroundColor: 'rgba(255,152,0,0.14)', borderColor: COLORS.orange }]}>
+                    <Text style={[s.statusPillTx, { color: COLORS.orange }]}>
+                      ⚠️ Falta capturar tu cuenta
+                    </Text>
+                  </View>
+                )}
+                <Pressable
+                  style={[s.reportBtn, { marginTop: 10 }]}
+                  onPress={() => {
+                    setBankName(bankInfo?.banco ?? '');
+                    setBankClabe(bankInfo?.clabe ?? '');
+                    setBankHolder(bankInfo?.titular ?? '');
+                    setBankNotes(bankInfo?.notas ?? '');
+                    setBankPct(String(bankInfo?.porcentaje_minimo ?? 50));
+                    setBankModal(true);
+                  }}
+                >
+                  <Text style={s.reportBtnTx}>
+                    {bankInfo?.completo ? '✏️ Cambiar cuenta' : '🏦 Capturar cuenta'}
+                  </Text>
+                </Pressable>
+              </View>
+
+              {/* ── 1. Comprobantes que subió el cliente, por revisar ── */}
+              <Text style={[s.sectionTitle, { marginTop: 24 }]}>Comprobantes por revisar</Text>
+              <Text style={s.p1bHint}>
+                El cliente transfirió y subió su comprobante. Cotéjalo contra tu
+                banco antes de aprobar: al aprobar se confirma el evento y se le
+                acredita al proveedor su parte. El importe que vale es el que TÚ
+                verifiques, no el que el cliente escribió.
+              </Text>
+              {depositProofs.length === 0 && (
+                <View style={s.emptyCard}>
+                  <Text style={s.emptyText}>Sin comprobantes por revisar</Text>
+                </View>
+              )}
+              {depositProofs.map((d: any) => (
+                <View key={d.proof_id} style={s.refundCard}>
+                  <Text style={s.payoutName} numberOfLines={1}>
+                    {d.client_name ?? 'Cliente'} · {d.group_name ?? 'Proveedor'}
+                  </Text>
+                  <Text style={s.payoutType}>
+                    {d.event_date ? new Date(d.event_date).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                    {d.transferred_at ? ` · transferido ${new Date(d.transferred_at).toLocaleDateString('es-MX', { day: '2-digit', month: 'short' })}` : ''}
+                  </Text>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 }}>
+                    <Text style={s.payoutType}>Total del evento</Text>
+                    <Text style={s.payoutType}>{fmt(Number(d.total_price ?? 0))} {d.currency}</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <Text style={s.payoutType}>Mínimo ({depositMinPct}%)</Text>
+                    <Text style={s.payoutType}>{fmt(Number(d.minimo_requerido ?? 0))}</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <Text style={[s.payoutAmount, { fontSize: 16 }]}>Declaró haber pagado</Text>
+                    <Text style={[s.payoutAmount, { fontSize: 16 }]}>{fmt(Number(d.declared_amount ?? 0))}</Text>
+                  </View>
+
+                  {/* Desglose: cuánto me quedo y cuánto le doy. Solo lo ve el admin. */}
+                  <View style={{ marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.08)' }}>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                      <Text style={s.payoutType}>Ganancia del proveedor</Text>
+                      <Text style={s.payoutType}>{fmt(Number(d.ganancia_proveedor ?? 0))}</Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                      <Text style={[s.payoutAmount, { fontSize: 15, color: COLORS.green }]}>Me quedo</Text>
+                      <Text style={[s.payoutAmount, { fontSize: 15, color: COLORS.green }]}>{fmt(Number(d.me_quedo ?? 0))}</Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                      <Text style={[s.payoutAmount, { fontSize: 15 }]}>Le doy al proveedor</Text>
+                      <Text style={[s.payoutAmount, { fontSize: 15 }]}>{fmt(Number(d.le_doy ?? 0))}</Text>
+                    </View>
+                    <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                      <Text style={s.payoutType}>Resto a cobrar en el evento</Text>
+                      <Text style={s.payoutType}>{fmt(Number(d.resto_por_cobrar ?? 0))}</Text>
+                    </View>
+                    <Text style={[s.payoutType, { marginTop: 4, color: COLORS.muted2 }]}>
+                      Ese resto es completo del proveedor
+                    </Text>
+                  </View>
+
+                  {!d.cubre_el_minimo && (
+                    <View style={[s.statusPill, { alignSelf: 'flex-start', marginTop: 8, backgroundColor: 'rgba(255,152,0,0.14)', borderColor: COLORS.orange }]}>
+                      <Text style={[s.statusPillTx, { color: COLORS.orange }]}>⚠️ No alcanza el mínimo</Text>
+                    </View>
+                  )}
+                  {d.falta_ganancia_registrada && (
+                    <View style={[s.statusPill, { alignSelf: 'flex-start', marginTop: 8, backgroundColor: 'rgba(255,82,82,0.14)', borderColor: COLORS.red }]}>
+                      <Text style={[s.statusPillTx, { color: COLORS.red }]}>
+                        ⚠️ La reserva no trae la ganancia del proveedor: no se puede aprobar
+                      </Text>
+                    </View>
+                  )}
+                  {!d.anticipo_cubre_comision && !d.falta_ganancia_registrada && (
+                    <View style={[s.statusPill, { alignSelf: 'flex-start', marginTop: 8, backgroundColor: 'rgba(255,152,0,0.14)', borderColor: COLORS.orange }]}>
+                      <Text style={[s.statusPillTx, { color: COLORS.orange }]}>
+                        ⚠️ El anticipo no alcanza a cubrir tu comisión
+                      </Text>
+                    </View>
+                  )}
+                  {d.transfer_reference ? (
+                    <Text style={[s.payoutType, { marginTop: 6 }]}>Referencia: {d.transfer_reference}</Text>
+                  ) : null}
+                  {d.client_note ? (
+                    <Text style={[s.payoutType, { marginTop: 4, fontStyle: 'italic' }]}>“{d.client_note}”</Text>
+                  ) : null}
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 10 }}>
+                    <Pressable
+                      style={[s.reportBtn, { flex: 1, paddingVertical: 10 }]}
+                      onPress={() => openDepositProof(d.receipt_path)}
+                    >
+                      <Text style={s.reportBtnTx}>🧾 Ver comprobante</Text>
+                    </Pressable>
+                    <Pressable
+                      style={[s.reportBtn, { flex: 1, paddingVertical: 10, backgroundColor: COLORS.green }]}
+                      onPress={() => {
+                        setProofModal(d);
+                        setProofAmount(String(d.declared_amount ?? ''));
+                        setProofNote('');
+                      }}
+                    >
+                      <Text style={[s.reportBtnTx, { color: COLORS.bg }]}>Revisar</Text>
+                    </Pressable>
+                  </View>
+                </View>
+              ))}
+
+              {/* ── 2. Efectivo por cobrar al terminar el evento ── */}
+              <Text style={[s.sectionTitle, { marginTop: 24 }]}>Efectivo del evento</Text>
+              <Text style={s.p1bHint}>
+                Eventos pagados con anticipo. Tu comisión ya la cobraste completa
+                del anticipo, así que este efectivo es íntegro del proveedor.
+                Elige quién lo cobra: normalmente él, o tú si vas al evento como
+                representante. Al terminar, registra aquí quién lo cobró.
+              </Text>
+              {cashPending.length === 0 && (
+                <View style={s.emptyCard}>
+                  <Text style={s.emptyText}>Sin efectivo pendiente por cobrar</Text>
+                </View>
+              )}
+              {cashPending.map((r: any) => (
+                <View key={r.reservation_id} style={s.refundCard}>
+                  <Text style={s.payoutName} numberOfLines={1}>
+                    {r.group_name ?? 'Proveedor'} · {r.client_name ?? 'Cliente'}
+                  </Text>
+                  <Text style={s.payoutType}>
+                    {r.event_date ? new Date(r.event_date).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
+                  </Text>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 }}>
+                    <Text style={s.payoutType}>Total del evento</Text>
+                    <Text style={s.payoutType}>{fmt(Number(r.total_price ?? 0))} {r.currency}</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <Text style={s.payoutType}>Anticipo ya cobrado</Text>
+                    <Text style={s.payoutType}>{fmt(Number(r.deposit_amount ?? 0))}</Text>
+                  </View>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                    <Text style={[s.payoutAmount, { fontSize: 16 }]}>Falta cobrar</Text>
+                    <Text style={[s.payoutAmount, { fontSize: 16 }]}>{fmt(Number(r.restante ?? 0))}</Text>
+                  </View>
+                  <Text style={[s.payoutType, { marginTop: 4, color: COLORS.muted2 }]}>
+                    Ese importe es completo del proveedor
+                  </Text>
+
+                  {/* Quién va a cobrar. Por omisión, el proveedor. */}
+                  <Text style={[s.payoutType, { marginTop: 10 }]}>¿Quién cobra el efectivo?</Text>
+                  <View style={{ flexDirection: 'row', gap: 8, marginTop: 6 }}>
+                    <Pressable
+                      style={[
+                        s.reportBtn,
+                        { flex: 1, paddingVertical: 10 },
+                        r.collector !== 'admin' && { backgroundColor: COLORS.green },
+                        collectorSaving === r.reservation_id && { opacity: 0.5 },
+                      ]}
+                      onPress={() => setCollector(r, 'group')}
+                      disabled={collectorSaving === r.reservation_id}
+                    >
+                      <Text style={[s.reportBtnTx, r.collector !== 'admin' && { color: COLORS.bg }]}>
+                        El proveedor
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      style={[
+                        s.reportBtn,
+                        { flex: 1, paddingVertical: 10 },
+                        r.collector === 'admin' && { backgroundColor: COLORS.green },
+                        collectorSaving === r.reservation_id && { opacity: 0.5 },
+                      ]}
+                      onPress={() => setCollector(r, 'admin')}
+                      disabled={collectorSaving === r.reservation_id}
+                    >
+                      <Text style={[s.reportBtnTx, r.collector === 'admin' && { color: COLORS.bg }]}>
+                        Voy yo
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  {/* Registrar el cobro: solo tiene sentido si ya terminó. */}
+                  {r.ya_termino ? (
+                    <Pressable
+                      style={[s.reportBtn, { marginTop: 10, backgroundColor: COLORS.green }]}
+                      onPress={() => { setCashModal(r); setCashNote(''); }}
+                    >
+                      <Text style={[s.reportBtnTx, { color: COLORS.bg }]}>
+                        💵 Registrar el cobro
+                      </Text>
+                    </Pressable>
+                  ) : (
+                    <Text style={[s.payoutType, { marginTop: 10, color: COLORS.muted2 }]}>
+                      El cobro se registra cuando el evento termine
+                    </Text>
+                  )}
+                </View>
+              ))}
+              <View style={{ height: 20 }} />
+            </>
+          )}
+
           {activeTab === 'transfers' && (() => {
             const pendPay = payouts.filter((x: any) => ['pending', 'processing'].includes(x.status));
             const pendMXN = pendPay.filter((x: any) => (x.currency ?? 'MXN') === 'MXN').reduce((sum: number, x: any) => sum + Number(x.amount ?? 0), 0);
@@ -1532,6 +2021,260 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
 
           <View style={{ height: 40 }} />
         </ScrollView>
+
+        {/* ── Modal: capturar mi cuenta de cobro (sql/773) ── */}
+        <Modal
+          visible={bankModal}
+          transparent animationType="slide"
+          onRequestClose={() => setBankModal(false)}
+        >
+          <KeyboardAvoidingView
+            style={s.refundModalOverlay}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          >
+            <View style={s.refundModalSheet}>
+              <View style={s.refundModalHead}>
+                <Text style={s.refundModalTitle}>Cuenta para recibir anticipos</Text>
+                <Pressable onPress={() => setBankModal(false)} hitSlop={8}>
+                  <X size={20} color={COLORS.muted2} />
+                </Pressable>
+              </View>
+              <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                <Text style={s.refundIntro}>
+                  Estos datos los ve el cliente al pagar por transferencia.
+                  Revísalos bien: si la CLABE está mal, el dinero se va a otra cuenta.
+                </Text>
+
+                <Text style={s.refundModalLabel}>Banco *</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={bankName}
+                  onChangeText={setBankName}
+                  placeholder="Ej. BBVA"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Text style={s.refundModalLabel}>CLABE (18 dígitos) *</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={bankClabe}
+                  onChangeText={setBankClabe}
+                  keyboardType="number-pad"
+                  maxLength={22}
+                  placeholder="012180012345678901"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Text style={s.refundModalLabel}>Titular de la cuenta *</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={bankHolder}
+                  onChangeText={setBankHolder}
+                  placeholder="Nombre como aparece en el banco"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Text style={s.refundModalLabel}>Indicación extra para el cliente (opcional)</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={bankNotes}
+                  onChangeText={setBankNotes}
+                  placeholder="Ej. pon tu nombre en el concepto"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Text style={s.refundModalLabel}>Anticipo mínimo (% del total)</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={bankPct}
+                  onChangeText={setBankPct}
+                  keyboardType="number-pad"
+                  maxLength={3}
+                  placeholder="50"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Pressable
+                  style={[s.refundBtn, { marginTop: 14 }, bankSaving && { opacity: 0.5 }]}
+                  onPress={handleSaveBank}
+                  disabled={bankSaving}
+                >
+                  <Text style={s.refundBtnTx}>{bankSaving ? 'Guardando…' : 'Guardar cuenta'}</Text>
+                </Pressable>
+                <View style={{ height: 20 }} />
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
+
+        {/* ── Modal: revisar comprobante de anticipo (sql/773) ── */}
+        <Modal
+          visible={!!proofModal}
+          transparent animationType="slide"
+          onRequestClose={() => setProofModal(null)}
+        >
+          <KeyboardAvoidingView
+            style={s.refundModalOverlay}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          >
+            <View style={s.refundModalSheet}>
+              <View style={s.refundModalHead}>
+                <Text style={s.refundModalTitle}>Revisar anticipo</Text>
+                <Pressable onPress={() => setProofModal(null)} hitSlop={8}>
+                  <X size={20} color={COLORS.muted2} />
+                </Pressable>
+              </View>
+              <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                {proofModal && (
+                  <>
+                    <Text style={s.refundIntro}>
+                      {proofModal.client_name ?? 'Cliente'} · total {fmt(Number(proofModal.total_price ?? 0))} {proofModal.currency}
+                      {'\n'}Declaró {fmt(Number(proofModal.declared_amount ?? 0))} · mínimo {fmt(Number(proofModal.minimo_requerido ?? 0))}
+                    </Text>
+                    {/* El desglose se recalcula con lo que escribas abajo. */}
+                    {(() => {
+                      const verificado = parseFloat(proofAmount);
+                      const comision = Number(proofModal.mi_comision ?? 0);
+                      const valido = !!proofAmount && !isNaN(verificado) && verificado > 0;
+                      const leDoy = valido ? Math.round((verificado - comision) * 100) / 100 : 0;
+                      const resto = valido
+                        ? Math.round((Number(proofModal.total_price ?? 0) - verificado) * 100) / 100
+                        : 0;
+                      return (
+                        <View style={[s.refundCard, { marginBottom: 12 }]}>
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                            <Text style={[s.payoutAmount, { fontSize: 15, color: COLORS.green }]}>Me quedo</Text>
+                            <Text style={[s.payoutAmount, { fontSize: 15, color: COLORS.green }]}>{fmt(comision)}</Text>
+                          </View>
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                            <Text style={[s.payoutAmount, { fontSize: 15 }]}>Le doy al proveedor</Text>
+                            <Text style={[s.payoutAmount, { fontSize: 15 }]}>{valido ? fmt(leDoy) : '—'}</Text>
+                          </View>
+                          <View style={{ flexDirection: 'row', justifyContent: 'space-between' }}>
+                            <Text style={s.payoutType}>Resto a cobrar en el evento</Text>
+                            <Text style={s.payoutType}>{valido ? fmt(resto) : '—'}</Text>
+                          </View>
+                          {valido && leDoy < 0 && (
+                            <Text style={[s.statusPillTx, { color: COLORS.orange, marginTop: 6 }]}>
+                              ⚠️ Ese importe no alcanza a cubrir tu comisión de {fmt(comision)}
+                            </Text>
+                          )}
+                        </View>
+                      );
+                    })()}
+                  </>
+                )}
+
+                <Pressable
+                  style={[s.reportBtn, { marginBottom: 12 }]}
+                  onPress={() => proofModal && openDepositProof(proofModal.receipt_path)}
+                >
+                  <Text style={s.reportBtnTx}>🧾 Ver el comprobante otra vez</Text>
+                </Pressable>
+
+                <Text style={s.refundModalLabel}>Importe que verificaste en el banco *</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={proofAmount}
+                  onChangeText={setProofAmount}
+                  keyboardType="decimal-pad"
+                  placeholder="Ej. 5000"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Text style={s.refundModalLabel}>Nota (obligatoria si rechazas)</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={proofNote}
+                  onChangeText={setProofNote}
+                  placeholder="Ej. No encuentro el depósito con esa referencia"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Pressable
+                  style={[s.refundBtn, { marginTop: 14 }, proofSaving && { opacity: 0.5 }]}
+                  onPress={() => handleReviewProof('approve')}
+                  disabled={proofSaving}
+                >
+                  <Text style={s.refundBtnTx}>
+                    {proofSaving ? 'Guardando…' : '✅ Aprobar y confirmar el evento'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={[s.reportBtn, { marginTop: 10 }, proofSaving && { opacity: 0.5 }]}
+                  onPress={() => handleReviewProof('reject')}
+                  disabled={proofSaving}
+                >
+                  <Text style={[s.reportBtnTx, { color: COLORS.orange }]}>Rechazar</Text>
+                </Pressable>
+                <View style={{ height: 20 }} />
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
+
+        {/* ── Modal: registrar cobro en efectivo del resto (sql/775) ── */}
+        <Modal
+          visible={!!cashModal}
+          transparent animationType="slide"
+          onRequestClose={() => setCashModal(null)}
+        >
+          <KeyboardAvoidingView
+            style={s.refundModalOverlay}
+            behavior={Platform.OS === 'ios' ? 'padding' : 'height'}
+          >
+            <View style={s.refundModalSheet}>
+              <View style={s.refundModalHead}>
+                <Text style={s.refundModalTitle}>Registrar efectivo cobrado</Text>
+                <Pressable onPress={() => setCashModal(null)} hitSlop={8}>
+                  <X size={20} color={COLORS.muted2} />
+                </Pressable>
+              </View>
+              <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+                {cashModal && (
+                  <Text style={s.refundIntro}>
+                    {cashModal.group_name ?? 'Proveedor'} · {cashModal.client_name ?? 'Cliente'}
+                    {'\n'}Efectivo cobrado al cliente: {fmt(Number(cashModal.restante ?? 0))} {cashModal.currency}
+                    {'\n'}Ese importe es completo del proveedor.
+                  </Text>
+                )}
+
+                <Text style={s.refundModalLabel}>Nota (opcional)</Text>
+                <TextInput
+                  style={s.refundModalInput}
+                  value={cashNote}
+                  onChangeText={setCashNote}
+                  placeholder="Ej. cobrado al terminar, frente al salón"
+                  placeholderTextColor={COLORS.muted}
+                />
+
+                <Text style={[s.refundModalLabel, { marginTop: 14 }]}>¿Quién cobró el efectivo?</Text>
+
+                <Pressable
+                  style={[s.refundBtn, { marginTop: 8 }, cashSaving && { opacity: 0.5 }]}
+                  onPress={() => handleRegisterCash('admin')}
+                  disabled={cashSaving}
+                >
+                  <Text style={s.refundBtnTx}>
+                    {cashSaving ? 'Guardando…' : '💵 Lo cobré yo (se lo debo al proveedor)'}
+                  </Text>
+                </Pressable>
+
+                <Pressable
+                  style={[s.reportBtn, { marginTop: 10 }, cashSaving && { opacity: 0.5 }]}
+                  onPress={() => handleRegisterCash('group')}
+                  disabled={cashSaving}
+                >
+                  <Text style={s.reportBtnTx}>
+                    Lo cobró el proveedor (no me debe nada)
+                  </Text>
+                </Pressable>
+                <View style={{ height: 20 }} />
+              </ScrollView>
+            </View>
+          </KeyboardAvoidingView>
+        </Modal>
 
         {/* ── Modal: completar transferencia (reembolso o retiro) ── */}
         <Modal
