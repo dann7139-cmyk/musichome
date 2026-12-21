@@ -518,7 +518,11 @@ export default function GroupDashboardScreen({ navigation }: any) {
           .from('quotes')
           .select('id, group_id, status, event_type, event_date, duration_hours, created_at, client:profiles!client_id(full_name)')
           .eq('group_id', groupIdRef.current)
-          .in('status', ['pending', 'quoted'])
+          .in('status', ['pending', 'quoted', 'party_answered'])  // party_answered: la
+          // respuesta a una fiesta se guarda aparte y la cotizacion queda en ese
+          // estado hasta que estan todas. Sin incluirlo, al grupo se le desaparecia
+          // del panel justo despues de responderla. El contador de abajo sigue
+          // contando solo 'pending', asi que no infla el aviso de pendientes.
           .order('created_at', { ascending: false })
           .limit(5)
           .then(({ data }) => { if (data) { setPendingQuotes(data); setPendingQuotesCount(data.length); } });
@@ -711,7 +715,7 @@ export default function GroupDashboardScreen({ navigation }: any) {
         .from('quotes')
         .select('id, group_id, status, event_type, event_date, duration_hours, created_at, client:profiles!client_id(full_name)')
         .eq('group_id', grp.id)
-        .in('status', ['pending', 'quoted'])
+        .in('status', ['pending', 'quoted', 'party_answered'])
         .order('created_at', { ascending: false })
         .limit(5);
       setPendingQuotes(quotesData ?? []);

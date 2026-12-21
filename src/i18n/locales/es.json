@@ -1547,6 +1547,7 @@
       "stat_other": "{{count}} grupos recibieron esta solicitud.",
       "continueBtn": "Seguir esperando"
     },
+    "party_answered": "Respondida, esperando a los demas",
     "quoted": {
       "title": "Cotización enviada.",
       "body": "El cliente la está revisando ahora.",
@@ -2761,6 +2762,7 @@
     "quoteStatus": {
       "unknown": "En proceso",
       "pending": "Esperando respuesta",
+      "party_answered": "Respondida, esperando a los demas",
       "quoted": "Cotización recibida"
     },
     "errors": {
@@ -2966,6 +2968,7 @@
       "cancelled": "Cancelada",
       "expired": "Vencida",
       "rejected": "Rechazada",
+      "party_answered": "Respondida, esperando a los demas",
       "quoted": "Cotizada"
     },
     "paymentStatus": {

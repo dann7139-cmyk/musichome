@@ -216,7 +216,14 @@ export default function GroupQuoteDetailScreen({ route, navigation }: any) {
           text: 'Enviar',
           onPress: async () => {
             setLoading(true);
-            const { error } = await supabase
+            // Se pide de vuelta el estado REAL en vez de darlo por hecho. En una
+            // cotización de "Arma mi fiesta" el servidor NO la deja en 'quoted':
+            // el trigger zz_party_stage guarda la respuesta aparte y la deja en
+            // 'party_answered' hasta que estén todas, para que el cliente vea
+            // todos los precios juntos y no de uno en uno. Asumir 'quoted' hacía
+            // que el grupo viera su precio en pantalla y al recargar le
+            // pareciera que se había perdido.
+            const { data: actualizada, error } = await supabase
               .from('quotes')
               .update({
                 status:              'quoted',
@@ -234,7 +241,11 @@ export default function GroupQuoteDetailScreen({ route, navigation }: any) {
                 member_distribution: memberDistribution,
                 group_notes:         groupNotes.trim() || null,
               })
-              .eq('id', quote.id);
+              .eq('id', quote.id)
+              .select('status, total_amount')
+              .single();
+
+            const esFiesta = actualizada?.status === 'party_answered';
 
             if (!error) {
               await supabase.from('notifications').insert({
@@ -267,12 +278,36 @@ export default function GroupQuoteDetailScreen({ route, navigation }: any) {
 
             setLoading(false);
             if (error) {
-              Alert.alert('Error', 'No se pudo enviar la cotización.');
-            } else {
-              setQuote((prev: any) => ({ ...prev, status: 'quoted', total_amount: contadoPublico }));
+              // El trigger de fiesta rechaza con motivos concretos. Decirle al
+              // grupo "no se pudo enviar" a secas lo deja sin saber qué hacer,
+              // y en el caso de 'already_answered' lo invita a reintentar algo
+              // que ya está hecho.
+              const motivo = error.message ?? '';
               Alert.alert(
-                '✅ Cotización enviada',
-                'El cliente recibirá una notificación con tu propuesta.',
+                'Error',
+                motivo.includes('already_answered')
+                  ? 'Ya habías respondido esta cotización. Tu respuesta sigue guardada; se le muestra al cliente junto con las de los demás proveedores de su fiesta.'
+                  : motivo.includes('invalid_party_answer')
+                    ? 'Revisa los importes: el total tiene que ser exactamente tu ganancia más la comisión.'
+                    : motivo.includes('party_incomplete')
+                      ? 'Esa fiesta todavía no está completa, así que aún no se puede aceptar.'
+                      : 'No se pudo enviar la cotización.',
+              );
+            } else {
+              setQuote((prev: any) => ({
+                ...prev,
+                status:       actualizada?.status ?? 'quoted',
+                total_amount: actualizada?.total_amount ?? contadoPublico,
+              }));
+              Alert.alert(
+                esFiesta ? '✅ Respuesta registrada' : '✅ Cotización enviada',
+                esFiesta
+                  // El trigger party_single suprime el aviso al cliente a
+                  // propósito: en una fiesta se le avisa UNA vez, con todos los
+                  // precios juntos. Prometerle aquí que "el cliente recibirá una
+                  // notificación" sería falso.
+                  ? 'Tu precio quedó guardado. El cliente lo verá junto con el de los demás proveedores de su fiesta, no de uno en uno.'
+                  : 'El cliente recibirá una notificación con tu propuesta.',
                 [{ text: 'OK', onPress: () => navigation.goBack() }],
               );
             }

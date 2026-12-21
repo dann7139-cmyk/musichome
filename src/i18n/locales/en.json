@@ -1547,6 +1547,7 @@
       "stat_other": "{{count}} groups received this request.",
       "continueBtn": "Keep waiting"
     },
+    "party_answered": "Answered, waiting for the others",
     "quoted": {
       "title": "Quote sent.",
       "body": "The client is reviewing it now.",
@@ -2761,6 +2762,7 @@
     "quoteStatus": {
       "unknown": "In progress",
       "pending": "Waiting for an answer",
+      "party_answered": "Answered, waiting for the others",
       "quoted": "Quote received"
     },
     "errors": {
@@ -2966,6 +2968,7 @@
       "cancelled": "Cancelled",
       "expired": "Expired",
       "rejected": "Rejected",
+      "party_answered": "Answered, waiting for the others",
       "quoted": "Quoted"
     },
     "paymentStatus": {
