@@ -1,24 +1,8 @@
-// Lee la configuracion de precio de la BD (tabla `pricing_config`, sql/683).
-//
-// POR QUE ESTO EXISTE Y NO SON CONSTANTES EN DURO:
-// El grupo cotiza escribiendo quotes.total_amount DIRECTO desde JS, sin pasar
-// por el servidor (QuoteDetailScreen / ProposeRequestScreen). El concierge
-// cotiza por RPC, en SQL. Son dos implementaciones del mismo precio, y si no
-// leen el mismo numero se separan.
-//
-// Con esto, el numero vive en UN solo lugar (la tabla) y las dos lo leen. Mover
-// el piso de $250 a $300 es un UPDATE, no una migracion ni una actualizacion
-// de la app.
-//
-// Y lo mas importante: si la tabla todavia no existe (sql/683 sin correr), el
-// hook devuelve PRICING_FALLBACK, que es EXACTAMENTE el comportamiento de hoy
-// (20% plano, sin piso). Asi la app nunca cobra distinto que el servidor, sin
-// importar en que orden se apliquen las cosas.
-
+// La tabla tiene prioridad. El respaldo MXN corresponde al lanzamiento.
 import { useEffect, useState } from 'react';
 import { supabase } from '../config/supabase';
 import {
-  PRICING_FALLBACK,
+  PRICING_FALLBACK, PRICING_DEFAULTS,
   type PricingConfig,
 } from '../utils/calculations';
 
@@ -33,10 +17,8 @@ async function fetchConfig(): Promise<Cache> {
     .from('pricing_config')
     .select('currency_code, stripe_pct, stripe_fixed, stripe_tax, hourly_floor_net, markup_rate, max_markup_rate');
 
-  // Tabla inexistente, sin permiso, o sin red → respaldo. Nunca se revienta la
-  // pantalla de cotizacion por esto: sin config se cobra como siempre.
   if (error || !data || data.length === 0) {
-    if (error) console.warn('[pricing_config]', error.message, '— usando 20% plano');
+    if (error) console.warn('[pricing_config]', error.message, '— usando respaldo por moneda');
     return {};
   }
 
@@ -57,15 +39,21 @@ async function fetchConfig(): Promise<Cache> {
 /** Devuelve la config de la moneda pedida. Mientras carga —y si algo falla—
  *  devuelve el respaldo, que es el comportamiento actual (20% plano). */
 export function usePricingConfig(currency = 'MXN'): PricingConfig {
+  // Respaldo POR MONEDA. Antes solo MXN tenía el suyo y todo lo demás caía en
+  // PRICING_FALLBACK, que es un 20% plano: con USD ya en 15%, eso habría hecho
+  // que un fallo de lectura cotizara dólares al 20% mientras la tabla dice 15%.
+  // Ahora cada moneda cae en su propia fila de PRICING_DEFAULTS, y
+  // PRICING_FALLBACK queda solo para una moneda que ni siquiera esté ahí.
+  const fallback = PRICING_DEFAULTS[currency] ?? PRICING_FALLBACK;
   const [cfg, setCfg] = useState<PricingConfig>(
-    () => cache?.[currency] ?? PRICING_FALLBACK,
+    () => cache?.[currency] ?? fallback,
   );
 
   useEffect(() => {
     let vivo = true;
 
     if (cache) {
-      setCfg(cache[currency] ?? PRICING_FALLBACK);
+      setCfg(cache[currency] ?? fallback);
       return;
     }
 
@@ -74,9 +62,9 @@ export function usePricingConfig(currency = 'MXN'): PricingConfig {
     enVuelo
       .then(c => {
         cache = c;
-        if (vivo) setCfg(c[currency] ?? PRICING_FALLBACK);
+        if (vivo) setCfg(c[currency] ?? fallback);
       })
-      .catch(() => { if (vivo) setCfg(PRICING_FALLBACK); })
+      .catch(() => { if (vivo) setCfg(fallback); })
       .finally(() => { enVuelo = null; });
 
     return () => { vivo = false; };

@@ -1,10 +1,20 @@
 // ── Tarifa de servicio (comisión plataforma) ──────────────────────────────────
 //
-// Modelo markup 20%: cliente paga grupoNeto × 1.20; grupo recibe 100% de su precio neto.
-// La comisión es interna — nunca mostrar montos ni porcentajes en UI cliente/grupo.
+// Modelo markup: el cliente paga grupoNeto × (1 + tasa); el grupo recibe 100%
+// de su precio neto. La comisión es interna — nunca mostrar montos ni
+// porcentajes en UI de cliente ni de grupo.
+//
+// LA FUENTE DE VERDAD ES `pricing_config` EN LA BASE, que define la tasa POR
+// MONEDA y la app lee con usePricingConfig(). Esta constante es solo el
+// respaldo para los caminos que todavía no reciben la moneda, y por eso tiene
+// que ir al mismo valor que la política vigente: si se queda atrás, dos
+// pantallas cotizan distinto lo mismo.
+//
+// 2026-12-21: baja de 0.20 a 0.15 junto con MXN y USD en la tabla, incluidas
+// las horas extra, que hasta hoy seguían al 20% por tener el 1.20 en duro.
 
-/** Markup de plataforma: 20% sobre precio neto del grupo. */
-export const SERVICE_FEE_RATE = 0.20;
+/** Markup de plataforma sobre el precio neto del grupo. Respaldo de `pricing_config`. */
+export const SERVICE_FEE_RATE = 0.15;
 
 // ── MSI (Meses Sin Intereses) ─────────────────────────────────────────────────
 //
@@ -58,9 +68,10 @@ export function calcServiceFee(clientTotal: number): number {
   return clientTotal - calcGroupEarnings(clientTotal);
 }
 
-/** Precio neto del grupo dado el precio total del cliente (grupo recibe 100% de su precio neto). */
-export function calcGroupEarnings(clientTotal: number): number {
-  return Math.round(clientTotal / 1.20);
+/** Precio neto del grupo dado el precio total del cliente (grupo recibe 100% de su precio neto).
+ *  `rate` permite invertir con la tasa de la moneda; sin ella usa el respaldo. */
+export function calcGroupEarnings(clientTotal: number, rate: number = SERVICE_FEE_RATE): number {
+  return Math.round(clientTotal / (1 + rate));
 }
 
 /** Etiqueta UI que siempre se debe mostrar en lugar de "comisión". */
@@ -146,21 +157,24 @@ export function getCommissionRate(_basePrice: number): number {
   return SERVICE_FEE_RATE;
 }
 
-/** Precio al cliente dado el precio neto del grupo (markup 20%). */
-export function calcClientPrice(groupNet: number): number {
-  return Math.round(groupNet * 1.20);
+/** Precio que ve el cliente dado el neto del grupo. Sin `rate` usa el respaldo,
+ *  que ya es la tasa vigente: antes tenía 1.20 en duro y por eso las horas
+ *  extra se quedaron al 20% cuando el resto bajó. */
+export function calcClientPrice(groupNet: number, rate: number = SERVICE_FEE_RATE): number {
+  return round2(groupNet + round2(groupNet * rate));
 }
 
-/** Comisión de plataforma dado el precio neto del grupo (20% del neto). */
+/** Comisión de plataforma dado el precio neto del grupo. */
 export function calcPlatformFee(groupNet: number): number {
   return Math.round(groupNet * SERVICE_FEE_RATE);
 }
 
-/** Costo, comisión y ganancia de horas extra (modelo markup 20%).
- *  pricePerHour = precio neto del grupo por hora. */
-export function calcExtraHour(pricePerHour: number, hours: number, _legacyRate?: number) {
+/** Costo, comisión y ganancia de horas extra.
+ *  pricePerHour = precio neto del grupo por hora.
+ *  `rate` toma la tasa de la moneda; sin ella usa el respaldo vigente. */
+export function calcExtraHour(pricePerHour: number, hours: number, rate: number = SERVICE_FEE_RATE) {
   const groupNet      = pricePerHour * hours;
-  const clientTotal   = Math.round(groupNet * 1.20);
+  const clientTotal   = Math.round(groupNet * (1 + rate));
   const commission    = clientTotal - groupNet;
   const groupEarnings = groupNet;
   return { totalExtra: groupNet, commission, groupEarnings, clientTotal };
@@ -475,8 +489,8 @@ export interface PricingConfig {
 // Estos son los valores vivos, pero la fuente de verdad es la tabla
 // `pricing_config` de la BD (sql/683) — la app la lee con usePricingConfig().
 export const PRICING_DEFAULTS: Record<string, PricingConfig> = {
-  MXN: { stripePct: 0.036, stripeFixed: 3,    stripeTax: 0.16, hourlyFloorNet: 250, markupRate: 0.20, maxMarkupRate: 0.35 },
-  USD: { stripePct: 0.029, stripeFixed: 0.30, stripeTax: 0,    hourlyFloorNet: 0,   markupRate: 0.20, maxMarkupRate: 0.35 },
+  MXN: { stripePct: 0.036, stripeFixed: 3,    stripeTax: 0.16, hourlyFloorNet: 0, markupRate: 0.15, maxMarkupRate: 0.15 },
+  USD: { stripePct: 0.029, stripeFixed: 0.30, stripeTax: 0,    hourlyFloorNet: 0,   markupRate: 0.15, maxMarkupRate: 0.15 },
   CAD: { stripePct: 0.029, stripeFixed: 0.30, stripeTax: 0,    hourlyFloorNet: 0,   markupRate: 0.20, maxMarkupRate: 0.35 },
 };
 

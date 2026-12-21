@@ -12,12 +12,14 @@ import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import TimePickerModal from '../../components/ui/TimePickerModal';
 import { analyzeMessage, PHONE_WARNING } from '../../utils/phoneFilter';
-import { calcClientPrice, calcPlatformFee, getCommissionRate } from '../../utils/calculations';
+import { usePricingConfig } from '../../hooks/usePricingConfig';
+import { calcClientPrice } from '../../utils/calculations';
 import i18n from '../../i18n';
 import QuoteFormShared, { GroupMember } from '../../components/quote/QuoteFormShared';
 import ClientProfileModal from '../../components/requests/ClientProfileModal';
 import { markExpressDispatchQuoted } from '../../context/ExpressContext';
 import { checkGroupLogistics, maxExtraHoursAfter } from '../../utils/logistics';
+import { categoryKeyForGenre, FLAT_RATE_CATEGORIES } from '../../constants/providerCategories';
 
 export default function ProposeRequestScreen({ route, navigation }: any) {
   const { request, dispatchId } = route.params as { request: any; dispatchId?: string };
@@ -29,6 +31,8 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   const [overtime2h,   setOvertime2h]   = useState('');
   const [overtime3h,   setOvertime3h]   = useState('');
   const [groupNotes,   setGroupNotes]   = useState('');
+  const [proposalCurrency, setProposalCurrency] = useState('MXN');
+  const proposalPricing = usePricingConfig(proposalCurrency);
   const [myGroupId,    setMyGroupId]    = useState<string | null>(null);
   // Otra tocada después ese día → sin horas extra en esta propuesta
   const [boxedIn,      setBoxedIn]      = useState(false);
@@ -45,6 +49,12 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   const [sent,    setSent]    = useState(false);
   const [clientProfile, setClientProfile] = useState<any>(null);
   const sentOpacity = useRef(new Animated.Value(0)).current;
+  // Soporte flat-rate para Barra de mixología (2026-09-22, sql/674) — mismo
+  // criterio que ya usa QuoteDetailScreen.tsx para cotizaciones programadas.
+  // Para cualquier género fuera de FLAT_RATE_CATEGORIES esto da `false` y el
+  // camino de músicos queda exactamente igual que siempre.
+  const [myGroupGenre, setMyGroupGenre] = useState<string | null>(null);
+  const [myExpressPackage, setMyExpressPackage] = useState<{ name: string; price: number | null; includes_text: string | null } | null>(null);
 
   // Perfil PÚBLICO del cliente (sin teléfono/email — sql/435)
   useEffect(() => {
@@ -61,11 +71,25 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
 
       const { data: grp } = await supabase
         .from('groups')
-        .select('id, owner_id')
+        .select('id, owner_id, genre, country')
         .eq('owner_id', user.id)
         .single();
       if (!grp) return;
+      setProposalCurrency(['US', 'Estados Unidos', 'United States'].includes(grp.country) ? 'USD' : ['CA', 'Canadá', 'Canada'].includes(grp.country) ? 'CAD' : 'MXN');
       setMyGroupId(grp.id);
+      setMyGroupGenre(grp.genre);
+
+      // Tarjeta de referencia (solo lectura) del paquete Express que este
+      // proveedor ya configuró — NO auto-rellena el precio, el proveedor lo
+      // sigue escribiendo a mano; es solo un recordatorio de qué cobrar.
+      supabase
+        .from('service_packages')
+        .select('name, price, includes_text')
+        .eq('group_id', grp.id)
+        .eq('slot', 'express')
+        .eq('is_active', true)
+        .maybeSingle()
+        .then(({ data }) => { if (data) setMyExpressPackage(data); });
 
       // Con otra tocada DESPUÉS ese día no se ofrecen horas extra
       if (request?.event_date) {
@@ -129,19 +153,21 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   }, []);
 
   // ── Cálculos ──────────────────────────────────────────────────────────────
-  const pph        = parseFloat(pricePerHour) || 0;
-  const travel     = parseFloat(travelCost)   || 0;
-  const hours      = request.hours ?? 3;
-  const base       = pph * hours;
+  const pph          = parseFloat(pricePerHour) || 0;
+  const travel       = parseFloat(travelCost)   || 0;
+  const hours        = request.hours ?? 3;
+  const categoryKey  = categoryKeyForGenre(myGroupGenre);
+  const isFlatRate   = categoryKey != null && FLAT_RATE_CATEGORIES.has(categoryKey);
+  const base         = isFlatRate ? pph : pph * hours;
   const total      = base + travel;
   const multiplier = Number(request.demand_multiplier ?? 1);
-  const adjTotal   = multiplier > 1 ? Math.round(total * multiplier) : total;
+  const adjTotal   = Math.round(multiplier > 1 ? total * multiplier : total);
   const hasSurge   = multiplier > 1 && total > 0;
 
   const earnings      = adjTotal;
-  const platformFee   = adjTotal > 0 ? calcPlatformFee(adjTotal) : 0;
-  const clientPrice   = adjTotal > 0 ? calcClientPrice(adjTotal) : 0;
-  const commRate      = adjTotal > 0 ? Math.round(getCommissionRate(adjTotal) * 100) : 10;
+  const platformFee   = adjTotal > 0 ? Math.round(adjTotal * proposalPricing.markupRate) : 0;
+  const clientPrice   = adjTotal > 0 ? adjTotal + platformFee : 0;
+  const commRate      = Math.round(proposalPricing.markupRate * 100);
   const numAdditional = Math.max(0, groupMembers.length - 1);
   const memberTotal   = memberAmounts.reduce((sum, v) => sum + (parseFloat(v) || 0), 0);
   const ownerNet      = Math.max(earnings - memberTotal, 0);
@@ -150,10 +176,13 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   const ot2Val = parseFloat(overtime2h) || 0;
   const ot3Val = parseFloat(overtime3h) || 0;
 
-  // Precio que pagaría el cliente (la plataforma añade su comisión encima)
-  const ot1ClientPrice = ot1Val > 0 ? calcClientPrice(ot1Val) : 0;
-  const ot2ClientPrice = ot2Val > 0 ? calcClientPrice(ot2Val) : 0;
-  const ot3ClientPrice = ot3Val > 0 ? calcClientPrice(ot3Val) : 0;
+  // Precio que pagaría el cliente (la plataforma añade su comisión encima).
+  // Se pasa la MISMA tasa que usa el total de arriba: sin ella, calcClientPrice
+  // caía en su respaldo y las horas extra se cotizaban con otra tasa que el
+  // evento, dos porcentajes distintos en una sola cotización.
+  const ot1ClientPrice = ot1Val > 0 ? calcClientPrice(ot1Val, proposalPricing.markupRate) : 0;
+  const ot2ClientPrice = ot2Val > 0 ? calcClientPrice(ot2Val, proposalPricing.markupRate) : 0;
+  const ot3ClientPrice = ot3Val > 0 ? calcClientPrice(ot3Val, proposalPricing.markupRate) : 0;
 
   const updateMemberAmount = (idx: number, val: string) => {
     setMemberAmounts(prev => {
@@ -340,11 +369,24 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
         <Text style={[s.headerTitle, { flex: 1 }]}>Tu cotización</Text>
       </SafeAreaView>
 
+      {isFlatRate && myExpressPackage && (
+        <View style={s.expressPkgHint}>
+          <Text style={s.expressPkgHintTitle}>🍸 Tu paquete Express: {myExpressPackage.name}</Text>
+          {myExpressPackage.price != null && (
+            <Text style={s.expressPkgHintText}>Tu precio configurado: ${myExpressPackage.price.toLocaleString('es-MX')} MXN</Text>
+          )}
+          {!!myExpressPackage.includes_text && (
+            <Text style={s.expressPkgHintText}>{myExpressPackage.includes_text}</Text>
+          )}
+        </View>
+      )}
+
       <QuoteFormShared
         mode="propose"
         // Financial: grupo gana adjTotal; cliente paga clientPrice (tarifa añadida encima)
         earnings={earnings}
         contadoPublico={clientPrice}
+        transferOfferPreview={proposalCurrency === 'MXN' && platformFee >= 100}
         commission={platformFee}
         commPct={String(commRate)}
         ownerNet={ownerNet}
@@ -415,6 +457,7 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
         hasSurge={hasSurge}
         isOvertimeRequired={!boxedIn}
         hideOvertime={boxedIn}
+        isFlatRate={isFlatRate}
         // Actions
         canSend={canSend()}
         loading={loading}
@@ -461,6 +504,14 @@ const s = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center',
   },
   headerTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text },
+
+  expressPkgHint: {
+    marginHorizontal: SPACING.xl, marginTop: 14, padding: 12,
+    backgroundColor: COLORS.card, borderRadius: RADIUS.md,
+    borderWidth: 1, borderColor: COLORS.border,
+  },
+  expressPkgHintTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.text, marginBottom: 4 },
+  expressPkgHintText: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, lineHeight: 17 },
 
   sentOverlay: {
     ...StyleSheet.absoluteFill,
