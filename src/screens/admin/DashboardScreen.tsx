@@ -116,6 +116,11 @@ export default function AdminDashboardScreen({ navigation }: any) {
   // pendiente (pagos finales, propinas por pagar, retiros), solo vivía
   // metido dentro de la pestaña Pagos de AdminOpsHomeScreen.
   const [pendingTransfers, setPendingTransfers] = useState(0);
+  // sql/773 + sql/775 — comprobantes de anticipo por revisar y eventos con
+  // efectivo todavía sin cobrar. Antes esto solo se veía ya estando dentro de
+  // Finanzas → Anticipos, así que desde el panel no había forma de enterarse.
+  const [pendingProofs, setPendingProofs] = useState(0);
+  const [pendingCash,   setPendingCash]   = useState(0);
   const [noShows,       setNoShows]       = useState<any[]>([]);
   const [noShowsHistory,setNoShowsHistory]= useState<any[]>([]);
   const [noShowsTab,    setNoShowsTab]    = useState<'pending' | 'history'>('pending');
@@ -189,10 +194,17 @@ export default function AdminDashboardScreen({ navigation }: any) {
     const providerAppsData = await supabase.rpc('admin_get_provider_applications', { p_status: 'pending' });
     setPendingProviderApps(providerAppsData.data?.items?.length ?? 0);
 
-    const [pendingPaymentsData, pendingGiftsData, withdrawalsData] = await Promise.all([
+    const [pendingPaymentsData, pendingGiftsData, withdrawalsData, proofsData, cashData] = await Promise.all([
       supabase.rpc('admin_get_pending_group_payments', { p_limit: 50 }),
       supabase.rpc('admin_get_pending_gift_payouts'),
       supabase.rpc('admin_withdrawals_queue', { p_limit: 60 }),
+      // sql/773 + sql/775 — las dos colas del anticipo. Van APARTE de
+      // pendingTransfers a propósito: aquél cuenta dinero que yo tengo que
+      // SACAR (pagos, propinas, retiros), y éstas son dinero que falta por
+      // ENTRAR o por verificar. Mezclarlas en un solo número no diría qué
+      // hacer.
+      supabase.rpc('admin_get_pending_deposit_proofs', { p_limit: 50 }),
+      supabase.rpc('admin_get_pending_cash_collections', { p_limit: 50 }),
     ]);
     const withdrawalsPending = Array.isArray(withdrawalsData.data)
       ? withdrawalsData.data.filter((w: any) => w.status === 'pending' || w.status === 'processing').length
@@ -202,6 +214,8 @@ export default function AdminDashboardScreen({ navigation }: any) {
       (pendingGiftsData.data?.items?.length ?? 0) +
       withdrawalsPending
     );
+    setPendingProofs(proofsData.data?.items?.length ?? 0);
+    setPendingCash(cashData.data?.items?.length ?? 0);
 
     const [resAll, verData, todayData, disputeData, liveData, groupsData, clientsData, reqData, todayPendingData] = await Promise.all([
       supabase.from('reservations').select('status, total_price, created_at, group_id, group:groups(name)'),
@@ -621,7 +635,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
   const maxBar = Math.max(...monthlyBars.map(b => b.count), 1);
   const maxTopCount = Math.max(...topGroups.map(g => g.count), 1);
   const totalRes = Object.values(statusCounts).reduce((a, b) => a + b, 0);
-  const hasAlerts = pendingVerif.length > 0 || openDisputes.length > 0 || statusCounts.pending > 0 || pendingMedia > 0 || pendingAds > 0 || noShows.length > 0 || stuckEvents.length > 0 || stuckServiceEvents.length > 0 || unverifiedPayouts.length > 0 || pendingConciergeQuotes > 0 || pendingProviderApps > 0 || pendingTransfers > 0;
+  const hasAlerts = pendingVerif.length > 0 || openDisputes.length > 0 || statusCounts.pending > 0 || pendingMedia > 0 || pendingAds > 0 || noShows.length > 0 || stuckEvents.length > 0 || stuckServiceEvents.length > 0 || unverifiedPayouts.length > 0 || pendingConciergeQuotes > 0 || pendingProviderApps > 0 || pendingTransfers > 0 || pendingProofs > 0 || pendingCash > 0;
 
   const today = new Date();
   const dateStr = today.toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' });
@@ -780,6 +794,25 @@ export default function AdminDashboardScreen({ navigation }: any) {
                   <Pressable style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial')}>
                     <Text style={[s.alertChipNum, { color: COLORS.green }]}>{pendingTransfers}</Text>
                     <Text style={s.alertChipLbl}>💸 Transferencias</Text>
+                  </Pressable>
+                )}
+                {/* sql/773 — comprobantes de anticipo esperando que yo los
+                    coteje contra el banco. Mientras no los apruebe, el evento
+                    del cliente NO está confirmado, así que esta cola no puede
+                    vivir escondida dentro de Finanzas. */}
+                {pendingProofs > 0 && (
+                  <Pressable style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial', { initialTab: 'deposits' })}>
+                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{pendingProofs}</Text>
+                    <Text style={s.alertChipLbl}>🧾 Anticipos por revisar</Text>
+                  </Pressable>
+                )}
+                {/* sql/775 — eventos con anticipo cuyo resto en efectivo
+                    todavía no se cobra. Es dinero que falta por ENTRAR, por
+                    eso va aparte de Transferencias, que es dinero por salir. */}
+                {pendingCash > 0 && (
+                  <Pressable style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial', { initialTab: 'deposits' })}>
+                    <Text style={[s.alertChipNum, { color: COLORS.blue }]}>{pendingCash}</Text>
+                    <Text style={s.alertChipLbl}>💵 Efectivo por cobrar</Text>
                   </Pressable>
                 )}
                 {statusCounts.pending > 0 && (

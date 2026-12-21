@@ -54,6 +54,7 @@ export default function FinancesManager() {
   const [refunds, setRefunds] = useState<Refund[]>([]);
   const [events, setEvents] = useState<EventFin[]>([]);
   const [chargebacks, setChargebacks] = useState<Chargeback[]>([]);
+  const [depositsPending, setDepositsPending] = useState(0);
   const [days, setDays] = useState(30);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -78,9 +79,26 @@ export default function FinancesManager() {
     setChargebacks((data as Chargeback[]) ?? []);
   };
 
+  // sql/773 + sql/775 — solo el CONTEADO, para poder avisar en la píldora sin
+  // tener que abrir la pestaña. DepositsManager vuelve a pedir los mismos
+  // datos cuando se abre, porque ahí sí necesita cada renglón completo; aquí
+  // basta saber cuántos esperan.
+  const loadDepositCounts = async () => {
+    const [proofs, cash] = await Promise.all([
+      supabase.rpc("admin_get_pending_deposit_proofs", { p_limit: 50 }),
+      supabase.rpc("admin_get_pending_cash_collections", { p_limit: 50 }),
+    ]);
+    if (proofs.error) console.error("[FinancesManager] deposit proofs", proofs.error.message);
+    if (cash.error) console.error("[FinancesManager] pending cash", cash.error.message);
+    setDepositsPending(
+      ((proofs.data?.items as unknown[] | undefined)?.length ?? 0) +
+      ((cash.data?.items as unknown[] | undefined)?.length ?? 0),
+    );
+  };
+
   useEffect(() => {
     setLoading(true);
-    Promise.all([loadRefunds(), loadEvents(), loadChargebacks()]).then(() => setLoading(false));
+    Promise.all([loadRefunds(), loadEvents(), loadChargebacks(), loadDepositCounts()]).then(() => setLoading(false));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
   useEffect(() => { loadEvents(); }, [days]);
@@ -157,7 +175,7 @@ export default function FinancesManager() {
           🚨 Contracargos{chargebacks.filter((c) => c.status === "created").length > 0 ? ` · ${chargebacks.filter((c) => c.status === "created").length}` : ""}
         </button>
         <button onClick={() => setTab("deposits")} className={`rounded-full px-3 py-1.5 text-xs font-medium ${tab === "deposits" ? "bg-brand-green text-black" : "border border-brand-border text-brand-muted"}`}>
-          🧾 Anticipos
+          🧾 Anticipos{depositsPending > 0 ? ` · ${depositsPending}` : ""}
         </button>
       </div>
 
