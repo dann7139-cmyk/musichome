@@ -2894,6 +2894,25 @@
     "providers": "Proveedores contratados",
     "bookings": "Contrataciones",
     "payments": "Pago de la reserva",
+    "deposit": "Anticipo",
+    "depositRemaining": "Resto por cobrar",
+    "depositCollector": "Lo cobra",
+    "depositCash": "Efectivo cobrado",
+    "depositProviderTotal": "Para el proveedor",
+    "depositCommission": "Mi comision",
+    "depositProof": {
+        "pending": "Por revisar",
+        "approved": "Aprobado",
+        "rejected": "Rechazado"
+    },
+    "collector": {
+        "group": "El proveedor",
+        "admin": "Daricefy"
+    },
+    "collectedBy": {
+        "group": "por el proveedor",
+        "admin": "por Daricefy"
+    },
     "end": "Fin",
     "detail": "Ver detalle",
     "back": "Volver",

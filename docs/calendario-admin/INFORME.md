@@ -114,3 +114,21 @@ Los 7 días de la semana ocupan columnas fijas. Cada celda reserva un renglón p
 ### Acceso visible en la web · 20 de diciembre de 2026
 
 Desde el resumen del panel, el administrador puede pulsar **Ver calendario de eventos** debajo del título. El botón también aparece en las demás secciones del panel general mientras el calendario está cerrado. En Chromium se comprobó que aparece en la primera pantalla a 320, 390 y 1440 píxeles. En los tres tamaños abrió la pestaña correcta y permitió consultar un evento de prueba con cinco contrataciones. Con una sesión simulada de `admin_ops` se comprobó que el acceso directo mantiene el panel de operaciones, oculta el botón y evita la consulta de eventos. Las pruebas se ejecutaron en una compilación local aislada.
+
+### Anticipos conectados · 20 de diciembre de 2026
+
+La sección «Integración que depende del sistema de anticipos» dejó cinco preguntas sin responder porque, cuando se escribió, los archivos 773–776 sólo existían en disco y su despliegue no se había comprobado. Ya están aplicados en producción 773, 774, 775, 777, 778 y 779, así que esas fuentes existen y se pueden leer. SQL 780 añade la clave `deposit` a cada proveedor que devuelve `admin_get_event_detail`, y el detalle del evento ahora responde las cinco.
+
+| Pregunta | Dónde se lee ahora |
+| --- | --- |
+| ¿El cliente envió un comprobante y está pendiente? | `deposit.proof.status`, junto al importe declarado. |
+| ¿Se aprobó o se rechazó? | `deposit.proof.status` con `confirmed_amount` y `reviewed_at`. El intento rechazado permanece visible aunque SQL 773 devuelva la reserva a `unpaid`, porque el bloque también se activa por la existencia del comprobante. |
+| ¿Cuánto resta por cobrar? | `deposit.remaining`, calculado sobre `total_price` y `deposit_amount` de la propia reserva, sin depender de la cola paginada. |
+| ¿Quién recibió el dinero? | `deposit.collector` indica quién debe cobrar y `deposit.collected_by_role` quién cobró, con `cash_collected` como importe. Siguen siendo campos distintos a propósito. |
+| ¿Qué parte es ingreso de Daricefy? | `deposit.my_commission` y `deposit.provider_total`, con la fórmula única del sistema: `total_price - COALESCE(group_earnings, base_price)`. Si falta la ganancia registrada, ambos quedan nulos y la línea no se dibuja, en vez de afirmar un cero. |
+
+El importe verificado por el administrador prevalece sobre el declarado por el cliente: mientras el comprobante está pendiente no existe cifra verificada y presentar la declarada como confirmada sería falso.
+
+`admin_get_event_detail` rechaza con `not_admin` a cualquier llamada que no sea de un administrador. Se comprobó en producción, dentro de una transacción revertida, que con la sesión del dueño del grupo y con la del cliente la función no devuelve ningún dato y la comisión no aparece en la respuesta. El proveedor nunca pasa por esta función.
+
+Las pruebas del módulo compartido subieron de 11 a 12. La nueva cubre el anticipo aprobado con cobro de Daricefy, el pendiente sin cifra verificada, el rechazado que sigue visible, la ausencia de ganancia registrada y la reserva sin anticipo, donde no debe aparecer ninguna de las seis líneas.

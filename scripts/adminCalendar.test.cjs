@@ -157,6 +157,67 @@ test('contract totals separate currencies, exclude quotes and cancellations, fla
   assert.equal(total(), 'incompleteTotal');
 });
 
+// sql/780 — the deposit block the administrator reads in the event detail.
+test('deposit block: verified amount wins, nulls print nothing, absence hides every line', () => {
+  const withDeposit = (deposit) => Object.fromEntries(providerLines(
+    { reservation_id: '1', booking: { ...legacy, total_price: 10000, currency_code: 'MXN' }, deposit },
+    tr, 'en-US'));
+
+  // Approved, collected by Daricefy: the six lines carry real figures.
+  const full = withDeposit({
+    payment_status: 'deposit_paid', deposit_amount: 5000, remaining: 5000,
+    proof: { status: 'approved', declared_amount: 5000, confirmed_amount: 5000, reviewed_at: '2026-12-20T00:00:00Z' },
+    collector: 'admin', cash_collected: 5000, collected_by_role: 'admin',
+    provider_total: 8000, my_commission: 2000,
+  });
+  assert.equal(full.deposit, 'approved · 5,000 MXN');
+  assert.equal(full.depositRemaining, '5,000 MXN');
+  assert.equal(full.depositCollector, 'admin');
+  assert.equal(full.depositCash, '5,000 MXN · admin');
+  assert.equal(full.depositProviderTotal, '8,000 MXN');
+  assert.equal(full.depositCommission, '2,000 MXN');
+
+  // Pending: only the client's declared figure exists. Nothing is verified
+  // yet, so no cash line and no confirmed amount may be implied.
+  const pending = withDeposit({
+    payment_status: 'deposit_pending', deposit_amount: null, remaining: null,
+    proof: { status: 'pending', declared_amount: 4800, confirmed_amount: null, reviewed_at: null },
+    collector: 'group', cash_collected: null, collected_by_role: null,
+    provider_total: 8000, my_commission: 2000,
+  });
+  assert.equal(pending.deposit, 'pending · 4,800 MXN');
+  assert.ok(!('depositRemaining' in pending), 'a null remaining must not print a zero');
+  assert.ok(!('depositCash' in pending), 'nothing was collected yet');
+  assert.equal(pending.depositCollector, 'group');
+
+  // Rejected: the attempt stays visible even though sql/773 returns the
+  // reservation to unpaid, so the administrator can see it was tried.
+  assert.equal(withDeposit({
+    payment_status: 'unpaid', deposit_amount: null, remaining: null,
+    proof: { status: 'rejected', declared_amount: 3000, confirmed_amount: null, reviewed_at: '2026-12-20T00:00:00Z' },
+    collector: 'group', cash_collected: null, collected_by_role: null,
+    provider_total: null, my_commission: null,
+  }).deposit, 'rejected · 3,000 MXN');
+
+  // Without a registered provider earning there is no commission to state:
+  // the line disappears instead of claiming zero.
+  const sinGanancia = withDeposit({
+    payment_status: 'deposit_paid', deposit_amount: 5000, remaining: 5000,
+    proof: { status: 'approved', declared_amount: 5000, confirmed_amount: 5000, reviewed_at: null },
+    collector: 'group', cash_collected: null, collected_by_role: null,
+    provider_total: null, my_commission: null,
+  });
+  assert.ok(!('depositCommission' in sinGanancia));
+  assert.ok(!('depositProviderTotal' in sinGanancia));
+
+  // A card or OXXO booking carries no deposit at all: not one line shows up.
+  const ninguno = withDeposit(null);
+  for (const k of ['deposit', 'depositRemaining', 'depositCollector', 'depositCash',
+                   'depositProviderTotal', 'depositCommission']) {
+    assert.ok(!(k in ninguno), k + ' must not appear without a deposit');
+  }
+});
+
 test('ambiguous states, absent receipts and other currencies never produce a balance', () => {
   for (const [status, currency, receipts] of [
     ['deposit_pending', 'MXN', []], ['deposit_paid', 'MXN', []], ['paid', 'MXN', []],

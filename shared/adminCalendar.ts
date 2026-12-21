@@ -245,6 +245,22 @@ export interface Provider {
   has_own_sound?: boolean;
   quote?: { status: OptionalText; needs_sound: OptionalText; needs_lighting: OptionalText; needs_stage: OptionalText; needs_led: OptionalText } | null;
   booking?: DetailBooking;
+  // sql/780. Only present on bookings that are actually deposit-based; a card
+  // or OXXO booking carries null here. Amounts are major units, unlike
+  // payment_receipts.amount_minor. Supplied by admin_get_event_detail, which
+  // refuses any caller that is not an administrator, so the commission is
+  // never reachable by a provider.
+  deposit?: {
+    payment_status: OptionalText;
+    deposit_amount: number | null;
+    remaining: number | null;
+    proof: { status: OptionalText; declared_amount: number | null; confirmed_amount: number | null; reviewed_at: OptionalText } | null;
+    collector: OptionalText;
+    cash_collected: number | null;
+    collected_by_role: OptionalText;
+    provider_total: number | null;
+    my_commission: number | null;
+  } | null;
 }
 export interface CalendarDetail {
   entry: CalendarEntry;
@@ -376,6 +392,21 @@ export function providerLines(p: Provider, t: Translate, locale: string) {
   const settled = b && booked.has(b.status ?? '') && ['paid', 'fully_paid'].includes(b.payment_status ?? '')
     && cur && receipts.length === 1 && receipt.currency === cur && receipt.amount_minor > 0
     && b.total_price != null && receipt.amount_minor === Math.round(b.total_price * 100);
+  // sql/780 — Deposit block. Major units, so it never goes through money(),
+  // which divides by 100 for credited receipts. A null amount prints nothing
+  // instead of a fake zero, the same rule the rest of this file follows.
+  const d = p.deposit;
+  const mayor = (v: number | null | undefined) =>
+    v == null ? '' : [Number(v).toLocaleString(locale), cur].filter(Boolean).join(' ');
+  // What the administrator verified against the bank wins over what the client
+  // declared: while the proof is pending there is no verified figure yet, and
+  // showing the declared one as if it were confirmed would be a lie.
+  const depositAmount = d?.proof?.confirmed_amount ?? d?.proof?.declared_amount ?? d?.deposit_amount;
+  const proofStatus = d?.proof?.status;
+  const depositValue = [
+    proofStatus && t('depositProof.' + proofStatus, proofStatus),
+    mayor(depositAmount),
+  ].filter(Boolean).join(' · ');
   return [
     [t('service'), [p.booking?.quote?.preset_package_name, p.genre || p.booking?.group?.genre].filter(Boolean).join(' · ')],
     [t(p.reservation_id.startsWith('quote-') ? 'quote' : 'bookings'), bookingStatus && fieldLabel('booking', bookingStatus, t)],
@@ -383,6 +414,18 @@ export function providerLines(p: Provider, t: Translate, locale: string) {
     [t('scheduledService'), b && bookingSchedule(b, locale)],
     [t('amount'), amount],
     [t('payments'), p.booking?.payment_status && fieldLabel('payment', p.booking.payment_status, t)],
+    // sql/780 — Deposit. Goes right after the payment status, which is where
+    // the administrator is already looking, and only renders when there is a
+    // real deposit behind it.
+    [t('deposit'), depositValue],
+    [t('depositRemaining'), d && mayor(d.remaining)],
+    [t('depositCollector'), d?.collector && t('collector.' + d.collector, d.collector)],
+    [t('depositCash'), d && d.cash_collected != null && [
+      mayor(d.cash_collected),
+      d.collected_by_role && t('collectedBy.' + d.collected_by_role, d.collected_by_role),
+    ].filter(Boolean).join(' · ')],
+    [t('depositProviderTotal'), d && mayor(d.provider_total)],
+    [t('depositCommission'), d && mayor(d.my_commission)],
     [t('paymentMethod'), method && t('methods.' + method, method)],
     [t('installments'), months && months > 1 && String(months)],
     ...receipts.map(r => [t('creditedReceipt'), money(r.amount_minor, r.currency, locale)]),

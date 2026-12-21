@@ -2894,6 +2894,25 @@
     "providers": "Booked providers",
     "bookings": "Bookings",
     "payments": "Booking payment",
+    "deposit": "Deposit",
+    "depositRemaining": "Left to collect",
+    "depositCollector": "Collected by",
+    "depositCash": "Cash collected",
+    "depositProviderTotal": "For the provider",
+    "depositCommission": "My commission",
+    "depositProof": {
+        "pending": "Under review",
+        "approved": "Approved",
+        "rejected": "Rejected"
+    },
+    "collector": {
+        "group": "The provider",
+        "admin": "Daricefy"
+    },
+    "collectedBy": {
+        "group": "by the provider",
+        "admin": "by Daricefy"
+    },
     "end": "End",
     "detail": "View details",
     "back": "Back",
