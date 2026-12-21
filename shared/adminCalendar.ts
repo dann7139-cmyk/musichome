@@ -275,7 +275,25 @@ export interface Provider {
     collected_by_role: OptionalText;
     provider_total: number | null;
     my_commission: number | null;
+    // sql/781. What the administrator owes this provider out of the deposit,
+    // and what has already been registered as transferred to them. A null is
+    // "unknown", never "zero": treating them alike would make an unregistered
+    // event look settled.
+    owed_from_deposit: number | null;
+    transferred_to_group: number | null;
+    last_transfer_at: OptionalText;
   } | null;
+}
+/**
+ * sql/781 — How much of the deposit is still owed to the provider. Lives here,
+ * not in SQL, so the arithmetic the administrator reads is covered by tests.
+ * Returns null when either side is unknown, so the interface can stay quiet
+ * instead of claiming a balance it cannot back.
+ */
+export function owedToProvider(p: Provider) {
+  const d = p.deposit;
+  if (!d || d.owed_from_deposit == null) return null;
+  return Math.round((d.owed_from_deposit - (d.transferred_to_group ?? 0)) * 100) / 100;
 }
 export interface CalendarDetail {
   entry: CalendarEntry;
@@ -506,6 +524,15 @@ export function providerLines(p: Provider, t: Translate, locale: string) {
     ].filter(Boolean).join(' · ')],
     [t('depositProviderTotal'), d && mayor(d.provider_total)],
     [t('depositCommission'), d && mayor(d.my_commission)],
+    // sql/781 — Lo que le toca al proveedor DE ESTE ANTICIPO, lo que ya se le
+    // transfirió y lo que falta. El pendiente solo se nombra cuando de verdad
+    // queda algo: un "faltan 0" se lee como una tarea abierta.
+    [t('depositOwedToProvider'), d && mayor(d.owed_from_deposit)],
+    [t('depositTransferred'), d && d.transferred_to_group != null && [
+      mayor(d.transferred_to_group),
+      d.last_transfer_at && civilDate(String(d.last_transfer_at).slice(0, 10)).toLocaleDateString(locale),
+    ].filter(Boolean).join(' · ')],
+    [t('depositStillOwed'), (() => { const n = owedToProvider(p); return n != null && n > 0 && mayor(n); })()],
     [t('paymentMethod'), method && t('methods.' + method, method)],
     [t('installments'), months && months > 1 && String(months)],
     ...receipts.map(r => [t('creditedReceipt'), money(r.amount_minor, r.currency, locale)]),

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { calendarView, civilDate, dateKey, detailLines, entryLines, loadDetail, loadMonth, makeEntries,
-  monthCells, moveMonth, providerCount, providerLines, canChangeCollector, loadTally } = require('../shared/adminCalendar.ts');
+  monthCells, moveMonth, providerCount, providerLines, canChangeCollector, loadTally, owedToProvider } = require('../shared/adminCalendar.ts');
 
 const event = {
   id: 'a', name: 'Boda', event_date: '2026-12-18', event_time: '18:00:00', end_time: '01:00:00',
@@ -196,6 +196,20 @@ test('deposit block: verified amount wins, nulls print nothing, absence hides ev
   const withDeposit = (deposit) => Object.fromEntries(providerLines(
     { reservation_id: '1', booking: { ...legacy, total_price: 10000, currency_code: 'MXN' }, deposit },
     tr, 'en-US'));
+
+  // sql/781 — what is still owed to the provider out of the deposit.
+  // 10,000 total with a 5,000 deposit and a 2,000 commission leaves 3,000 for
+  // the provider, which is the split the business actually uses.
+  const owedBase = { owed_from_deposit: 3000, transferred_to_group: null, last_transfer_at: null };
+  const owed = (over) => owedToProvider({ reservation_id: '1', deposit: { ...owedBase, ...over } });
+  assert.equal(owed({}), 3000);                                            // nada transferido aun
+  assert.equal(owed({ transferred_to_group: 1000 }), 2000);                // abonado a medias
+  assert.equal(owed({ transferred_to_group: 3000 }), 0);                   // saldado
+  assert.equal(owed({ transferred_to_group: 3500 }), -500);                // de mas: se ve, no se esconde
+  assert.equal(owed({ owed_from_deposit: null }), null);                   // no se sabe, no es cero
+  assert.equal(owedToProvider({ reservation_id: '1' }), null);             // sin anticipo
+  // Centavos: la resta no debe arrastrar binario (0.1 + 0.2 y familia).
+  assert.equal(owed({ owed_from_deposit: 3000.1, transferred_to_group: 1000.2 }), 1999.9);
 
   // Approved, collected by Daricefy: the six lines carry real figures.
   const full = withDeposit({
