@@ -171,12 +171,40 @@ export default function ProposalCarousel() {
   const handleHire = useCallback(async (proposal: ClientProposal) => {
     if (hiringId) return;
 
-    // Cotización PROGRAMADA: directo al checkout con la cotización (el
-    // checkout crea evento + reserva y la marca aceptada al pagar — mismo
-    // flujo que aceptar desde el detalle). Sin RPC express.
-    if (proposal.kind === 'scheduled' && proposal.raw) {
-      dismiss(proposal.id);   // cierra la tarjeta (y el sheet si era la única)
-      navigation.navigate('QuotePayment', { quote: proposal.raw });
+    // Cotización PROGRAMADA: va al DETALLE de la cotización, no directo al
+    // checkout.
+    //
+    // Antes navegaba a QuotePayment con `{ quote }`, es decir sin reserva
+    // creada todavía. Eso dejaba fuera el pago por ANTICIPO: la tarjeta de
+    // transferencia de QuotePaymentScreen exige `existingRes?.id`, porque las
+    // instrucciones de pago se piden con client_get_deposit_instructions, que
+    // recibe un reservation_id. Resultado: la misma cotización se podía pagar
+    // con anticipo desde "Mis cotizaciones" pero no desde aquí.
+    //
+    // El detalle sí llama client_accept_quote ANTES de navegar al cobro, así
+    // que al llegar a QuotePayment la reserva ya existe y aparecen TODOS los
+    // métodos, anticipo incluido. Es el mismo destino al que llega el cliente
+    // desde su lista de cotizaciones, así que no hay dos caminos distintos
+    // que mantener.
+    //
+    // NO se hace dismiss(): el cliente puede volverse del detalle sin aceptar
+    // y la propuesta tiene que seguir ahí. Cuando sí acepta, la cotización
+    // pasa a 'accepted', deja de cumplir el filtro del contexto
+    // (status IN ('quoted','responded')) y la tarjeta se cae sola por la
+    // suscripción de realtime.
+    if (proposal.kind === 'scheduled') {
+      // Sin id no hay a dónde ir, pero tampoco puede caer al camino exprés de
+      // abajo: ese dispara RPC de solicitudes exprés, que no tienen nada que
+      // ver con una cotización programada.
+      if (!proposal.raw?.id) {
+        Alert.alert(
+          'No pudimos abrir la cotización',
+          'Ábrela desde «Mis cotizaciones» para contratar y pagar.',
+          [{ text: 'Entendido' }],
+        );
+        return;
+      }
+      navigation.navigate('ClientQuoteDetail', { quoteId: proposal.raw.id });
       return;
     }
 

@@ -23,6 +23,9 @@ import RequestZoneMap from '../../components/requests/RequestZoneMap';
 import { eventCardCenter } from '../../utils/mapUtils';
 import { getClientActiveEvents, resolveEventContext } from '../../utils/eventBuilder';
 import { categoryKeyForGenre, FLAT_RATE_CATEGORIES } from '../../constants/providerCategories';
+// Mismo componente y misma aritmética que BookingScreen: el cliente ve lo
+// mismo venga por cotización o por contratación directa.
+import BreakSummary from '../../components/ui/BreakSummary';
 
 // Etiquetas de tipo de evento — se generan dentro del componente con `t`.
 const getEventTypeLabels = (t: TFunction): Record<string, string> => ({
@@ -282,7 +285,14 @@ export default function ClientQuoteDetailScreen({ route, navigation }: any) {
     );
   }
 
-  const isPending   = quote.status === 'quoted';
+  // 'responded' va junto a 'quoted' porque el carrusel de propuestas trata los
+  // dos como accionables (ClientProposalContext: status IN ('quoted',
+  // 'responded')) y ahora manda aquí. Sin esto, una cotización 'responded'
+  // llegaría a un callejón sin salida: se vería el detalle pero sin botón de
+  // aceptar. Hoy nadie escribe 'responded' en todo el código y no hay ninguna
+  // en la base, así que esto es defensivo; client_accept_quote tampoco filtra
+  // por estado, solo corta si ya está 'accepted'.
+  const isPending   = quote.status === 'quoted' || quote.status === 'responded';
   const isAccepted  = quote.status === 'accepted';
   const isCancelled = quote.status === 'rejected';
 
@@ -381,6 +391,23 @@ export default function ClientQuoteDetailScreen({ route, navigation }: any) {
             <Row label={t('clientQuoteDetailScreen.eventDetails.duration')}  value={t('clientQuoteDetailScreen.eventDetails.durationValue', { hours: quote.duration_hours })} />
           )}
           {quote.event_time ? <Row label={t('clientQuoteDetailScreen.eventDetails.time')} value={quote.event_time} /> : null}
+
+          {/* ── MÚSICA Y DESCANSOS (T2) ──────────────────────────────────
+              El cliente está a punto de aceptar: tiene que saber que «N
+              horas» incluyen descansos. `quote.break_type` llega siempre
+              (NOT NULL con DEFAULT 'A'), pero ese default NO es un acuerdo:
+              las pantallas donde el grupo responde una cotización ni
+              mencionan los descansos, así que nadie los ha confirmado.
+              Por eso va `confirmado={false}` — y seguirá así hasta que
+              exista un dato real de confirmación del proveedor.
+              Para comida, renta, foto, Luz y Sonido, comediante y MC el
+              componente no pinta nada: trabajan corrido. */}
+          <BreakSummary
+            contractHours={quote.duration_hours}
+            breakType={quote.break_type}
+            categoryKey={quoteCategoryKey}
+            confirmado={false}
+          />
         </View>
 
         {/* Horas extra disponibles */}

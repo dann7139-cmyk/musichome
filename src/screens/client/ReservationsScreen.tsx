@@ -1456,7 +1456,22 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
           style={({ pressed }) => [styles.payBtn, pressed && styles.payBtnPressed]}
           onPress={() => {
             if (r._isQuote && r._quoteData) {
-              // Cotización aceptada sin reserva creada → flujo nuevo
+              // Cotización YA 'accepted' a la que le falta la reserva (ver
+              // acceptedQuoteItems arriba): es un estado anómalo, no un paso
+              // normal del flujo. Este camino es su REPARACIÓN —
+              // QuotePaymentScreen llama client_accept_quote, que es
+              // idempotente, y crea la reserva que faltaba.
+              //
+              // Por eso aquí NO se manda al detalle de la cotización como sí
+              // se hace desde el carrusel de propuestas: el detalle vería
+              // status 'accepted', no dibujaría botón de aceptar y el cliente
+              // quedaría en un callejón sin salida, sin forma de reparar nada.
+              //
+              // Consecuencia conocida y aceptada: en este caso concreto no se
+              // ofrece pago por anticipo, porque las instrucciones bancarias
+              // necesitan un reservation_id que todavía no existe. Es un
+              // evento ya aceptado al que le falta su reserva, no una
+              // cotización nueva por contratar.
               navigation.navigate('QuotePayment', { quote: r._quoteData });
             } else {
               // Reserva existente (programada, express o desde cotización)
