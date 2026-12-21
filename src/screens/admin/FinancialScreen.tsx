@@ -1193,13 +1193,18 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
                 />
               </View>
 
-              {/* Row 2: Comisión plataforma + Pagado artistas */}
+              {/* Row 2: Comisión plataforma + Pagado artistas.
+                  La etiqueta de abajo ya NO lleva porcentaje: la tasa dejó de
+                  ser una sola. pricing_config la define por moneda, y hoy MXN
+                  va al 15% mientras USD y CAD siguen al 20%, así que escribir
+                  un número fijo mentiría en una de las dos. El importe que se
+                  muestra es el realmente cobrado, que es lo que importa. */}
               <View style={s.kpiRow}>
                 <KpiCard
                   icon={<CheckCircle size={16} color={COLORS.green} />}
                   label="Tu Comisión"
                   value={fmt(overview.ganancia_bruta)}
-                  sub="20% markup · ganancia plataforma"
+                  sub="markup de plataforma · ganancia real"
                   accent={COLORS.green}
                 />
                 <KpiCard
@@ -1263,7 +1268,10 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
               <View style={s.equationCard}>
                 <Text style={s.equationTitle}>Cómo se calcula tu ganancia</Text>
                 <View style={s.equationRow}>
-                  <Text style={s.eqLabel}>Tu comisión cobrada (20% markup)</Text>
+                  {/* Igual que arriba: la tasa es por moneda (MXN 15%, USD y
+                      CAD 20%), así que escribirla aquí seria mentir en una de
+                      las dos. */}
+                  <Text style={s.eqLabel}>Tu comisión cobrada (markup real)</Text>
                   <Text style={[s.eqValue, { color: COLORS.green }]} numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.7}>{fmt(overview.ganancia_bruta)}</Text>
                 </View>
                 <View style={s.equationRow}>
