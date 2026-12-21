@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next';
 import { supabase } from '../../config/supabase';
 import { isPaid, parseEventDateMX } from '../../utils/calculations';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
+import { ARMA_MI_FIESTA_VISIBLE } from '../../config/features';
 import Badge from '../../components/ui/Badge';
 import RequestZoneMap from '../../components/requests/RequestZoneMap';
 import { eventCardCenter, approxGroupLocation } from '../../utils/mapUtils';
@@ -121,6 +122,10 @@ function EventGroupHeader({ group, meta, t, dateLocale, navigation }: any) {
  * lista) y en el estado vacío.
  */
 function BuildPartyCta({ t, navigation, variant }: any) {
+  // Oculto durante el primer lanzamiento. Se apaga aquí, en el componente, para
+  // cubrir de una vez sus dos usos (estado vacío y en línea). El resto de la
+  // pestaña —eventos, reservas y su estado vacío— queda igual.
+  if (!ARMA_MI_FIESTA_VISIBLE) return null;
   const grande = variant === 'empty';
   return (
     <Pressable
@@ -198,7 +203,12 @@ export default function ClientReservationsScreen({ navigation, route }: any) {
     const [resData, quoteData, exprData, eventData] = await Promise.all([
       supabase
         .from('reservations')
-        .select('*, group:groups(id, name, genre, city, state, profile_image, owner_id), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price, event_type, latitude, longitude), event_request:event_requests!event_request_id(latitude, longitude, event_lat, event_lng), event_request_id, hours_count')
+        // `client:profiles!client_id(full_name)` lo necesita el ticket para el
+        // campo «De:». La pista `!client_id` es OBLIGATORIA: reservations.client_id
+        // tiene DOS claves foráneas —una a public.profiles y otra a auth.users—
+        // y sin ella PostgREST no sabe por cuál resolver. Mismo patrón que ya
+        // usa AdminTicketSearchScreen, donde sí se ve el nombre.
+        .select('*, group:groups(id, name, genre, city, state, profile_image, owner_id), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price, event_type, latitude, longitude), event_request:event_requests!event_request_id(latitude, longitude, event_lat, event_lng), event_request_id, hours_count, client:profiles!client_id(full_name)')
         .eq('client_id', uid)
         .order('created_at', { ascending: false })
         .range(from, to),
@@ -286,7 +296,17 @@ export default function ClientReservationsScreen({ navigation, route }: any) {
       if (acceptedIds.length > 0) {
         const { data: linkedRes } = await supabase
           .from('reservations')
-          .select('id,quote_id,folio,event_date,event_time,address,status,payment_status,total_price,event_started_at,event_ended_at,break_type,group_id,client_id,notes,platform_commission,group_earnings')
+          // Esta consulta también acaba alimentando el ticket: cuando la reserva
+          // no viene en la página cargada de `reservations`, el bloque de
+          // cotizaciones aceptadas devuelve ESTA fila (ver `q._reservation` más
+          // abajo). Sin `client` aquí, esos tickets seguirían con el «De:» vacío.
+          //
+          // NO se piden `platform_commission` ni `group_earnings`: son cifras
+          // internas (comisión de Daricefy y ganancia del proveedor) y el
+          // cliente solo debe ver «Total a pagar». Ninguna parte de esta
+          // pantalla ni del ticket las lee, así que pedirlas solo las enviaba
+          // al dispositivo del cliente sin usarlas.
+          .select('id,quote_id,folio,event_date,event_time,address,status,payment_status,total_price,event_started_at,event_ended_at,break_type,group_id,client_id,notes,client:profiles!client_id(full_name)')
           .in('quote_id', acceptedIds);
         linkedRes?.forEach(r => {
           if (r.quote_id) reservationByQuote[r.quote_id] = r;
@@ -837,7 +857,10 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
       if (isPaidStatus) return STATUS_MAP[r.status] ?? STATUS_MAP.pending;
       // Pago recién enviado — esperando que el webhook confirme
       if (isJustPaid) return { label: '⏳ Verificando pago...', variant: 'orange' as any };
-      if (r.payment_status === 'deposit_pending') return { label: '↩ Reintentar pago', variant: 'orange' as any };
+      // Comprobante de anticipo subido y en revisión del Admin. Antes decía
+      // "Reintentar pago", que con el flujo de sql/773 es falso y peligroso:
+      // su transferencia ya salió, lo que falta es que la confirmemos.
+      if (r.payment_status === 'deposit_pending') return { label: '⏳ Verificando tu transferencia', variant: 'orange' as any };
       return { label: '⚡ Pagar ahora', variant: 'orange' as any };
     }
     return STATUS_MAP[r.status] ?? STATUS_MAP.pending;
@@ -950,8 +973,15 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
 
   // Mostrar botón de pago si: pendiente/aceptada/confirmada + no pagado todavía.
   // Funciona para reservas programadas Y solicitudes express (ambas tienen total_price).
+  // sql/773: con un comprobante de anticipo esperando revisión NO se ofrece
+  // pagar. El dinero ya salió del banco del cliente y el Admin lo está
+  // verificando; invitarlo a pagar aquí es invitarlo a pagar dos veces. Si el
+  // Admin rechaza el comprobante, la reserva vuelve a 'unpaid' y el botón
+  // reaparece solo.
+  const depositUnderReview = r.payment_status === 'deposit_pending';
   const canPay =
     !isJustPaid &&
+    !depositUnderReview &&
     (r.status === 'pending' || r.status === 'pending_payment' || r.status === 'accepted' || r.status === 'confirmed') &&
     payAmount != null &&
     !isPaid(r.payment_status);
@@ -998,9 +1028,10 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
 
   const payCurrency = (r.currency_code ?? 'MXN') === 'USD' ? 'USD' : 'MXN';
   const { t } = useTranslation();
-  const payLabel = r.payment_status === 'deposit_pending'
-    ? t('reservations.btn_retry', { amount: payAmount?.toLocaleString() })
-    : t('reservations.btn_pay', { amount: payAmount?.toLocaleString(), currency: payCurrency });
+  // Ya no hay rama de "reintentar": con un anticipo en revisión el botón ni se
+  // dibuja (ver depositUnderReview arriba), así que la única etiqueta posible
+  // es la de pagar.
+  const payLabel = t('reservations.btn_pay', { amount: payAmount?.toLocaleString(), currency: payCurrency });
 
 
   const handleCancel = async () => {

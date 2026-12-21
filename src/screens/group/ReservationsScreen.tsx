@@ -127,6 +127,23 @@ function getPaymentChip(r: any, isHistory: boolean): ChipData {
       COLORS.muted2, COLORS.card2, COLORS.border);
   }
 
+  // Anticipo por transferencia: el cliente ya subió su comprobante y Daricefy
+  // lo está verificando contra el banco (sql/773). Va DESPUÉS de cancelada y
+  // rechazada, que siempre mandan.
+  //
+  // Por qué merece su propio chip: en cuanto entra el comprobante, el trigger
+  // de disponibilidad ya aparta la fecha del proveedor. Mostrarle nada más
+  // "Pendiente de pago" en gris lo dejaba sin saber por qué se le bloqueó un
+  // día. Pero tampoco puede decir "Confirmada": todavía no lo está, y el
+  // Admin puede rechazar el comprobante.
+  //
+  // Esto NO aparece con tarjeta, meses, OXXO ni SPEI: esos cubren el evento
+  // completo y se confirman solos, sin paso intermedio que mostrar.
+  if (r.payment_status === 'deposit_pending') {
+    return mkChip('◐  Posible evento · anticipo en revisión',
+      COLORS.blue, 'rgba(66,133,244,0.08)', 'rgba(66,133,244,0.30)');
+  }
+
   return mkChip('○  Pendiente de pago', COLORS.muted2, COLORS.card2, COLORS.border);
 }
 
