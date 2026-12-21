@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { calendarView, civilDate, dateKey, detailLines, entryLines, loadDetail, loadMonth, makeEntries,
-  monthCells, moveMonth, providerCount, providerLines, canChangeCollector } = require('../shared/adminCalendar.ts');
+  monthCells, moveMonth, providerCount, providerLines, canChangeCollector, loadTally } = require('../shared/adminCalendar.ts');
 
 const event = {
   id: 'a', name: 'Boda', event_date: '2026-12-18', event_time: '18:00:00', end_time: '01:00:00',
@@ -106,6 +106,40 @@ for (const directory of ['..', '../web']) {
     assert.equal(detail.entry.id, 'legacy');
     assert.equal(detail.providers.length, 1);
     assert.equal(detail.receiptsUnavailable, true);
+  });
+  test(directory + ' tallies both sources all time and never counts rows it did not fetch', async () => {
+    // A counting query answers with zero rows: the number travels in the
+    // content-range header. Mock it the same way the server does.
+    const counted = [];
+    const counts = { 'events|all': 18, 'events|past': 17, 'reservations|all': 4, 'reservations|past': 1 };
+    const db = client(async (input, options) => {
+      const url = new URL(input), params = url.searchParams;
+      const table = url.pathname.split('/').pop();
+      if (options.method === 'HEAD') {
+        const past = params.has('event_date');
+        if (table === 'reservations') assert.equal(params.get('event_id'), 'is.null');
+        if (past) assert.equal(params.get('event_date'), 'lt.2026-12-21');
+        counted.push(table + '|' + (past ? 'past' : 'all'));
+        const n = counts[table + '|' + (past ? 'past' : 'all')];
+        return new Response(null, { status: 200, headers: { 'content-range': '0-0/' + n } });
+      }
+      // The two "first ever" probes ask for a single oldest row.
+      assert.equal(params.get('order'), 'event_date.asc');
+      assert.equal(params.get('limit'), '1');
+      return Response.json(table === 'events' ? [{ event_date: '2026-07-13' }] : [{ event_date: '2025-11-02' }]);
+    });
+
+    const tally = await loadTally(db, '2026-12-21', signal());
+    assert.deepEqual(tally, { total: 22, done: 18, upcoming: 4, firstDate: '2025-11-02' });
+    assert.deepEqual(counted.sort(), ['events|all', 'events|past', 'reservations|all', 'reservations|past']);
+
+    // A failing count must not be read as a zero: an administrator would take
+    // "0 events ever" as fact.
+    const broken = client(async (input, options) =>
+      options.method === 'HEAD'
+        ? new Response(null, { status: 403 })
+        : Response.json([{ event_date: '2026-01-01' }]));
+    await assert.rejects(loadTally(broken, '2026-12-21', signal()));
   });
   test(directory + ' reads receipts only for the selected event and preserves unlisted reservations', async () => {
     const reads = [];

@@ -7,7 +7,7 @@ import { supabase } from "@/lib/supabase";
 // web/ porque el despliegue sube solo esta carpeta y un import hacia arriba
 // falla en Vercel. Ver web/scripts/sync-shared.mjs.
 import i18n from "@/shared/adminCalendarI18n.json";
-import { canChangeCollector, civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, monthCells, providerLines, type CalendarEntry, type Provider, type Translate } from "@/shared/adminCalendar";
+import { canChangeCollector, civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, loadTally, monthCells, providerLines, type CalendarEntry, type Provider, type Translate } from "@/shared/adminCalendar";
 import { useAdminCalendar, useCalendarRead } from "@/shared/useAdminCalendar";
 
 const panel = "rounded-2xl border border-brand-border bg-brand-card p-4 sm:p-5";
@@ -88,6 +88,35 @@ function CollectorPicker({ p, tr, onDone }: { p: Provider; tr: Translate; onDone
   </div>;
 }
 
+/**
+ * Conteo de TODA la historia, lo que la vista del mes no puede responder:
+ * cuántos eventos van desde el primero, cuántos ya se hicieron y cuántos les
+ * faltan por tocar a los proveedores. Se pide solo cuando el resumen está
+ * abierto, y no depende del mes que se esté viendo.
+ */
+function Tally({ today, tr, locale }: { today: string; tr: Translate; locale: string }) {
+  const read = useCallback((signal: AbortSignal) => loadTally(supabase, today, signal), [today]);
+  const query = useCalendarRead(read, true);
+  const v = query.value;
+  return <section className="rounded-xl border border-brand-border bg-brand-card p-3">
+    <p className="text-xs font-bold text-brand-green">{tr("tallyTitle")}</p>
+    {query.loading && <p role="status" className="mt-1 text-sm">{tr("loading")}</p>}
+    {query.failed && <p role="alert" className="mt-1 text-sm">
+      {tr("error")} <button className={button} onClick={query.refresh}>{tr("retry")}</button>
+    </p>}
+    {v && <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-sm">
+      {([["tallyTotal", v.total], ["tallyDone", v.done], ["tallyUpcoming", v.upcoming]] as const).map(([k, n]) =>
+        <div key={k} className="flex gap-2">
+          <dt className="text-brand-muted">{tr(k)}</dt><dd className="font-bold text-brand-text">{n}</dd>
+        </div>)}
+      {v.firstDate && <div className="flex gap-2">
+        <dt className="text-brand-muted">{tr("tallyFirst")}</dt>
+        <dd className="text-brand-text">{civilDate(v.firstDate).toLocaleDateString(locale, { day: "numeric", month: "long", year: "numeric" })}</dd>
+      </div>}
+    </dl>}
+  </section>;
+}
+
 function Detail({ item, tr, locale, close }: { item: CalendarEntry; tr: Translate; locale: string; close: () => void }) {
   const read = useCallback((signal: AbortSignal) => loadDetail(supabase, item.kind, item.id, signal), [item.kind, item.id]);
   const query = useCalendarRead(read, true);
@@ -152,6 +181,10 @@ export default function AdminCalendar() {
         <div key={key} className="flex-1 rounded-xl border border-brand-border bg-brand-card p-3">
           <dt className="text-xs text-brand-muted">{tr(key)}</dt><dd className="mt-1 text-xl font-bold">{cal.totals[key]}</dd>
         </div>)}</dl>}
+      {/* El histórico va en su propio bloque debajo del resumen del mes, para
+          que no se confunda un número con el otro: arriba es este mes, aquí es
+          desde que existe la plataforma. */}
+      {openPanel === "summary" && <Tally today={cal.today} tr={tr} locale={locale} />}
       {openPanel === "filters" && <fieldset className="flex flex-wrap items-end gap-2 rounded-xl border border-brand-border p-3">
         <legend className="px-2 text-sm font-semibold">{tr("filters")}</legend>
         {filterKeys.map(k => <label key={k} className="flex min-w-32 flex-1 flex-col gap-1 text-xs text-brand-muted">

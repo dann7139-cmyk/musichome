@@ -56,6 +56,11 @@
     "collectorMeGo": "Voy yo",
     "collectorSaved": "Listo. Se le aviso al proveedor y al cliente.",
     "collectorFailed": "No se pudo cambiar quien cobra",
+    "tallyTitle": "Desde el principio",
+    "tallyTotal": "Eventos en total",
+    "tallyDone": "Ya realizados",
+    "tallyUpcoming": "Por realizar",
+    "tallyFirst": "Primer evento",
     "depositProof": {
       "pending": "Por revisar",
       "approved": "Aprobado",
@@ -230,6 +235,11 @@
     "collectorMeGo": "I'll go",
     "collectorSaved": "Done. The provider and the client were notified.",
     "collectorFailed": "Could not change who collects",
+    "tallyTitle": "Since the beginning",
+    "tallyTotal": "Events in total",
+    "tallyDone": "Already done",
+    "tallyUpcoming": "Still to perform",
+    "tallyFirst": "First event",
     "depositProof": {
       "pending": "Under review",
       "approved": "Approved",

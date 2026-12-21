@@ -1,5 +1,5 @@
 import { ArrowLeft, ChevronLeft, ChevronRight, RefreshCw } from 'lucide-react-native';
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useMemo, useState } from 'react';
 import { ActivityIndicator, FlatList, Pressable, ScrollView, StyleSheet, Text, View, useColorScheme } from 'react-native';
 import { useIsFocused } from '@react-navigation/native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -8,8 +8,8 @@ import { supabase } from '../../config/supabase';
 import { CLIENT_COLORS, COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import { useAuth } from '../../context/AuthContext';
 import Particles from '../../components/ui/Particles';
-import { civilDate, entryLines, entryTitle, fieldLabel, filterKeys, monthCells, type FilterKey } from '../../../shared/adminCalendar';
-import { useAdminCalendar } from '../../../shared/useAdminCalendar';
+import { civilDate, entryLines, entryTitle, fieldLabel, filterKeys, loadTally, monthCells, type FilterKey } from '../../../shared/adminCalendar';
+import { useAdminCalendar, useCalendarRead } from '../../../shared/useAdminCalendar';
 
 export default function AdminCalendarScreen({ navigation }: any) {
   const { t, i18n } = useTranslation();
@@ -21,6 +21,15 @@ export default function AdminCalendarScreen({ navigation }: any) {
   const cal = useAdminCalendar(supabase, focused && allowed, profile?.id);
   const [openPanel, setOpenPanel] = useState<'filters' | 'summary' | null>(null);
   const [openFilter, setOpenFilter] = useState<FilterKey | null>(null);
+  // Conteo de TODA la historia, que el mes por sí solo no puede responder:
+  // cuántos eventos van desde el primero, cuántos ya se hicieron y cuántos les
+  // faltan por tocar a los proveedores. Se pide una sola vez al abrir el
+  // resumen, no en cada cambio de mes, porque no depende del mes.
+  const readTally = useCallback(
+    (signal: AbortSignal) => loadTally(supabase, cal.today, signal),
+    [cal.today],
+  );
+  const tally = useCalendarRead(readTally, focused && allowed && openPanel === 'summary', profile?.id);
   const light = useColorScheme() === 'light';
   const colors = light ? CLIENT_COLORS : COLORS;
   const styles = useMemo(() => makeStyles(colors), [colors]);
@@ -71,6 +80,24 @@ export default function AdminCalendarScreen({ navigation }: any) {
               {(['month', 'today', 'upcoming', 'confirmed', 'pending', 'legacy'] as const).map(key =>
                 (key !== 'legacy' || cal.totals.legacy > 0) && (key !== 'today' || cal.month === cal.today.slice(0, 7)) &&
                 <Text key={key} style={styles.summaryText}>{tr(key)} · {cal.totals[key]}</Text>)}
+            </View>}
+            {/* Histórico completo. Va en su propia tira debajo del resumen del
+                mes para que no se confunda un número con el otro: arriba es
+                este mes, aquí es desde que existe la plataforma. */}
+            {openPanel === 'summary' && <View style={styles.summary}>
+              <Text style={styles.summaryTitle}>{tr('tallyTitle')}</Text>
+              {tally.loading && <ActivityIndicator color={colors.green} />}
+              {tally.failed && <Pressable accessibilityRole="button" onPress={tally.refresh}>
+                <Text style={styles.summaryText}>{tr('error')} · {tr('retry')}</Text>
+              </Pressable>}
+              {tally.value && <>
+                <Text style={styles.summaryText}>{tr('tallyTotal')} · {tally.value.total}</Text>
+                <Text style={styles.summaryText}>{tr('tallyDone')} · {tally.value.done}</Text>
+                <Text style={styles.summaryText}>{tr('tallyUpcoming')} · {tally.value.upcoming}</Text>
+                {!!tally.value.firstDate && <Text style={styles.summaryText}>
+                  {tr('tallyFirst')} · {civilDate(tally.value.firstDate).toLocaleDateString(locale, { day: 'numeric', month: 'long', year: 'numeric' })}
+                </Text>}
+              </>}
             </View>}
             {openPanel === 'filters' && <View style={styles.filterPanel}>
               <View style={styles.controls}>
@@ -135,6 +162,9 @@ const makeStyles = (COLORS: typeof CLIENT_COLORS) => StyleSheet.create({
   action: { minHeight: 44, paddingHorizontal: 12, alignItems: 'center', justifyContent: 'center', borderRadius: RADIUS.md, backgroundColor: COLORS.card, borderColor: COLORS.border, borderWidth: 1 },
   summary: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: SPACING.xl, marginBottom: 12 },
   summaryText: { fontSize: 12, color: COLORS.muted2, padding: 6, backgroundColor: COLORS.card2, borderRadius: 6 },
+  // Encabezado de la tira del histórico: ocupa el renglón completo para que se
+  // lea como un bloque aparte del resumen del mes.
+  summaryTitle: { width: '100%', fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.green },
   filterPanel: { marginHorizontal: 12, marginBottom: 10 },
   optionRow: { gap: 6, paddingVertical: 6 },
   link: { fontFamily: FONTS.bodySemiBold, color: COLORS.green, marginTop: 6 },

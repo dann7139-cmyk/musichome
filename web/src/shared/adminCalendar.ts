@@ -17,14 +17,29 @@ interface ReadQuery extends PromiseLike<Result> {
   abortSignal(signal: AbortSignal): ReadQuery;
   maybeSingle(): PromiseLike<Result>;
 }
+interface CountResult { count: number | null; error: unknown }
+interface CountQuery extends PromiseLike<CountResult> {
+  gte(column: string, value: string): CountQuery;
+  lt(column: string, value: string): CountQuery;
+  is(column: string, value: null): CountQuery;
+  abortSignal(signal: AbortSignal): CountQuery;
+}
 interface Reader {
-  from(table: string): { select(columns: string): unknown };
+  from(table: string): { select(columns: string, options?: { count: 'exact'; head: true }): unknown };
   rpc(name: 'admin_get_event_detail', params: { p_event_id: string }): {
     abortSignal(signal: AbortSignal): PromiseLike<Result>;
   };
 }
 function select(db: Reader, table: 'events' | 'reservations' | 'payment_receipts', fields: string) {
   return db.from(table).select(fields) as ReadQuery;
+}
+/**
+ * Counting query: the server returns the number of matching rows and NO rows at
+ * all. Used for the all-time tally, where transferring every historical row
+ * just to measure its length would get slower every month.
+ */
+function countOnly(db: Reader, table: 'events' | 'reservations') {
+  return db.from(table).select('id', { count: 'exact', head: true }) as CountQuery;
 }
 type OptionalText = string | null;
 interface EventRow {
@@ -343,6 +358,50 @@ export async function loadDetail(db: Reader, kind: CalendarEntry['kind'], id: st
   byId.forEach(b => detail.providers.push({ reservation_id: b.id, group_name: b.group?.name ?? null,
     genre: b.group?.genre ?? null, status: b.status, total_price: b.total_price, currency: b.currency_code, booking: b, quote: b.quote }));
   return detail;
+}
+export interface EventTally {
+  /** Everything ever, from the very first booking. */
+  total: number;
+  /** Already happened: their date is before today. */
+  done: number;
+  /** Still to be performed by the providers. */
+  upcoming: number;
+  /** Date of the very first one, or null when there is nothing yet. */
+  firstDate: OptionalText;
+}
+/**
+ * All-time tally, for the question the month view cannot answer: how many
+ * events have there been since the beginning, how many are already done and
+ * how many the providers still have to perform.
+ *
+ * Adds up the SAME two sources the month view does — canonical `events` plus
+ * legacy reservations with no `event_id` — so the tally can never disagree
+ * with the grid the administrator is looking at.
+ *
+ * Every query is a count with `head`, so the server answers with a number and
+ * zero rows. Fetching the history just to measure its length would get slower
+ * every month.
+ */
+export async function loadTally(db: Reader, today: string, signal: AbortSignal): Promise<EventTally> {
+  const [evAll, evDone, resAll, resDone, firstEv, firstRes] = await Promise.all([
+    countOnly(db, 'events').abortSignal(signal),
+    countOnly(db, 'events').lt('event_date', today).abortSignal(signal),
+    countOnly(db, 'reservations').is('event_id', null).abortSignal(signal),
+    countOnly(db, 'reservations').is('event_id', null).lt('event_date', today).abortSignal(signal),
+    select(db, 'events', 'event_date').order('event_date').limit(1).abortSignal(signal),
+    select(db, 'reservations', 'event_date').is('event_id', null).order('event_date').limit(1).abortSignal(signal),
+  ]);
+  for (const r of [evAll, evDone, resAll, resDone, firstEv, firstRes]) {
+    if (r.error) throw r.error;
+  }
+  const total = (evAll.count ?? 0) + (resAll.count ?? 0);
+  const done = (evDone.count ?? 0) + (resDone.count ?? 0);
+  const earliest = [firstEv, firstRes]
+    .flatMap(r => (Array.isArray(r.data) ? r.data : []) as { event_date: OptionalText }[])
+    .map(row => row.event_date)
+    .filter((d): d is string => !!d)
+    .sort();
+  return { total, done, upcoming: total - done, firstDate: earliest[0] ?? null };
 }
 function money(minor: number, currency: string, locale: string) {
   return (minor / 100).toLocaleString(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2 }) + ' ' + currency;
