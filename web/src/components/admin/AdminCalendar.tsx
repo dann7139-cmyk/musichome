@@ -7,7 +7,7 @@ import { supabase } from "@/lib/supabase";
 // web/ porque el despliegue sube solo esta carpeta y un import hacia arriba
 // falla en Vercel. Ver web/scripts/sync-shared.mjs.
 import i18n from "@/shared/adminCalendarI18n.json";
-import { civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, monthCells, providerLines, type CalendarEntry, type Translate } from "@/shared/adminCalendar";
+import { canChangeCollector, civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, monthCells, providerLines, type CalendarEntry, type Provider, type Translate } from "@/shared/adminCalendar";
 import { useAdminCalendar, useCalendarRead } from "@/shared/useAdminCalendar";
 
 const panel = "rounded-2xl border border-brand-border bg-brand-card p-4 sm:p-5";
@@ -33,6 +33,61 @@ function DayList({ entries, tr, locale, open }: { entries: CalendarEntry[]; tr: 
     {entries.length > limit && <button className={button} onClick={() => setLimit(n => n + 25)}>{tr("more")} ({entries.length - limit})</button>}
   </div>;
 }
+/**
+ * sql/775 + sql/780 — El administrador elige aquí mismo si va él a cobrar el
+ * resto en efectivo, sin cruzarse a Finanzas → Anticipos.
+ *
+ * Es la única escritura de todo el calendario, que por lo demás sigue siendo
+ * de lectura. canChangeCollector replica las guardas del RPC para no dibujar
+ * un botón que el servidor vaya a rechazar, pero igual se lee la respuesta:
+ * entre que se pinta y se pulsa, alguien pudo registrar el cobro desde otra
+ * pantalla.
+ */
+function CollectorPicker({ p, tr, onDone }: { p: Provider; tr: Translate; onDone: () => void }) {
+  const [saving, setSaving] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const current = p.deposit?.collector ?? "group";
+
+  const choose = async (collector: "group" | "admin") => {
+    if (saving) return;
+    setSaving(true);
+    setFailed(null);
+    const { data, error } = await supabase.rpc("admin_set_remaining_collector", {
+      p_reservation_id: p.reservation_id,
+      p_collector: collector,
+    });
+    setSaving(false);
+    if (error || !data?.ok) {
+      setFailed(String(data?.detalle ?? data?.error ?? error?.message ?? ""));
+      return;
+    }
+    onDone();
+  };
+
+  return <div className="mt-3 border-t border-brand-border pt-3">
+    <p className="text-xs font-semibold text-brand-muted">{tr("collectorChange")}</p>
+    <div className="mt-2 flex gap-2">
+      {(["group", "admin"] as const).map(opt => (
+        <button
+          key={opt}
+          type="button"
+          disabled={saving}
+          aria-pressed={current === opt}
+          onClick={() => choose(opt)}
+          className={`min-h-11 flex-1 rounded-xl border px-3 py-2 text-sm font-semibold disabled:opacity-50 ${
+            current === opt
+              ? "border-brand-green bg-brand-green/15 text-brand-green"
+              : "border-brand-border bg-brand-card2 text-brand-muted hover:border-brand-green"
+          }`}
+        >
+          {opt === "admin" ? tr("collectorMeGo") : tr("collector.group")}
+        </button>
+      ))}
+    </div>
+    {failed && <p role="alert" className="mt-2 text-xs text-red-400">{tr("collectorFailed")} {failed}</p>}
+  </div>;
+}
+
 function Detail({ item, tr, locale, close }: { item: CalendarEntry; tr: Translate; locale: string; close: () => void }) {
   const read = useCallback((signal: AbortSignal) => loadDetail(supabase, item.kind, item.id, signal), [item.kind, item.id]);
   const query = useCalendarRead(read, true);
@@ -54,6 +109,7 @@ function Detail({ item, tr, locale, close }: { item: CalendarEntry; tr: Translat
       <h3 className="my-4 font-bold">{tr("contractsAndQuotes")} · {d.providers.length}</h3>
       <div className="grid gap-3 md:grid-cols-2">{d.providers.map(p => <article key={p.reservation_id} className={panel}>
         <h4 className="font-semibold">{p.group_name || "—"}</h4><Facts rows={providerLines(p, tr, locale)} />
+        {canChangeCollector(p) && <CollectorPicker p={p} tr={tr} onDone={query.refresh} />}
       </article>)}</div>
     </>}
   </section>;

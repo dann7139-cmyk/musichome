@@ -380,6 +380,27 @@ function bookingSchedule(b: DetailBooking, locale: string) {
   date.setDate(date.getDate() + Math.floor(end / 1440));
   return label + ' · ' + start + ' – ' + (end >= 1440 ? date.toLocaleDateString(locale) + ' · ' : '') + endTime;
 }
+/**
+ * sql/780 — Whether the administrator may still change who collects the cash
+ * left over on this booking. Mirrors every guard inside
+ * admin_set_remaining_collector so no interface offers a button that the RPC
+ * is going to refuse:
+ *   · only a real reservation, never a pending quote
+ *   · only a deposit booking with something actually left to collect, which is
+ *     what a positive `remaining` encodes
+ *   · not once the cash has been collected, because by then it is history
+ *   · not on a cancelled or rejected booking
+ * Deliberately NOT a server round trip: it decides whether to draw a control.
+ */
+export function canChangeCollector(p: Provider) {
+  const d = p.deposit;
+  const status = p.booking ? p.booking.status : p.status;
+  return !!d
+    && !p.reservation_id.startsWith('quote-')
+    && d.remaining != null && d.remaining > 0
+    && d.cash_collected == null
+    && !['cancelled', 'rejected'].includes(status ?? '');
+}
 export function providerLines(p: Provider, t: Translate, locale: string) {
   const q = p.quote;
   const equipment = [q?.needs_sound, q?.needs_lighting, q?.needs_stage, q?.needs_led]

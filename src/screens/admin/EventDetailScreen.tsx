@@ -1,12 +1,12 @@
 import { ArrowLeft, Store, Volume2 } from 'lucide-react-native';
-import React, { useCallback, useMemo } from 'react';
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, Text, View, useColorScheme } from 'react-native';
+import React, { useCallback, useMemo, useState } from 'react';
+import { ActivityIndicator, Alert, Pressable, ScrollView, StyleSheet, Text, View, useColorScheme } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { useTranslation } from 'react-i18next';
 import { supabase } from '../../config/supabase';
 import { CLIENT_COLORS, COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import { useAuth } from '../../context/AuthContext';
-import { detailLines, entryTitle, fieldLabel, loadDetail, providerLines } from '../../../shared/adminCalendar';
+import { canChangeCollector, detailLines, entryTitle, fieldLabel, loadDetail, providerLines } from '../../../shared/adminCalendar';
 import { useCalendarRead } from '../../../shared/useAdminCalendar';
 
 export default function AdminEventDetailScreen({ navigation, route }: any) {
@@ -23,6 +23,32 @@ export default function AdminEventDetailScreen({ navigation, route }: any) {
   const colors = useColorScheme() === 'light' ? CLIENT_COLORS : COLORS;
   const s = useMemo(() => makeStyles(colors), [colors]);
   const lines = detail && detailLines(detail, tr, locale);
+
+  // sql/775 + sql/780 — El Admin decide aquí mismo si va él a cobrar el resto
+  // en efectivo, sin salir del calendario. Antes había que cruzarse a
+  // Finanzas → Anticipos para lo mismo.
+  //
+  // Es la ÚNICA escritura de esta pantalla, que por lo demás sigue siendo de
+  // lectura. Se apoya en canChangeCollector, que replica las guardas del RPC
+  // para no ofrecer un botón que el servidor vaya a rechazar; aun así se lee
+  // la respuesta, porque entre que se dibuja y se toca alguien pudo registrar
+  // el cobro desde otra pantalla.
+  const [saving, setSaving] = useState<string | null>(null);
+  const setCollector = async (reservationId: string, collector: 'group' | 'admin') => {
+    if (saving) return;
+    setSaving(reservationId);
+    const { data, error } = await supabase.rpc('admin_set_remaining_collector', {
+      p_reservation_id: reservationId,
+      p_collector: collector,
+    });
+    setSaving(null);
+    if (error || !data?.ok) {
+      Alert.alert(tr('collectorFailed'), String(data?.detalle ?? data?.error ?? error?.message ?? ''));
+      return;
+    }
+    Alert.alert(tr('collectorSaved'));
+    query.refresh();
+  };
   return <SafeAreaView edges={['top']} style={s.container}>
     <View style={s.header}>
       <Pressable accessibilityRole="button" accessibilityLabel={tr('back')} onPress={() => navigation.goBack()} hitSlop={12}>
@@ -59,6 +85,26 @@ export default function AdminEventDetailScreen({ navigation, route }: any) {
           {detail.providers.map(p => <View key={p.reservation_id} style={s.providerCard}>
             <View style={s.providerRow}><Store size={16} color={colors.muted2} /><Text style={s.providerName}>{p.group_name || '—'}</Text></View>
             {providerLines(p, tr, locale).map(([label, value], i) => <Text key={i} style={s.eventClient}>{label} · {value}</Text>)}
+            {canChangeCollector(p) && <View style={s.collectorBox}>
+              <Text style={s.collectorLabel}>{tr('collectorChange')}</Text>
+              <View style={s.collectorRow}>
+                {(['group', 'admin'] as const).map(opt => {
+                  const active = (p.deposit?.collector ?? 'group') === opt;
+                  return <Pressable
+                    key={opt}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active, disabled: saving === p.reservation_id }}
+                    disabled={saving === p.reservation_id}
+                    onPress={() => setCollector(p.reservation_id, opt)}
+                    style={[s.collectorBtn, active && s.collectorBtnOn, saving === p.reservation_id && { opacity: 0.5 }]}
+                  >
+                    <Text style={[s.collectorBtnText, active && s.collectorBtnTextOn]}>
+                      {opt === 'admin' ? tr('collectorMeGo') : tr('collector.group')}
+                    </Text>
+                  </Pressable>;
+                })}
+              </View>
+            </View>}
           </View>)}
         </>}
     </ScrollView>
@@ -95,4 +141,16 @@ const makeStyles = (COLORS: typeof CLIENT_COLORS) => StyleSheet.create({
   },
   providerRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 },
   providerName: { flex: 1, fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text },
+  // sql/780 — selector de quién cobra el resto en efectivo.
+  collectorBox: { marginTop: 10, paddingTop: 10, borderTopWidth: 1, borderTopColor: COLORS.border, gap: 8 },
+  collectorLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.muted2 },
+  collectorRow: { flexDirection: 'row', gap: 8 },
+  collectorBtn: {
+    flex: 1, minHeight: 44, justifyContent: 'center', alignItems: 'center',
+    paddingHorizontal: 10, borderRadius: RADIUS.md,
+    borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.card2,
+  },
+  collectorBtnOn: { borderColor: COLORS.green, backgroundColor: 'rgba(0,230,118,0.12)' },
+  collectorBtnText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, textAlign: 'center' },
+  collectorBtnTextOn: { color: COLORS.green },
 });

@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { calendarView, civilDate, dateKey, detailLines, entryLines, loadDetail, loadMonth, makeEntries,
-  monthCells, moveMonth, providerCount, providerLines } = require('../shared/adminCalendar.ts');
+  monthCells, moveMonth, providerCount, providerLines, canChangeCollector } = require('../shared/adminCalendar.ts');
 
 const event = {
   id: 'a', name: 'Boda', event_date: '2026-12-18', event_time: '18:00:00', end_time: '01:00:00',
@@ -216,6 +216,49 @@ test('deposit block: verified amount wins, nulls print nothing, absence hides ev
                    'depositProviderTotal', 'depositCommission']) {
     assert.ok(!(k in ninguno), k + ' must not appear without a deposit');
   }
+});
+
+// sql/780 — the gate that decides whether the calendar draws the collector
+// buttons at all. It must refuse every case the RPC refuses, or the
+// administrator gets a button that fails.
+test('collector picker only appears where the RPC would accept the change', () => {
+  const base = {
+    payment_status: 'deposit_paid', deposit_amount: 5000, remaining: 5000,
+    proof: { status: 'approved', declared_amount: 5000, confirmed_amount: 5000, reviewed_at: null },
+    collector: 'group', cash_collected: null, collected_by_role: null,
+    provider_total: 8000, my_commission: 2000,
+  };
+  const prov = (over = {}, deposit = base) => ({
+    reservation_id: '1', status: 'confirmed', group_name: null, genre: null, total_price: 10000,
+    deposit, ...over,
+  });
+
+  assert.equal(canChangeCollector(prov()), true);
+
+  // No deposit at all: card, OXXO or SPEI paid the whole event. The absent
+  // key is built by hand on purpose — passing undefined through the helper
+  // would hit its default parameter and silently restore the deposit.
+  assert.equal(canChangeCollector(prov({}, null)), false);
+  assert.equal(canChangeCollector({ reservation_id: '1', status: 'confirmed', group_name: null, genre: null, total_price: 10000 }), false);
+
+  // Nothing left to collect.
+  assert.equal(canChangeCollector(prov({}, { ...base, remaining: 0 })), false);
+  assert.equal(canChangeCollector(prov({}, { ...base, remaining: null })), false);
+
+  // Already collected: by then it is history, not a decision.
+  assert.equal(canChangeCollector(prov({}, { ...base, cash_collected: 5000 })), false);
+  assert.equal(canChangeCollector(prov({}, { ...base, cash_collected: 0 })), false);
+
+  // A pending quote has no reservation to attach the plan to.
+  assert.equal(canChangeCollector(prov({ reservation_id: 'quote-9' })), false);
+
+  // Dead bookings.
+  for (const status of ['cancelled', 'rejected']) {
+    assert.equal(canChangeCollector(prov({ status })), false, status);
+  }
+  // The booking row wins over the provider summary when both are present.
+  assert.equal(canChangeCollector({ ...prov(), booking: { ...legacy, status: 'cancelled' } }), false);
+  assert.equal(canChangeCollector({ ...prov(), booking: { ...legacy, status: 'confirmed' } }), true);
 });
 
 test('ambiguous states, absent receipts and other currencies never produce a balance', () => {

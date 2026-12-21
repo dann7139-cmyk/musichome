@@ -2900,6 +2900,10 @@
     "depositCash": "Efectivo cobrado",
     "depositProviderTotal": "Para el proveedor",
     "depositCommission": "Mi comision",
+    "collectorChange": "Quien cobra el resto",
+    "collectorMeGo": "Voy yo",
+    "collectorSaved": "Listo. Se le aviso al proveedor y al cliente.",
+    "collectorFailed": "No se pudo cambiar quien cobra",
     "depositProof": {
         "pending": "Por revisar",
         "approved": "Aprobado",
