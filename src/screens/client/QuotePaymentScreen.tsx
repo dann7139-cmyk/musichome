@@ -92,7 +92,13 @@ interface PayMethodDef {
 // componente, donde el hook useTranslation ya está disponible.
 const getPaymentMethods = (t: TFunction): PayMethodDef[] => [
   {
-    key: 'card', enabled: true, emoji: '💳', title: t('quotePaymentScreen.methods.card.title'),
+    // Pedido 2026-12-21: apagar el pago COMPLETO con tarjeta (este método,
+    // la tarjeta de un solo cobro) para empujar al cliente hacia el anticipo
+    // por transferencia, que al admin no le cobra Stripe. NO toca 'msi'
+    // (pagar a meses, otro método) ni 'spei'/'cash' (Conekta, OXXO/SPEI):
+    // esos tres son caminos de cobro distintos y siguen intactos.
+    // enabled:false en vez de borrar el bloque: un solo valor para reactivarlo.
+    key: 'card', enabled: false, emoji: '💳', title: t('quotePaymentScreen.methods.card.title'),
     lines: [
       t('quotePaymentScreen.methods.card.line1'),
       t('quotePaymentScreen.methods.card.line2'),
