@@ -935,6 +935,35 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                 </Pressable>
                 <Text style={[s.trBankLabel, { marginTop: 10 }]}>{t('quotePaymentScreen.transfer.holder')}</Text>
                 <Text style={s.trBankValue}>{transferInfo?.titular ?? '—'}</Text>
+
+                {/* sql/779 — Referencia de pago: el folio de la reserva, que ya
+                    viene generado desde que la reserva nace (trigger
+                    trg_generate_folio). Sin esto el Admin no podía cotejar el
+                    movimiento de su estado de cuenta contra un evento
+                    concreto: con dos clientes transfiriendo importes
+                    parecidos el mismo día, dependía de la foto y la memoria.
+                    Se muestra copiable igual que la CLABE. */}
+                {transferInfo?.folio ? (
+                  <>
+                    <Text style={[s.trBankLabel, { marginTop: 10 }]}>
+                      {t('quotePaymentScreen.transfer.concept')}
+                    </Text>
+                    <Pressable
+                      onPress={async () => {
+                        await Clipboard.setStringAsync(String(transferInfo.folio));
+                        Alert.alert(
+                          t('quotePaymentScreen.transfer.conceptCopied'),
+                          t('quotePaymentScreen.transfer.copiedMsg'),
+                        );
+                      }}
+                    >
+                      <Text style={s.trClabe}>{transferInfo.folio}</Text>
+                      <Text style={s.trCopyHint}>{t('quotePaymentScreen.transfer.tapToCopy')}</Text>
+                    </Pressable>
+                    <Text style={s.trNotes}>{t('quotePaymentScreen.transfer.conceptHint')}</Text>
+                  </>
+                ) : null}
+
                 <View style={s.trAmountRow}>
                   <Text style={s.trAmountLabel}>{t('quotePaymentScreen.transfer.minimum')}</Text>
                   <Text style={s.trAmountValue}>

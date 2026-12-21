@@ -24,6 +24,10 @@ import { Spinner, EmptyBox, Modal, inputCls, labelCls } from "./ui";
 
 interface Proof {
   proof_id: string; reservation_id: string; client_name: string | null;
+  // sql/779. `folio` es la referencia que el cliente pone de concepto en su
+  // transferencia; `transfer_reference` es la clave de rastreo que le da SU
+  // banco. Son cosas distintas y las dos sirven para cotejar.
+  folio: string | null;
   group_name: string | null; event_date: string | null;
   total_price: number; currency: string; declared_amount: number;
   minimo_requerido: number; cubre_el_minimo: boolean;
@@ -275,6 +279,12 @@ export default function DepositsManager() {
                   <span className="text-xs text-brand-muted">{fecha(d.event_date)}</span>
                 </div>
                 <p className="text-xs text-brand-muted">{d.group_name ?? "Proveedor"}</p>
+                {/* sql/779 — es el concepto que el cliente puso en la
+                    transferencia: con esto se cotejan los movimientos del
+                    estado de cuenta contra un evento concreto. */}
+                {d.folio && (
+                  <p className="text-xs font-bold text-brand-green">Referencia: {d.folio}</p>
+                )}
                 <p className="text-lg font-bold text-white">{money(d.declared_amount, d.currency)}</p>
                 <p className="text-xs text-brand-muted">
                   Total {money(d.total_price, d.currency)} · mínimo {money(d.minimo_requerido, d.currency)}
@@ -440,6 +450,15 @@ export default function DepositsManager() {
             <p className="mb-3 text-xs text-brand-muted">
               {proofModal.client_name ?? "Cliente"} · total {money(proofModal.total_price, proofModal.currency)}
               <br />Declaró {money(proofModal.declared_amount, proofModal.currency)} · mínimo {money(proofModal.minimo_requerido, proofModal.currency)}
+              {/* sql/779 — aquí es donde se escribe el importe verificado con
+                  el banco abierto al lado, así que la referencia tiene que
+                  estar a la vista en este mismo punto. */}
+              {proofModal.folio && (
+                <>
+                  <br /><span className="font-bold text-brand-green">Referencia: {proofModal.folio}</span>
+                  {proofModal.transfer_reference ? ` · rastreo ${proofModal.transfer_reference}` : ""}
+                </>
+              )}
             </p>
 
             {/* Se recalcula con lo que escribas abajo */}

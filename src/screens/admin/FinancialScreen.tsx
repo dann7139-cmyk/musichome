@@ -1432,6 +1432,17 @@ export default function AdminFinancialScreen({ navigation, route }: any) {
                     {d.event_date ? new Date(d.event_date).toLocaleDateString('es-MX', { day: '2-digit', month: 'short', year: 'numeric' }) : '—'}
                     {d.transferred_at ? ` · transferido ${new Date(d.transferred_at).toLocaleDateString('es-MX', { day: '2-digit', month: 'short' })}` : ''}
                   </Text>
+                  {/* sql/779 — El folio es lo que el cliente pone de concepto
+                      en su transferencia, así que es con lo que se cotejan los
+                      movimientos del estado de cuenta. Va arriba del todo, y
+                      aparte la clave de rastreo que el cliente escribió, que
+                      es otra cosa: esa la da su banco. */}
+                  {d.folio ? (
+                    <Text style={[s.payoutType, { color: COLORS.green, fontWeight: '700', marginTop: 2 }]}>
+                      Referencia: {d.folio}
+                      {d.transfer_reference ? ` · rastreo ${d.transfer_reference}` : ''}
+                    </Text>
+                  ) : null}
                   <View style={{ flexDirection: 'row', justifyContent: 'space-between', marginTop: 8 }}>
                     <Text style={s.payoutType}>Total del evento</Text>
                     <Text style={s.payoutType}>{fmt(Number(d.total_price ?? 0))} {d.currency}</Text>
