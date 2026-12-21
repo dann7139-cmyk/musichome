@@ -1,0 +1,106 @@
+# ============================================================================
+# .easignore — VARIANTE B (OPTIMIZADA): excluye .git/ del archivo
+#
+# AVISO: mientras este archivo exista, EAS DEJA DE USAR los .gitignore del
+# proyecto (eas-cli 24.6.0, build/vcs/local.js:22 — "if .easignore exists,
+# .gitignore files are not used"). Por eso aqui se repiten TODAS las
+# protecciones del .gitignore raiz, de supabase/.gitignore y de
+# web/.gitignore. NO BORRAR las secciones de secretos ni de dependencias.
+# ============================================================================
+
+# --- Variables de entorno -------------------------------------------------
+# Hoy el proyecto no necesita ningun .env para compilar (la config vive en
+# src/config/supabase.ts y App.tsx). OJO: si algun dia se anade un .env de
+# raiz con variables EXPO_PUBLIC_* que el build deba inyectar, habra que
+# excepcionarlo aqui con una regla de negacion (!.env.produccion, etc.).
+.env
+.env.*
+.env*.local
+.env.keys
+
+# --- Secretos, credenciales y certificados --------------------------------
+/credenciales/
+*.jks
+*.keystore
+*.p8
+*.p12
+*.pfx
+*.key
+*.pem
+*.cer
+*.crt
+*.der
+*.mobileprovision
+*.certSigningRequest
+*.ppk
+*.asc
+*.gpg
+*.kdbx
+google-services.json
+GoogleService-Info.plist
+credentials.json
+id_rsa*
+id_dsa*
+id_ecdsa*
+id_ed25519*
+
+# --- Config de gestores de paquetes (pueden llevar tokens) ----------------
+.npmrc
+.yarnrc
+.yarnrc.yml
+.netrc
+_netrc
+
+# --- Dependencias, caches y artefactos de build ---------------------------
+node_modules/
+.expo/
+dist/
+web-build/
+expo-env.d.ts
+.kotlin/
+*.orig.*
+.metro-health-check*
+npm-debug.*
+yarn-debug.*
+yarn-error.*
+.DS_Store
+*.tsbuildinfo
+app-example
+/ios
+/android
+
+# --- Replica de supabase/.gitignore ---------------------------------------
+.branches
+.temp
+
+# --- Replica de web/.gitignore --------------------------------------------
+.vercel
+
+# --- Historial de git (99,5 MB) -------------------------------------------
+# Verificado en eas-cli 24.6.0 (build/metadata.js:48-52 y
+# build/vcs/clients/git.js:213-237): el hash, el mensaje de commit y el
+# estado del arbol se leen del .git LOCAL del proyecto, no del archivo
+# subido. EAS soporta esta regla de forma explicita (local.js:187-193).
+.git
+
+# --- Material que NO pertenece al build de la app movil -------------------
+sql/
+*.sql
+ENTREGA_S1_para_revision.txt
+.f1/
+para_asesor/
+para_asesor.zip
+web/
+docs/
+demo/
+arvi/
+supabase/
+deno.lock
+RESERVATIONS_LOGIC_UPDATE.md
+
+# --- Ruido local de herramientas ------------------------------------------
+.vscode/
+.claude/
+.claude-code.json
+expo_web2.log
+*.log
