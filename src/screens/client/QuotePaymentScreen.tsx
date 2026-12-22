@@ -717,6 +717,57 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
           </View>
         )}
 
+        {/* ── Anticipo por transferencia (sql/773) ────────────────────────────
+            Petición 2026-12-21: que se note más, para que paguen más por aquí
+            — es la única vía que no paga comisión de procesador (tarjeta,
+            meses, SPEI y OXXO sí la pagan). Por eso ahora va PRIMERO en la
+            lista (antes se dibujaba hasta el final, después de los otros
+            métodos) y lleva borde+fondo verde y el pill "⭐ Recomendado"
+            SIEMPRE. Ese pill y su animación ya existían en el código para
+            los métodos del arreglo de abajo, pero ningún método los usaba.
+            Solo si la reserva ya existe Y el admin cargó los datos bancarios.
+            Si falta cualquiera de las dos cosas, no aparece: más vale no
+            ofrecerlo que ofrecerlo y dejar al cliente sin a dónde transferir. */}
+        {!!existingRes?.id && transferInfo?.disponible && (
+          transferInfo?.ya_enviado ? (
+            <View style={[s.methodCard, { opacity: 0.85 }]}>
+              <Text style={s.methodEmoji}>🧾</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={s.methodTitle}>{t('quotePaymentScreen.transfer.pendingTitle')}</Text>
+                <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.pendingLine')}</Text>
+              </View>
+            </View>
+          ) : (
+            <Pressable
+              style={[s.methodCard, s.methodCardRec, s.depositGlow, loading && { opacity: 0.5 }]}
+              onPress={() => setTransferOpen(true)}
+              disabled={loading}
+            >
+              <Text style={s.methodEmoji}>🏦</Text>
+              <View style={{ flex: 1 }}>
+                <View style={s.methodTitleRow}>
+                  <Text style={s.methodTitle}>{t('quotePaymentScreen.transfer.cardTitle')}</Text>
+                  <View style={s.methodTag}>
+                    <Text style={s.methodTagText}>
+                      {t('quotePaymentScreen.transfer.cardTag', { percent: Number(transferInfo?.porcentaje_minimo ?? 50) })}
+                    </Text>
+                  </View>
+                  <Animated.View style={[s.recPill, { transform: [{ scale: recPulse }] }]}>
+                    <Text style={s.recPillText}>{t('quotePaymentScreen.recommendedPill')}</Text>
+                  </Animated.View>
+                </View>
+                <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.cardLine1')}</Text>
+                <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.cardLine2')}</Text>
+              </View>
+              <View style={s.methodRight}>
+                <Text style={s.methodAmt}>
+                  ${Number(transferInfo?.minimo ?? 0).toLocaleString()}
+                </Text>
+              </View>
+            </Pressable>
+          )
+        )}
+
         {PAYMENT_METHODS.filter((m) => m.enabled).map((m) => {
           const isMsi = !!m.expandsMonths;
           const busy  = busyKey === m.key;
@@ -841,47 +892,6 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
             </View>
           );
         })}
-
-        {/* ── Anticipo por transferencia (sql/773) ────────────────────────────
-            Solo si la reserva ya existe Y el admin cargó los datos bancarios.
-            Si falta cualquiera de las dos cosas, no aparece: más vale no
-            ofrecerlo que ofrecerlo y dejar al cliente sin a dónde transferir. */}
-        {!!existingRes?.id && transferInfo?.disponible && (
-          transferInfo?.ya_enviado ? (
-            <View style={[s.methodCard, { opacity: 0.85 }]}>
-              <Text style={s.methodEmoji}>🧾</Text>
-              <View style={{ flex: 1 }}>
-                <Text style={s.methodTitle}>{t('quotePaymentScreen.transfer.pendingTitle')}</Text>
-                <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.pendingLine')}</Text>
-              </View>
-            </View>
-          ) : (
-            <Pressable
-              style={[s.methodCard, loading && { opacity: 0.5 }]}
-              onPress={() => setTransferOpen(true)}
-              disabled={loading}
-            >
-              <Text style={s.methodEmoji}>🏦</Text>
-              <View style={{ flex: 1 }}>
-                <View style={s.methodTitleRow}>
-                  <Text style={s.methodTitle}>{t('quotePaymentScreen.transfer.cardTitle')}</Text>
-                  <View style={s.methodTag}>
-                    <Text style={s.methodTagText}>
-                      {t('quotePaymentScreen.transfer.cardTag', { percent: Number(transferInfo?.porcentaje_minimo ?? 50) })}
-                    </Text>
-                  </View>
-                </View>
-                <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.cardLine1')}</Text>
-                <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.cardLine2')}</Text>
-              </View>
-              <View style={s.methodRight}>
-                <Text style={s.methodAmt}>
-                  ${Number(transferInfo?.minimo ?? 0).toLocaleString()}
-                </Text>
-              </View>
-            </Pressable>
-          )
-        )}
 
         {/* ── Beneficios Daricefy ─────────────────────────────────────────────── */}
         <View style={s.benefits}>
@@ -1151,6 +1161,12 @@ const s = StyleSheet.create({
   },
   methodCardRec: {
     borderWidth: 1.5, borderColor: COLORS.green,
+  },
+  // Fondo verde clavo, solo para el anticipo: es el único método que además
+  // del borde lleva tinte de fondo, para que destaque incluso antes de leer
+  // el texto. Petición 2026-12-21.
+  depositGlow: {
+    backgroundColor: COLORS.greenMuted,
   },
   methodEmoji:    { fontSize: 20, width: 26, textAlign: 'center', marginTop: 1 },
   methodTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 3 },
