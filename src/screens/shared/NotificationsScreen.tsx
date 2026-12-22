@@ -876,12 +876,21 @@ export default function NotificationsScreen({ navigation }: any) {
         const screen = rawScreen ? (LEGACY_SCREENS[rawScreen] ?? rawScreen) : undefined;
         if (screen) {
           // Reembolso manual → abrir el panel financiero YA en la pestaña 💸;
-          // ticket para descargar → abrir el Expediente directo en esa reserva
+          // ticket para descargar → abrir el Expediente directo en esa reserva;
+          // comprobante de anticipo / efectivo cobrado sin transferir → pestaña
+          // 🧾 Anticipos. Sin esto, el admin tocaba la notificación de
+          // "Comprobante de anticipo por revisar" o "Efectivo cobrado: falta
+          // transferir" y llegaba a Finanzas en el tab Resumen, no en la cola
+          // que la propia notificación anuncia — tenía que tocar otra vez.
+          // Verificado que SOLO sql/773 y sql/775 mandan admin_alert con
+          // screen='AdminFinancial'; ningún otro aviso se vería afectado.
           const params = notif.data?.manual_refund_id
             ? { initialTab: 'refunds' }
-            : (screen === 'AdminTicketSearch' && notif.data?.reservation_id
-                ? { reservationId: notif.data.reservation_id }
-                : undefined);
+            : (screen === 'AdminFinancial' && notif.type === 'admin_alert'
+                ? { initialTab: 'deposits' }
+                : (screen === 'AdminTicketSearch' && notif.data?.reservation_id
+                    ? { reservationId: notif.data.reservation_id }
+                    : undefined));
           try { navigation.navigate(screen as any, params); } catch { /* pantalla inválida */ }
         }
         break;
