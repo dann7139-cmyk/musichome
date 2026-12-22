@@ -386,7 +386,6 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
         // Financial: grupo gana adjTotal; cliente paga clientPrice (tarifa añadida encima)
         earnings={earnings}
         contadoPublico={clientPrice}
-        transferOfferPreview={proposalCurrency === 'MXN' && platformFee >= 100}
         commission={platformFee}
         commPct={String(commRate)}
         ownerNet={ownerNet}
