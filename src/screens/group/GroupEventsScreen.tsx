@@ -258,6 +258,16 @@ function EventCard({ reservation: r, navigation, showMap = false, userLocation =
             <Text style={st.liveBtnText}>🔴 Evento en curso — Ver en vivo</Text>
           </View>
         )}
+        {/* «Aceptada» por sí sola no dice si al cliente ya se le cobró o
+            sigue debiendo el anticipo — es el mismo texto para ambos casos.
+            Esta línea aclara eso sin tocar el badge (lo pidió el usuario al
+            probar el flujo de anticipo 2026-12-21). */}
+        {r.status === 'accepted' && !isPaid && !isNoShow && (
+          <View style={st.countdownRow}>
+            <Clock size={11} color={COLORS.orange} />
+            <Text style={[st.countdownText, { color: COLORS.orange }]}>Esperando que el cliente pague el anticipo</Text>
+          </View>
+        )}
         {showCountdown && countdown ? (
           <View style={st.countdownRow}>
             <Clock size={11} color={COLORS.green} />
