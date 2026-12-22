@@ -439,6 +439,14 @@ export default function NotificationsScreen({ navigation }: any) {
             .createSignedUrl(receiptPath, 3600);
           if (signed?.signedUrl) { await WebBrowser.openBrowserAsync(signed.signedUrl); break; }
         }
+        // Anticipo aprobado / efectivo cobrado (sql/773, sql/775): el aviso
+        // dice "te transferimos a tu Wallet" — llevar ahí, no al detalle de
+        // la reserva. Los avisos de reembolso/payout de abajo no traen este
+        // screen, así que no les afecta.
+        if (notif.data?.screen === 'Wallet') {
+          navigation.navigate('Wallet');
+          break;
+        }
         // Cliente (reembolso emitido) → su reserva en Mis Eventos;
         // grupo (payout) → su reserva. Antes el cliente no ruteaba a nada.
         await goToReservation(role === 'group');
