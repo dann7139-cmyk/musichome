@@ -722,9 +722,13 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
             — es la única vía que no paga comisión de procesador (tarjeta,
             meses, SPEI y OXXO sí la pagan). Por eso ahora va PRIMERO en la
             lista (antes se dibujaba hasta el final, después de los otros
-            métodos) y lleva borde+fondo verde y el pill "⭐ Recomendado"
-            SIEMPRE. Ese pill y su animación ya existían en el código para
-            los métodos del arreglo de abajo, pero ningún método los usaba.
+            cuatro) y lleva borde verde y el pill "⭐ Recomendado" SIEMPRE, no
+            solo cuando hay un descuento activo (`transferOffer`). Fondo verde
+            en TODA la tarjeta se probó y se quitó: dejaba ilegibles las
+            líneas de texto en gris/negro encima — el verde se queda solo en
+            el pill y en el total con descuento, no en el fondo.
+            Ese pill y su animación ya existían en el código para los métodos
+            del arreglo de abajo, pero ningún método los usaba todavía.
             Solo si la reserva ya existe Y el admin cargó los datos bancarios.
             Si falta cualquiera de las dos cosas, no aparece: más vale no
             ofrecerlo que ofrecerlo y dejar al cliente sin a dónde transferir. */}
@@ -739,7 +743,7 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
             </View>
           ) : (
             <Pressable
-              style={[s.methodCard, s.methodCardRec, s.depositGlow, loading && { opacity: 0.5 }]}
+              style={[s.methodCard, s.methodCardRec, loading && { opacity: 0.5 }]}
               onPress={() => setTransferOpen(true)}
               disabled={loading}
             >
@@ -1161,12 +1165,6 @@ const s = StyleSheet.create({
   },
   methodCardRec: {
     borderWidth: 1.5, borderColor: COLORS.green,
-  },
-  // Fondo verde clavo, solo para el anticipo: es el único método que además
-  // del borde lleva tinte de fondo, para que destaque incluso antes de leer
-  // el texto. Petición 2026-12-21.
-  depositGlow: {
-    backgroundColor: COLORS.greenMuted,
   },
   methodEmoji:    { fontSize: 20, width: 26, textAlign: 'center', marginTop: 1 },
   methodTitleRow: { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 3 },
