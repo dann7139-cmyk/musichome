@@ -44,3 +44,20 @@ app-example
 
 # credenciales reales de cuentas admin — JAMAS subir esto a git
 /credenciales/
+
+# ── Salida de compilacion de la web ──────────────────────────────────────────
+# web/.next se habia subido a git por error: son artefactos que se regeneran
+# en cada build y ensucian cada commit (2026-12-26).
+web/.next/
+web/out/
+
+# ── Registros ────────────────────────────────────────────────────────────────
+*.log
+
+# ── Material pesado que no pertenece al repo de codigo ───────────────────────
+# Videos de presentacion y demos: 23 MB cada uno. Git los guarda PARA SIEMPRE
+# aunque se borren despues.
+*.mp4
+/demo/
+/.discount-android/
+/.discount-edge/
