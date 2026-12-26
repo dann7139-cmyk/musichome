@@ -249,6 +249,38 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
     );
   };
 
+  // 🏙️ Ciudades sugeridas para no escribirlas a mano.
+  //
+  // Antes la ciudad era texto libre y una letra distinta dejaba el anuncio
+  // invisible: la comparacion era exacta. sql/811 ya la volvio tolerante a
+  // mayusculas, espacios y acentos, pero sigue siendo mejor TOCAR que
+  // escribir — "Gdl" o "Guadalajara Jal." no los salva ninguna
+  // normalizacion (reportado 2026-12-26).
+  const [ciudadesSugeridas, setCiudadesSugeridas] = useState<string[]>([]);
+  useEffect(() => {
+    let vivo = true;
+    void supabase.rpc('get_active_cities').then(({ data }) => {
+      if (!vivo || !Array.isArray(data)) return;
+      const nombres = (data as any[])
+        .map(c => String(c.name ?? '').trim())
+        .filter(Boolean);
+      setCiudadesSugeridas(Array.from(new Set(nombres)).sort((a, b) => a.localeCompare(b, 'es')));
+    });
+    return () => { vivo = false; };
+  }, []);
+
+  const agregarCiudad = (city: string) => {
+    const limpia = city.trim();
+    if (!limpia) return;
+    // Sin repetir, sin importar como se escriba
+    const yaEsta = locationCities.some(
+      c => c.trim().toLowerCase() === limpia.toLowerCase(),
+    );
+    if (yaEsta) return;
+    setLocationCities(prev => [...prev, limpia]);
+    setCityInput('');
+  };
+
   // ── Paso 3: paquete ──────────────────────────────────────────────────────
   const [packages,        setPackages]        = useState<AdPackage[]>([]);
   const [selectedPackage, setSelectedPackage] = useState<AdPackage | null>(preSelected ?? null);
@@ -1584,33 +1616,51 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                           style={[s.input, { flex: 1 }]}
                           value={cityInput}
                           onChangeText={setCityInput}
-                          placeholder="Ej: Guadalajara"
+                          placeholder="Busca tu ciudad…"
                           placeholderTextColor={COLORS.muted}
                           autoCapitalize="words"
                           autoCorrect={false}
-                          onSubmitEditing={() => {
-                            const city = cityInput.trim();
-                            if (city && !locationCities.includes(city)) {
-                              setLocationCities(prev => [...prev, city]);
-                              setCityInput('');
-                            }
-                          }}
+                          onSubmitEditing={() => agregarCiudad(cityInput)}
                         />
                         <Pressable
                           style={[s.cityAddBtn, !cityInput.trim() && { opacity: 0.4 }]}
                           disabled={!cityInput.trim()}
-                          onPress={() => {
-                            const city = cityInput.trim();
-                            if (city && !locationCities.includes(city)) {
-                              setLocationCities(prev => [...prev, city]);
-                              setCityInput('');
-                            }
-                          }}
+                          onPress={() => agregarCiudad(cityInput)}
                         >
                           <Text style={s.cityAddBtnText}>+ Agregar</Text>
                         </Pressable>
                       </View>
                     )}
+
+                    {/* Ciudades para TOCAR, no para escribir. El recuadro de
+                        arriba solo filtra esta lista; escribir a mano queda
+                        como salida de emergencia para una ciudad que aun no
+                        este en el catalogo. */}
+                    {((locationType === 'city' && locationCities.length < 1) ||
+                      (locationType === 'multi_city' && locationCities.length < 5)) &&
+                      ciudadesSugeridas.length > 0 && (() => {
+                        const buscado = cityInput.trim().toLowerCase();
+                        const lista = ciudadesSugeridas
+                          .filter(c => !buscado || c.toLowerCase().includes(buscado))
+                          .filter(c => !locationCities.some(x => x.trim().toLowerCase() === c.toLowerCase()))
+                          .slice(0, 24);
+                        if (lista.length === 0) {
+                          return (
+                            <Text style={[s.labelOptional, { marginTop: 8 }]}>
+                              No está en la lista. Escríbela tal cual y toca “+ Agregar”.
+                            </Text>
+                          );
+                        }
+                        return (
+                          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6, marginTop: 10 }}>
+                            {lista.map(c => (
+                              <Pressable key={c} style={s.cityChip} onPress={() => agregarCiudad(c)}>
+                                <Text style={s.cityChipText}>📍 {c}</Text>
+                              </Pressable>
+                            ))}
+                          </View>
+                        );
+                      })()}
                   </View>
                 )}
               </View>
