@@ -161,7 +161,10 @@ export const NON_MUSICIAN_GENRES = new Set<string>([
 // funcionando igual (splitGenres devuelve un arreglo de 1).
 export function splitGenres(genre: string | null | undefined): string[] {
   if (!genre) return [];
-  return genre.split('/').map(g => g.trim()).filter(Boolean);
+  // La barra de Sonido / Iluminación pertenece al nombre del servicio.
+  return genre.split(/(Sonido \/ Iluminación)/g)
+    .flatMap(part => LUZ_SONIDO_GENRES.includes(part) ? [part] : part.split('/'))
+    .map(g => g.trim()).filter(Boolean);
 }
 
 export function genreMatches(groupGenre: string | null | undefined, target: string | null | undefined): boolean {
@@ -188,6 +191,63 @@ export function categoryKeyForGenre(genre: string | null | undefined): string | 
     if (found) return found.key;
   }
   return null;
+}
+
+/**
+ * ¿Este proveedor tiene FORMACIÓN, o sea integrantes que suben al escenario y
+ * entre los que se reparte la ganancia del evento?
+ *
+ * Pedido real 2026-12-22, al crear la primera cuenta de taquería: "la taquería
+ * no tiene que tener cómo añadir integrante, ni los otros servicios; solo
+ * música". Y es cierto: una taquería tiene empleados, no integrantes — nadie
+ * reparte la taquiza entre los taqueros desde la app, y el chat de formación y
+ * las invitaciones de membresía no le sirven de nada.
+ *
+ * Solo 'grupo' (las bandas). Solista, DJ, comediante y maestro de ceremonias
+ * son una persona; comida, renta, terraza, fotografía y sonido son negocios.
+ * Si algún día un show de payasos o personajes necesita repartir entre su
+ * elenco, 'espectaculo' se agrega aquí y con eso basta — la pantalla lee esto,
+ * no vuelve a decidir por su cuenta.
+ */
+/**
+ * Emoji de la categoría del proveedor, para los huecos donde aún no hay foto.
+ * Antes siempre era una guitarra: una taquería sin foto de portada se veía con
+ * 🎸 (pedido 2026-12-22). Sin categoría reconocida cae en el 🎵 de siempre.
+ */
+export function categoryEmoji(genre: string | null | undefined): string {
+  const key = categoryKeyForGenre(genre);
+  return PROVIDER_CATEGORIES.find(cat => cat.key === key)?.emoji ?? '🎵';
+}
+
+export const LINEUP_CATEGORIES = new Set<string>(['grupo']);
+export function hasLineup(genre: string | null | undefined): boolean {
+  const key = categoryKeyForGenre(genre);
+  return !!key && LINEUP_CATEGORIES.has(key);
+}
+
+/**
+ * ¿A este proveedor le aplica Express (solicitudes de última hora)?
+ *
+ * ESPEJO EXACTO de dispatch_express_request en la base, que es quien decide de
+ * verdad a quién se le reparte una solicitud express:
+ *   · 'terraza'  → nunca; es un lugar, no sale corriendo a un evento.
+ *   · 'comida'   → solo si express_enabled = true (Daricefy se lo activa a mano;
+ *                  una barra de mixología sí puede llegar en una hora, una
+ *                  taquiza para 150 no).
+ *   · los demás  → sí.
+ *
+ * Se lee de aquí para no dibujarle a un proveedor un interruptor de Express que
+ * el servidor nunca va a honrar (pedido 2026-12-22). Si la regla cambia en la
+ * base, cambia aquí también — es una copia, no una segunda fuente de verdad.
+ */
+export function expressApplies(
+  genre: string | null | undefined,
+  expressEnabled: boolean | null | undefined,
+): boolean {
+  const key = categoryKeyForGenre(genre);
+  if (key === 'terraza') return false;
+  if (key === 'comida') return expressEnabled === true;
+  return true;
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -310,6 +370,13 @@ export interface CategoryDetailField {
   // perfil o videos aparece que ven... el cliente ya sabe o que ve").
   // Default true (se pregunta a ambos) si se omite.
   askClient?: boolean;
+  // false = es una pregunta PARA EL CLIENTE y no se le muestra al proveedor en
+  // su perfil. Reportado el 2026-12-22 al llenar el perfil de una taquería:
+  // "aparecen unas cosas como si estuviera llenando una cotización como si
+  // fuera cliente". Y era literal — a la taquería se le preguntaba por
+  // "restricciones alimentarias o alergias", que son las del cliente y sus
+  // invitados, no las de la cocina. Default true si se omite.
+  askProvider?: boolean;
 }
 
 // Categorías con preguntas propias (ni equipo musical ni "sonido solo").
@@ -329,7 +396,8 @@ export const CATEGORY_DETAIL_FIELDS: Record<string, CategoryDetailField[]> = {
       ],
     },
     {
-      key: 'dietary_notes', type: 'text',
+      // Las alergias las declara el CLIENTE, no la cocina.
+      key: 'dietary_notes', type: 'text', askProvider: false,
       labelKey: 'categoryDetails.comida.dietaryNotes.label',
       placeholderKey: 'categoryDetails.comida.dietaryNotes.placeholder',
     },
@@ -352,7 +420,8 @@ export const CATEGORY_DETAIL_FIELDS: Record<string, CategoryDetailField[]> = {
       ],
     },
     {
-      key: 'logistics_notes', type: 'text',
+      // Cantidades y horarios los pone el cliente al pedir, no el proveedor.
+      key: 'logistics_notes', type: 'text', askProvider: false,
       labelKey: 'categoryDetails.renta.logisticsNotes.label',
       placeholderKey: 'categoryDetails.renta.logisticsNotes.placeholder',
     },
@@ -383,7 +452,8 @@ export const CATEGORY_DETAIL_FIELDS: Record<string, CategoryDetailField[]> = {
       ],
     },
     {
-      key: 'wants_games_package', type: 'chips',
+      // "¿Quieres paquete con juegos?" — pregunta dirigida al cliente.
+      key: 'wants_games_package', type: 'chips', askProvider: false,
       labelKey: 'categoryDetails.espectaculo.gamesPackage.label',
       options: [
         { key: 'si', labelKey: 'categoryDetails.espectaculo.gamesPackage.options.si' },
@@ -447,7 +517,9 @@ export const CATEGORY_DETAIL_FIELDS: Record<string, CategoryDetailField[]> = {
   ],
   fotografos: [
     {
-      key: 'coverage_type', type: 'multiChips',
+      // "¿Qué cobertura NECESITAS?" — la pide el cliente, no la declara el
+      // fotógrafo en su perfil.
+      key: 'coverage_type', type: 'multiChips', askProvider: false,
       labelKey: 'categoryDetails.fotografos.coverageType.label',
       options: [
         { key: 'fotos',  labelKey: 'categoryDetails.fotografos.coverageType.options.fotos' },

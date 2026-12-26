@@ -1,3 +1,4 @@
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Lock, Mail } from 'lucide-react-native';
 import * as WebBrowser from 'expo-web-browser';
@@ -216,9 +217,7 @@ export default function IntroScreen({ navigation }: any) {
               <Animated.View style={{ alignItems: 'center', opacity: logoOpacity, transform: [{ scale: logoScale }] }}>
                 {/* Marca (2026-09-05) — el logo real, igual que en Splash/Login */}
                 <Image source={require('../../../assets/images/icon.png')} style={s.logoMark} resizeMode="contain" />
-                <Text style={s.logoText} adjustsFontSizeToFit numberOfLines={1}>
-                  Darice<Text style={s.logoX}>fy</Text>
-                </Text>
+                <DaricefyWordmark width={186} color={COLORS.text} />
                 <View style={s.lineContainer}>
                   <Animated.View style={[s.line, { width: lineWidth }]} />
                 </View>
@@ -328,13 +327,6 @@ const s = StyleSheet.create({
   // ── Hero / logo ───────────────────────────────────────────────
   hero: { alignItems: 'center', marginBottom: 32 },
   logoMark: { width: 64, height: 64, marginBottom: 10 },
-  logoText: {
-    fontFamily: FONTS.title, fontSize: 34,
-    color: COLORS.text, letterSpacing: -0.5, textAlign: 'center',
-  },
-  logoX: {
-    color: COLORS.green,
-  },
   lineContainer: { width: '75%', height: 2, overflow: 'hidden', marginTop: 10, alignSelf: 'center' },
   line: { height: 2, backgroundColor: COLORS.green, borderRadius: 1, opacity: 0.7 },
 

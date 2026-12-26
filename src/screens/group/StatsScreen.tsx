@@ -2,7 +2,7 @@
  * GroupStatsScreen — Estadísticas avanzadas del grupo.
  * 5 tabs: Resumen · Finanzas · Comercial · Reputación · Zona
  */
-import React, { useEffect, useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -16,6 +16,9 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import {
   ArrowLeft, BarChart2, DollarSign, MapPin, Star, TrendingUp,
 } from 'lucide-react-native';
+import { useFocusEffect } from '@react-navigation/native';
+import { loadGroupBookings } from '../../utils/loadGroupBookings';
+import { groupRevenue, groupMoney, localDay } from '../../utils/groupStats';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 
@@ -23,9 +26,6 @@ import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 
 function fmt(n: number) {
   return n.toLocaleString('es-MX', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
-}
-function fmtM(n: number) {
-  return `$${fmt(n)}`;
 }
 function pct(n: number) {
   return `${Math.round(n)}%`;
@@ -123,76 +123,66 @@ export default function GroupStatsScreen({ navigation }: any) {
   const [reservations, setReservations] = useState<any[]>([]);
   const [quotes,       setQuotes]       = useState<any[]>([]);
   const [group,        setGroup]        = useState<any>(null);
-  const [monthlyData,  setMonthlyData]  = useState<any[]>([]);
-
-  useEffect(() => { loadAll(); }, []);
-
-  const onRefresh = async () => { setRefreshing(true); await loadAll(); setRefreshing(false); };
-
-  const loadAll = async () => {
-    setLoading(true);
-    const { data: grpRaw } = await supabase.rpc('get_my_group').maybeSingle();
-    if (!grpRaw) { setLoading(false); return; }
-    const grp = grpRaw as any;
-
-    const [resRes, quotesRes, grpRes, monthRes] = await Promise.all([
-      // 🔒 Solo datos del grupo: sin total_price ni comisiones — el grupo
-      // no debe RECIBIR información financiera de la plataforma
-      supabase.from('reservations')
-        .select('status, payment_status, payout_status, group_earnings, event_date, event_time, created_at, event_city')
-        .eq('group_id', grp.id),
-      supabase.from('quotes')
-        .select('status, created_at')
-        .eq('group_id', grp.id),
-      supabase.from('groups')
-        .select('name, rating, average_rating, nivel, reputation_points, city, country')
-        .eq('id', grp.id)
-        .single(),
-      supabase.rpc('get_group_monthly_earnings', { p_group_id: grp.id, p_months: 6 }),
-    ]);
-
-    setReservations(resRes.data ?? []);
-    setQuotes(quotesRes.data ?? []);
-    setGroup(grpRes.data);
-    setMonthlyData(monthRes.data ?? []);
-    setLoading(false);
-  };
-
-  // ── Calculations ─────────────────────────────────────────────────────────
-  const completed   = reservations.filter(r => r.status === 'completed');
-  // For financial calculations: all reservations where money was collected
-  const paid = reservations.filter(r =>
-    r.payment_status === 'paid' || r.payment_status === 'fully_paid' || r.payment_status === 'deposit_paid'
-  );
-  const now         = new Date();
-  const monthStart  = new Date(now.getFullYear(), now.getMonth(), 1);
-
-  const completedThisMonth   = completed.filter(r => new Date(r.event_date) >= monthStart);
-  const paidThisMonth        = paid.filter(r => new Date(r.created_at) >= monthStart);
-  const totalEarnings        = paid.reduce((s, r) => s + (r.group_earnings ?? 0), 0);
-  const earningsThisMonth    = paidThisMonth.reduce((s, r) => s + (r.group_earnings ?? 0), 0);
-  const avgPerEvent          = paid.length > 0 ? totalEarnings / paid.length : 0;
+  const [failed, setFailed] = useState(false);
+  const revision = useRef(0);
+  const loadAll = React.useCallback(async (refresh = false) => {
+    const ticket = ++revision.current;
+    setRefreshing(refresh);
+    setLoading(!refresh);
+    setFailed(false);
+    try {
+      const { data: grp, error } = await supabase.rpc('get_my_group').maybeSingle();
+      if (error || !(grp as any)?.id) throw new Error('group');
+      const groupId = (grp as any).id;
+      async function readQuotes() {
+        const rows: any[] = [];
+        while (ticket === revision.current) {
+          const result = await supabase.from('quotes').select('status,event_date').eq('group_id', groupId)
+            .order('id').range(rows.length, rows.length + 499);
+          if (result.error || !result.data) throw new Error('quotes');
+          rows.push(...result.data);
+          if (result.data.length < 500) break;
+        }
+        return rows;
+      }
+      const [bookings, requests] = await Promise.all([
+        loadGroupBookings(groupId),
+        readQuotes(),
+      ]);
+      if (ticket !== revision.current) return;
+      setReservations(bookings);
+      setQuotes(requests);
+      setGroup(grp);
+    } catch {
+      if (ticket === revision.current) setFailed(true);
+    } finally {
+      if (ticket === revision.current) { setLoading(false); setRefreshing(false); }
+    }
+  }, []);
+  useFocusEffect(React.useCallback(() => {
+    void loadAll();
+    return () => { revision.current++; };
+  }, [loadAll]));
+  const onRefresh = () => loadAll(true);
+  const now = new Date();
+  const today = localDay(now);
+  const month = today.slice(0, 7);
+  const revenue = groupRevenue(reservations, now);
+  const completed = reservations.filter(r => r.status === 'completed');
+  const completedThisMonth = completed.filter(r => r.event_date?.startsWith(month));
+  const upcoming = reservations.filter(r => r.status === 'confirmed' && r.event_date >= today)
+    .sort((a, b) => (a.event_date + (a.event_time || '99')).localeCompare(b.event_date + (b.event_time || '99')));
+  const pending = quotes.filter(q => q.status === 'pending' && q.event_date >= today);
 
   const totalRes         = reservations.length;
   const acceptedCount    = reservations.filter(r => ['accepted','confirmed','in_progress','completed'].includes(r.status)).length;
-  const cancelledCount   = reservations.filter(r => ['cancelled','rejected'].includes(r.status)).length;
+  const cancelledCount   = reservations.filter(r => r.status === 'cancelled').length;
   const acceptanceRate   = totalRes > 0 ? (acceptedCount / totalRes) * 100 : 0;
   const cancellationRate = totalRes > 0 ? (cancelledCount / totalRes) * 100 : 0;
 
-  // Avg per hour (assume 3h per event as default)
-  const totalHours = paid.length * 3;
-  const avgPerHour = totalHours > 0 ? totalEarnings / totalHours : 0;
-
-  // Best month from monthly data
-  const bestMonth = monthlyData.length > 0
-    ? monthlyData.reduce((best, m) => Number(m.earnings) > Number(best.earnings) ? m : best, monthlyData[0])
-    : null;
-
-  // Quotes stats
-  const quotesResponded  = quotes.filter(q => q.status !== 'pending');
-  const quotesAccepted   = quotes.filter(q => q.status === 'accepted');
-  const convRate         = quotesResponded.length > 0 ? (quotesAccepted.length / quotesResponded.length) * 100 : 0;
-
+  const quotesResponded = quotes.filter(q => ['quoted', 'accepted', 'rejected'].includes(q.status));
+  const quotesAccepted = quotes.filter(q => q.status === 'accepted');
+  const convRate = quotes.length ? quotesAccepted.length / quotes.length * 100 : 0;
 
   // Most popular hour
   const hourCounts: Record<string, number> = {};
@@ -230,28 +220,10 @@ export default function GroupStatsScreen({ navigation }: any) {
 
   const maxCityCount = topCities[0]?.count ?? 1;
 
-  // Chart data
-  // 📊 SIEMPRE 6 meses: esqueleto con ceros que se rellena con lo que exista
-  // (antes solo se rellenaba si estaba vacío → con 1 mes de datos salía UNA
-  // sola barra flotando). El RPC regresa TO_CHAR 'Mon' en inglés → se cruza
-  // con en-US y se muestra en español.
-  const monthMap: Record<string, number> = {};
-  monthlyData.forEach((m: any) => { monthMap[String(m.period).trim()] = Number(m.earnings); });
-  const chartData: { label: string; value: number }[] = [];
-  for (let i = 5; i >= 0; i--) {
-    const d = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    const keyEn = d.toLocaleDateString('en-US', { month: 'short' });
-    chartData.push({
-      label: d.toLocaleDateString('es-MX', { month: 'short' }).replace('.', ''),
-      value: monthMap[keyEn] ?? 0,
-    });
-  }
-
-  // ── Render ───────────────────────────────────────────────────────────────
   return (
     <View style={c.root}>
       <SafeAreaView edges={['top']} style={c.header}>
-        <Pressable style={c.backBtn} onPress={() => navigation.goBack()}>
+        <Pressable accessibilityLabel="Volver" style={c.backBtn} onPress={() => navigation.goBack()}>
           <ArrowLeft size={20} color={COLORS.text} />
         </Pressable>
         <Text style={c.headerTitle}>Estadísticas</Text>
@@ -269,7 +241,7 @@ export default function GroupStatsScreen({ navigation }: any) {
           const Icon = tab.icon;
           const active = activeTab === i;
           return (
-            <Pressable key={i} style={[c.tab, active && c.tabActive]} onPress={() => setActiveTab(i)}>
+            <Pressable key={i} accessibilityRole="tab" accessibilityState={{ selected: active }} style={[c.tab, active && c.tabActive]} onPress={() => setActiveTab(i)}>
               <Icon size={13} color={active ? COLORS.green : COLORS.muted2} />
               <Text style={[c.tabText, active && c.tabTextActive]}>{tab.label}</Text>
             </Pressable>
@@ -277,7 +249,12 @@ export default function GroupStatsScreen({ navigation }: any) {
         })}
       </ScrollView>
 
-      {loading ? (
+      {failed ? (
+        <View style={c.center}>
+          <Text style={c.emptyTxt}>No se pudieron cargar tus estadísticas.</Text>
+          <Pressable onPress={() => loadAll()} style={c.card}><Text style={{color: COLORS.green}}>Reintentar</Text></Pressable>
+        </View>
+      ) : loading ? (
         <View style={c.center}>
           <ActivityIndicator size="large" color={COLORS.green} />
         </View>
@@ -286,17 +263,40 @@ export default function GroupStatsScreen({ navigation }: any) {
 
           {/* ══ TAB 0: RESUMEN ══ */}
           {activeTab === 0 && (
-            <View>
-              <View style={c.statsGrid}>
-                <StatCard label="Eventos totales"   value={completed.length}           sub="Completados" />
-                <StatCard label="Este mes"           value={completedThisMonth.length}  sub="Completados" color={COLORS.blue} />
-                <StatCard label="Ingresos totales"   value={fmtM(totalEarnings)}        sub="Retenido + liberado" />
-                <StatCard label="Este mes"           value={fmtM(earningsThisMonth)}    sub="Retenido + liberado" color={COLORS.blue} />
+            <View style={{ gap: 14 }}>
+              <View style={[c.card, { borderColor: COLORS.green }]}>
+                <SectionTitle title={group?.name || 'Mi grupo'} />
+                <Text style={c.heroTitle}>{now.toLocaleDateString('es-MX', { month: 'long', year: 'numeric' })}</Text>
+                <Row2 label="Reservas completadas" value={String(completedThisMonth.length)} />
+                {revenue.currencies.map(item => <Row2 key={item.code} label="Con pago completo" value={groupMoney(item.current, item.code)} color={COLORS.green} />)}
+                <Text style={c.note}>Importes del grupo por fecha del evento. Consulta tu saldo en Billetera.</Text>
+                {revenue.omitted > 0 && <Text style={c.note}>Importes parciales por datos incompletos · {revenue.omitted}</Text>}
               </View>
-
+              <View style={c.statsGrid}>
+                <Pressable accessibilityRole="button" style={c.statCard} onPress={() => navigation.navigate('GroupQuotes')}>
+                  <Text style={[c.statVal, { color: COLORS.orange }]}>{pending.length}</Text>
+                  <Text style={c.statLabel}>Por cotizar ›</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" style={c.statCard} onPress={() => navigation.navigate('GroupCalendar')}>
+                  <Text style={c.statVal}>{upcoming.length}</Text>
+                  <Text style={c.statLabel}>Confirmadas desde hoy ›</Text>
+                </Pressable>
+              </View>
+              <View style={c.card}>
+                <SectionTitle title="Próximas fechas confirmadas" />
+                {!upcoming.length && <Text style={c.note}>Aquí aparecerán tus próximas reservas confirmadas.</Text>}
+                {upcoming.slice(0, 3).map((r, i) => <Row2 key={i}
+                  label={new Date(r.event_date + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short' }) + ' · ' + (r.event_time?.slice(0, 5) || 'Sin hora')}
+                  value={r.event_city || 'Sin ciudad'} />)}
+              </View>
+              <View style={c.card}>
+                <SectionTitle title="Historial del grupo" />
+                <Row2 label="Reservas completadas" value={String(completed.length)} />
+                {revenue.currencies.map(item => <Row2 key={item.code} label="Importe con pago completo" value={groupMoney(item.amount, item.code)} />)}
+              </View>
               <View style={c.card}>
                 <SectionTitle title="Rendimiento general" />
-                <Row2 label="Nivel actual" value={group?.nivel ?? 'Bronce'} color={COLORS.gold} />
+                <Row2 label="Nivel actual" value={group?.nivel ?? '—'} color={COLORS.gold} />
                 <Row2
                   label="Rating promedio"
                   value={(group?.average_rating ?? group?.rating) != null && Number(group?.average_rating ?? group?.rating) > 0
@@ -304,62 +304,59 @@ export default function GroupStatsScreen({ navigation }: any) {
                     : 'Sin reseñas'}
                   color={COLORS.gold}
                 />
-                <Row2 label="Puntos de reputación" value={fmt(group?.reputation_points ?? 0)} color={COLORS.green} />
-                <Row2 label="Tasa de aceptación" value={pct(acceptanceRate)} color={acceptanceRate >= 70 ? COLORS.green : COLORS.orange} />
-                <Row2 label="Tasa de cancelación" value={pct(cancellationRate)} color={cancellationRate > 20 ? COLORS.red : COLORS.muted2} />
+                <Row2 label="Puntos de reputación" value={group?.reputation_points == null ? '—' : fmt(group.reputation_points)} color={COLORS.green} />
+                <Row2 label="Tasa de aceptación" value={totalRes ? pct(acceptanceRate) : "—"} color={acceptanceRate >= 70 ? COLORS.green : COLORS.orange} />
+                <Row2 label="Tasa de cancelación" value={totalRes ? pct(cancellationRate) : "—"} color={cancellationRate > 20 ? COLORS.red : COLORS.muted2} />
                 <Row2 label="Reservas totales" value={String(totalRes)} />
-                <Row2 label="Cotizaciones enviadas" value={String(quotes.length)} />
+                <Row2 label="Solicitudes recibidas" value={String(quotes.length)} />
               </View>
             </View>
           )}
 
           {/* ══ TAB 1: FINANZAS ══ */}
           {activeTab === 1 && (
-            <View>
+            <View style={{ gap: 14 }}>
               <View style={c.card}>
-                <SectionTitle title="Resumen financiero" />
-                <Row2 label="Tu ganancia total"        value={fmtM(totalEarnings)} color={COLORS.green} />
-                <Row2 label="Promedio por evento"      value={fmtM(Math.round(avgPerEvent))} color={COLORS.green} />
-                <Row2 label="Promedio por hora"        value={fmtM(Math.round(avgPerHour))} />
-                {bestMonth && (
-                  <Row2 label="Mes más fuerte"
-                    value={`${bestMonth.period} — ${fmtM(Number(bestMonth.earnings))}`}
-                    color={COLORS.gold}
-                  />
-                )}
+                <SectionTitle title="Importes del grupo" />
+                <Text style={c.note}>Solo reservas con pago completo, por fecha de evento. Los importes pueden seguir retenidos.</Text>
+                <Row2 label="Con anticipo registrado, fuera del total" value={String(revenue.deposits)} />
+                {revenue.omitted > 0 && <Row2 label="Fuera del total por datos incompletos" value={String(revenue.omitted)} />}
+                {!revenue.currencies.length && <Text style={c.emptyTxt}>Sin importes completos para mostrar.</Text>}
               </View>
-
-              <View style={c.card}>
-                <SectionTitle title="Ingresos mensuales (últimos 6 meses)" />
-                {chartData.every(d => d.value === 0) ? (
-                  <Text style={c.emptyTxt}>Sin reservas pagadas aún</Text>
-                ) : (
-                  <BarChartV data={chartData} />
-                )}
-              </View>
-
-              <View style={c.statsGrid}>
-                <StatCard label="Reservas pagadas" value={paid.length} />
-                <StatCard label="Ganancia total"   value={fmtM(totalEarnings)} sub="neta" />
-              </View>
+              {revenue.currencies.map(item => {
+                const money = (n: number) => groupMoney(n, item.code);
+                const best = item.chart.reduce((a, b) => a.value > b.value ? a : b);
+                return <View key={item.code} style={c.card}>
+                  <SectionTitle title={'Historial · ' + item.code} />
+                  <Row2 label="Reservas pagadas" value={String(item.count)} />
+                  <Row2 label="Importe total" value={money(item.amount)} color={COLORS.green} />
+                  <Row2 label="Promedio por reserva" value={money(item.perBooking)} />
+                  <Row2 label="Promedio por hora" value={item.perHour == null ? 'Faltan horas' : money(item.perHour)} />
+                  <Text style={c.note}>Últimos seis meses · {item.code}</Text>
+                  <BarChartV data={item.chart} />
+                  <Row2 label="Mes anterior" value={money(item.chart[4].value)} />
+                  <Row2 label="Mes en curso" value={money(item.current)} color={COLORS.green} />
+                  {best.value > 0 && <Row2 label={'Mes más fuerte · ' + best.label} value={money(best.value)} color={COLORS.gold} />}
+                </View>;
+              })}
             </View>
           )}
 
           {/* ══ TAB 2: COMERCIAL ══ */}
           {activeTab === 2 && (
-            <View>
+            <View style={{ gap: 14 }}>
               <View style={c.card}>
                 <SectionTitle title="Cotizaciones" />
                 <Row2 label="Solicitudes recibidas"   value={String(quotes.length)} />
-                <Row2 label="Respondidas"              value={String(quotesResponded.length)} />
+                <Row2 label="Cotizadas, aceptadas o rechazadas"              value={String(quotesResponded.length)} />
                 <Row2 label="Aceptadas por cliente"    value={String(quotesAccepted.length)} color={COLORS.green} />
-                <Row2 label="% Conversión"             value={pct(convRate)} color={convRate >= 50 ? COLORS.green : COLORS.orange} />
+                <Row2 label="Aceptadas sobre recibidas" value={quotes.length ? pct(convRate) : "—"} color={convRate >= 50 ? COLORS.green : COLORS.orange} />
               </View>
 
               <View style={c.card}>
-                <SectionTitle title="Rendimiento comercial" />
-                <Row2 label="Hora más solicitada"   value={topHourLabel} />
-                <Row2 label="Día más solicitado"    value={topDay} color={COLORS.green} />
+                <SectionTitle title="Reservas completadas" />
+                <Row2 label="Hora de inicio más frecuente"   value={topHourLabel} />
+                <Row2 label="Día más frecuente"    value={topDay} color={COLORS.green} />
               </View>
             </View>
           )}
@@ -387,8 +384,8 @@ export default function GroupStatsScreen({ navigation }: any) {
 
               <View style={c.card}>
                 <SectionTitle title="Nivel y reputación" />
-                <Row2 label="Nivel actual"           value={group?.nivel ?? 'Bronce'} color={COLORS.gold} />
-                <Row2 label="Puntos acumulados"      value={fmt(group?.reputation_points ?? 0)} color={COLORS.green} />
+                <Row2 label="Nivel actual"           value={group?.nivel ?? '—'} color={COLORS.gold} />
+                <Row2 label="Puntos acumulados"      value={group?.reputation_points == null ? '—' : fmt(group.reputation_points)} color={COLORS.green} />
                 <Row2 label="Eventos completados"    value={String(completed.length)} color={COLORS.green} />
                 <Row2 label="Eventos cancelados"     value={String(cancelledCount)} color={cancelledCount > 0 ? COLORS.red : COLORS.muted2} />
                 <Row2 label="Ciudad base"            value={group?.city ?? 'No registrada'} />
@@ -409,11 +406,11 @@ export default function GroupStatsScreen({ navigation }: any) {
 
           {/* ══ TAB 4: ZONA ══ */}
           {activeTab === 4 && (
-            <View>
+            <View style={{ gap: 14 }}>
               <View style={c.card}>
                 <SectionTitle title="Zona base del grupo" />
                 <Row2 label="Ciudad" value={group?.city ?? 'No registrada'} color={COLORS.green} />
-                <Row2 label="País"   value={group?.country ?? 'México'} />
+                <Row2 label="País"   value={group?.country ?? 'Sin registrar'} />
               </View>
 
               <View style={c.card}>
@@ -435,7 +432,7 @@ export default function GroupStatsScreen({ navigation }: any) {
 
               <View style={c.statsGrid}>
                 <StatCard label="Total eventos"   value={completed.length}     sub="Completados" />
-                <StatCard label="Ciudades"         value={topCities.length}     sub="Distintas" color={COLORS.blue} />
+                <StatCard label="Ciudades"         value={Object.keys(cityCounts).length}     sub="Distintas" color={COLORS.blue} />
               </View>
             </View>
           )}
@@ -450,6 +447,8 @@ export default function GroupStatsScreen({ navigation }: any) {
 // ─── Styles ───────────────────────────────────────────────────────────────────
 
 const c = StyleSheet.create({
+  heroTitle: { fontFamily: FONTS.title, color: COLORS.text, fontSize: 23, textTransform: 'capitalize' },
+  note: { fontFamily: FONTS.body, color: COLORS.muted2, fontSize: 13, lineHeight: 19, marginVertical: 8 },
   root:   { flex: 1, backgroundColor: COLORS.bg },
   header: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
@@ -489,7 +488,7 @@ const c = StyleSheet.create({
     alignItems: 'center',
   },
   statVal:   { fontFamily: FONTS.title, fontSize: 20, color: COLORS.green, marginBottom: 3 },
-  statLabel: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.muted2, textAlign: 'center' },
+  statLabel: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.text, textAlign: 'center' },
   statSub:   { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted, marginTop: 2 },
 
   sectionTitle: {
@@ -497,15 +496,15 @@ const c = StyleSheet.create({
     textTransform: 'uppercase', letterSpacing: 1, marginBottom: 14,
   },
   row2: { flexDirection: 'row', justifyContent: 'space-between', paddingVertical: 7, borderBottomWidth: 1, borderBottomColor: COLORS.border },
-  row2Label: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
-  row2Val:   { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.text },
+  row2Label: { flex: 1, marginRight: 8, fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
+  row2Val:   { maxWidth: '52%', textAlign: 'right', fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.text },
 
   progressBg:   { height: 6, backgroundColor: COLORS.border, borderRadius: 3, overflow: 'hidden', marginTop: 4 },
   progressFill: { height: '100%', borderRadius: 3 },
   progressLabel: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, marginTop: 4 },
 
   // Chart
-  chartRow: { flexDirection: 'row', alignItems: 'flex-end', height: 90, gap: 4, paddingTop: 10 },
+  chartRow: { flexDirection: 'row', alignItems: 'flex-end', minHeight: 100, gap: 4, paddingTop: 10 },
   chartBar:  { flex: 1, alignItems: 'center', justifyContent: 'flex-end', gap: 4 },
   chartFill: { width: '80%', borderRadius: 3 },
   chartVal:  { fontFamily: FONTS.body, fontSize: 8, color: COLORS.muted, textAlign: 'center' },

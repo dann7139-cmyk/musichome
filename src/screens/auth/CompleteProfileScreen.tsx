@@ -8,6 +8,7 @@
  * Mismos roles y mismos campos que RegisterScreen — nunca escribe email ni
  * password (ya vienen de la sesión de Google).
  */
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import React, { useState } from 'react';
 import {
   Alert,
@@ -115,7 +116,7 @@ export default function CompleteProfileScreen() {
         <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
           <ScrollView contentContainerStyle={s.scroll} keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
             <View style={s.logoRow}>
-              <Text style={s.logoWhite}>Darice<Text style={s.logoGreen}>fy</Text></Text>
+              <DaricefyWordmark width={100} color={COLORS.text} />
             </View>
 
             <Text style={s.title}>¡Ya casi! Completa tu perfil</Text>
@@ -214,8 +215,6 @@ const s = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
   scroll: { flexGrow: 1, padding: SPACING.xl, paddingTop: 40 },
   logoRow: { flexDirection: 'row', gap: 4, marginBottom: 32 },
-  logoWhite: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.text, letterSpacing: -0.5 },
-  logoGreen: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.green, letterSpacing: -0.5 },
   title: { fontFamily: FONTS.title, fontSize: 26, color: COLORS.text, marginBottom: 6 },
   subtitle: { fontFamily: FONTS.body, fontSize: 14, color: COLORS.muted2, marginBottom: 24 },
   label: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginBottom: 12 },

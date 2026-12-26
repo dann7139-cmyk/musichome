@@ -1,4 +1,4 @@
-import { Calendar as CalendarIcon, ChevronRight, Clock, CreditCard, FileText, Pencil, PartyPopper, Plus, Share2, Star, Trash2, X } from 'lucide-react-native';
+import { Calendar as CalendarIcon, ChevronRight, Clock, CreditCard, FileText, Pencil, PartyPopper, Plus, Share2, Star, Ticket, Timer, Trash2, X } from 'lucide-react-native';
 import { Calendar } from 'react-native-calendars';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
@@ -25,7 +25,8 @@ import { supabase } from '../../config/supabase';
 import { isPaid, parseEventDateMX } from '../../utils/calculations';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import { ARMA_MI_FIESTA_VISIBLE } from '../../config/features';
-import Badge from '../../components/ui/Badge';
+import EventCardSummary from '../../components/EventCardSummary';
+import {paymentCaption} from '../../utils/eventCardDetails';
 import RequestZoneMap from '../../components/requests/RequestZoneMap';
 import { eventCardCenter, approxGroupLocation } from '../../utils/mapUtils';
 import { openSupport } from '../../utils/support';
@@ -208,7 +209,7 @@ export default function ClientReservationsScreen({ navigation, route }: any) {
         // tiene DOS claves foráneas —una a public.profiles y otra a auth.users—
         // y sin ella PostgREST no sabe por cuál resolver. Mismo patrón que ya
         // usa AdminTicketSearchScreen, donde sí se ve el nombre.
-        .select('*, group:groups(id, name, genre, city, state, profile_image, owner_id), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price, event_type, latitude, longitude), event_request:event_requests!event_request_id(latitude, longitude, event_lat, event_lng), event_request_id, hours_count, client:profiles!client_id(full_name)')
+        .select('*, group:groups(id, name, genre, city, state, profile_image, owner_id, latitude, longitude), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price, event_type, latitude, longitude), event_request:event_requests!event_request_id(latitude, longitude, event_lat, event_lng), event_request_id, hours_count, client:profiles!client_id(full_name,avatar_url)')
         .eq('client_id', uid)
         .order('created_at', { ascending: false })
         .range(from, to),
@@ -830,12 +831,7 @@ export default function ClientReservationsScreen({ navigation, route }: any) {
 }
 
 function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJustPaid, onRate, showMap = false }: any) {
-  const now = new Date();
-  const todayLocal = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
-  // Solo mostrar faded si el evento está completado/cancelado Y la fecha ya pasó
   const isFinished = r.status === 'completed' || r.status === 'cancelled' || r.status === 'rejected';
-  const isPast = isFinished && r.event_date && r.event_date < todayLocal;
-
   // Pulso del punto EN VIVO
   const pulseAnim = useRef(new Animated.Value(1)).current;
   useEffect(() => {
@@ -856,12 +852,12 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
     if (r.status === 'pending' || r.status === 'pending_payment' || r.status === 'accepted' || r.status === 'confirmed') {
       if (isPaidStatus) return STATUS_MAP[r.status] ?? STATUS_MAP.pending;
       // Pago recién enviado — esperando que el webhook confirme
-      if (isJustPaid) return { label: '⏳ Verificando pago...', variant: 'orange' as any };
+      if (isJustPaid) return { label: 'Verificando pago', variant: 'orange' as any };
       // Comprobante de anticipo subido y en revisión del Admin. Antes decía
       // "Reintentar pago", que con el flujo de sql/773 es falso y peligroso:
       // su transferencia ya salió, lo que falta es que la confirmemos.
-      if (r.payment_status === 'deposit_pending') return { label: '⏳ Verificando tu transferencia', variant: 'orange' as any };
-      return { label: '⚡ Pagar ahora', variant: 'orange' as any };
+      if (r.payment_status === 'deposit_pending') return { label: 'Transferencia en revisión', variant: 'orange' as any };
+      return { label: 'Pago pendiente', variant: 'orange' as any };
     }
     return STATUS_MAP[r.status] ?? STATUS_MAP.pending;
   })();
@@ -1248,25 +1244,26 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
     );
   };
 
+  const method = (r.msi_months ?? 0) > 1 ? `${r.msi_months} meses`
+    : r.payment_method_type === 'spei' ? 'SPEI'
+    : r.payment_method_type === 'cash' ? 'Efectivo'
+    : r.payment_method_type === 'card' || r.payment_provider === 'stripe' ? 'Tarjeta' : null;
+  const canOpenEvent = isPaidReservation || isLive || ['accepted','confirmed','completed'].includes(r.status);
+  const openEvent = () => navigation.navigate('EventTimer', {reservation:r, readOnly:true, userRole:'client'});
+  const showTicket = isPaidReservation && !!r.folio && r.status !== 'completed';
   const isExpress = !!r.event_request_id;
   const typeLabel = isExpress ? '⚡ Express' : '📅 Programada';
   // Finalizados/cancelados: tarjeta COMPACTA — sin mapa, sin badge de pago,
   // sin botones grandes; solo resumen + acciones chicas (calificar/ticket/compartir)
   const mapCenter = showMap && !isFinished ? eventCardCenter(r) : null;
-  // 🚐 Posición EN VIVO del grupo (mientras va en camino — group_update_transit
-  // + realtime). Sin trayecto activo: su zona APROXIMADA (su ciudad), misma
-  // semántica que el carrusel de cotizaciones. Verde = evento, foto = grupo.
-  const transitPos = (!isFinished && r.group_en_route_at && !r.group_arrived_at
-    && r.transit_lat != null && r.transit_lng != null)
-    ? { latitude: r.transit_lat, longitude: r.transit_lng }
+  // Status is separate from the illustrative city-level route.
+  const enRoute = !isFinished && r.group_en_route_at && !r.group_arrived_at;
+  const groupApprox = mapCenter
+    ? approxGroupLocation(r.group?.id ?? String(r.id), r.group?.city, r.group?.state, mapCenter, r.group?.latitude, r.group?.longitude)
     : null;
-  const groupApprox = transitPos
-    ?? (mapCenter
-      ? approxGroupLocation(r.group?.id ?? String(r.id), r.group?.city, r.group?.state, mapCenter)
-      : null);
 
   return (
-    <View style={[styles.card, isPast && { opacity: 0.5 }, isExpress && styles.cardExpress, isLive && styles.cardLive, isFinished && styles.cardFinished]}>
+    <View style={[styles.card, isExpress && styles.cardExpress, isLive && styles.cardLive, isFinished && styles.cardFinished]}>
       {/* ── Banner EN VIVO ── */}
       {isLive && (
         <View style={styles.liveBanner}>
@@ -1276,11 +1273,11 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
       )}
 
       {/* ── 🚐 El grupo va en camino (tracking en vivo) ── */}
-      {!isLive && transitPos && (
+      {!isLive && enRoute && (
         <View style={styles.enRouteBanner}>
           <Animated.Text style={{ opacity: pulseAnim, fontSize: 14 }}>🚐</Animated.Text>
           <Text style={styles.enRouteBannerText}>
-            ¡{r.group?.name ?? 'Tu grupo'} va en camino! Míralo acercarse en el mapa
+            ¡{r.group?.name ?? 'Tu grupo'} va en camino! El mapa muestra una zona aproximada.
           </Text>
         </View>
       )}
@@ -1288,9 +1285,10 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
       {/* ── Mapa de zona (estilo ExpressCard) — folio discreto encima ── */}
       {mapCenter && (
         <View style={{ position: 'relative' }}>
-          <RequestZoneMap
+          <RequestZoneMap genre={r.group?.genre}
             mapId={String(r.id)} center={mapCenter} typeLabel={typeLabel}
             userLocation={groupApprox} groupPhotoUrl={r.group?.profile_image ?? null}
+            centerPhotoUrl={r.client?.avatar_url ?? null}
           />
           {r.folio && (
             <View style={styles.folioOnMap}>
@@ -1300,146 +1298,51 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
         </View>
       )}
 
-      {/* ── Info card ── */}
-      <Pressable
-        style={styles.cardPressable}
-        onPress={() => {
-          if (isPaidReservation || isLive || r.status === 'accepted' || r.status === 'confirmed' || r.status === 'completed') {
-            navigation.navigate('EventTimer', { reservation: r, readOnly: true, userRole: 'client' });
-          }
-        }}
-      >
-        <View style={styles.cardTop}>
-          {/* Avatar del grupo + Ver perfil debajo */}
-          <View style={styles.avatarCol}>
-            {r.group?.profile_image ? (
-              <Image source={{ uri: r.group.profile_image }} style={styles.groupAvatar} />
-            ) : (
-              <View style={styles.groupAvatarPlaceholder}>
-                <Text style={styles.groupAvatarInitial}>
-                  {(r.group?.name ?? 'G').charAt(0).toUpperCase()}
-                </Text>
-              </View>
-            )}
-            {r.group?.id && (
-              <Pressable
-                onPress={(e: any) => { e.stopPropagation?.(); navigation.navigate('GroupDetail', { group: r.group }); }}
-                hitSlop={8}
-                style={({ pressed }: any) => pressed && { opacity: 0.6 }}
-              >
-                <Text style={styles.profileLinkText}>Ver perfil ›</Text>
-              </Pressable>
-            )}
-          </View>
-          <View style={styles.cardLeft}>
-            <Text style={styles.groupName}>{r.group?.name ?? 'Grupo'}</Text>
-            {/* Tipo de evento solo en programadas (en express el mapa ya lo dice) */}
-            {!isExpress && (
-              <Text style={styles.packageName}>{r.quote?.event_type ?? 'Cotización'}</Text>
-            )}
-          </View>
-          <View style={{ alignItems: 'flex-end', gap: 6 }}>
-            <Badge label={s.label} variant={s.variant} dot />
-            {!mapCenter && (
-              <View style={[styles.expressBadge, !isExpress && { borderColor: 'rgba(0,230,118,0.30)' }]}>
-                <Text style={styles.expressBadgeText}>{typeLabel}</Text>
-              </View>
-            )}
-          </View>
-        </View>
-
-        <View style={styles.cardDivider} />
-
-        <View style={styles.cardBottom}>
-          <View style={styles.infoChip}>
-            <CalendarIcon size={12} color={COLORS.green} />
-            <Text style={styles.infoText}>{r.event_date ?? '—'}</Text>
-          </View>
-          {r.event_time && (
-            <View style={styles.infoChip}>
-              <Clock size={12} color={COLORS.green} />
-              <Text style={styles.infoText}>{(() => {
-                const [hStr, mStr] = (r.event_time ?? '').substring(0, 5).split(':');
-                const h = parseInt(hStr, 10);
-                return `${h % 12 || 12}:${mStr} ${h >= 12 ? 'PM' : 'AM'}`;
-              })()}</Text>
+      <Pressable onPress={canOpenEvent ? openEvent : undefined}>
+        <EventCardSummary
+          avatar={r.group?.profile_image ? (
+            <Image source={{uri: r.group.profile_image}} style={styles.groupAvatar} />
+          ) : (
+            <View style={styles.groupAvatarPlaceholder}>
+              <Text style={styles.groupAvatarInitial}>{(r.group?.name || 'P').charAt(0).toUpperCase()}</Text>
             </View>
           )}
-          <View style={styles.priceRow}>
-            <Text style={styles.price}>${r.total_price?.toLocaleString()} {payCurrency}</Text>
-          </View>
-        </View>
-
-        {/* Folio — vive dentro del mapa; aquí solo cuando NO hay mapa (centrado) */}
-        {r.folio && !mapCenter && (
-          <Text style={[styles.folioText, { textAlign: 'center' }]}>{r.folio}</Text>
-        )}
-
-        {/* Payment status badge — con el MÉTODO de pago (Tarjeta/SPEI/Efectivo/Meses) */}
-        {isPaidReservation && r.status !== 'completed' && (
-          <View style={[styles.paidBadge, { backgroundColor: 'rgba(0,230,118,0.12)', borderColor: COLORS.green }]}>
-            <Text style={[styles.paidBadgeText, { color: COLORS.green }]}>
-              ✅ Pagado{(() => {
-                if ((r.msi_months ?? 0) > 1) return ` · 📅 ${r.msi_months} meses`;
-                switch (r.payment_method_type) {
-                  case 'card': return ' · 💳 Tarjeta';
-                  case 'spei': return ' · 🏦 SPEI';
-                  case 'cash': return ' · 🏪 Efectivo';
-                }
-                if (r.payment_provider === 'stripe') return ' · 💳 Tarjeta';
-                return '';
-              })()}
-            </Text>
-          </View>
-        )}
-
-        {/* Countdown to event start — solo si hay hora definida */}
-        {isPaidReservation && !isLive && r.event_time && eventCountdown ? (
-          <View style={styles.eventCountdownBox}>
-            <Clock size={13} color={COLORS.green} />
-            <View style={{ flex: 1 }}>
-              <Text style={[styles.eventCountdownText, { color: COLORS.muted2, fontSize: 11, marginBottom: 1 }]}>
-                {new Date(r.event_date + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short' })}
-                {' · '}
-                {(() => {
-                  const [h, m] = (r.event_time ?? '').substring(0, 5).split(':').map(Number);
-                  const ampm = h >= 12 ? 'PM' : 'AM';
-                  const h12 = h % 12 || 12;
-                  return `${h12}:${String(m).padStart(2, '0')} ${ampm}`;
-                })()}
-              </Text>
-              <Text style={styles.eventCountdownText}>⏰ Inicia en {eventCountdown}</Text>
-            </View>
-          </View>
-        ) : null}
+          name={r.group?.name || 'Proveedor'}
+          onProfile={r.group?.id ? () => navigation.navigate('GroupDetail', {group: r.group}) : undefined}
+          status={{label:s.label.replace(/^(✅|⚡)\s*/u,''), variant:s.variant}}
+          kind={r.quote?.event_type ?? r._quoteData?.event_type ?? (!isExpress ? 'Cotización' : null)}
+          origin={!mapCenter ? (isExpress ? 'Express' : 'Programada') : undefined}
+          date={r.event_date} time={r.event_time}
+          hours={r.quote?.duration_hours ?? r._quoteData?.duration_hours ?? r.hours_count}
+          address={!isFinished ? r.address : null}
+          folio={!mapCenter ? r.folio : null}
+          price={r.total_price != null ? `$${r.total_price.toLocaleString()} ${r.currency_code || payCurrency}` : null}
+          payment={isPaidReservation && r.status !== 'completed'
+            ? [paymentCaption(r.payment_status), method].filter(Boolean).join(' · ') : null}
+          countdown={isPaidReservation && !isLive && !isFinished && r.event_time ? eventCountdown : null}
+        />
       </Pressable>
 
-      {/* Ver evento / EN VIVO — los finalizados abren el resumen tocando la tarjeta */}
-      {(isPaidReservation || isLive || r.status === 'accepted' || r.status === 'confirmed') && !isFinished && (
-        <Pressable
-          style={[styles.timerBtn, isLive && styles.timerBtnLive]}
-          onPress={() => navigation.navigate('EventTimer', { reservation: r, readOnly: true, userRole: 'client' })}
-        >
-          <Text style={[styles.timerBtnText, isLive && styles.timerBtnTextLive]}>
-            {isLive
-              ? '🔴 Ver evento en vivo'
-              : isPaidReservation
-                ? '🕐 Ver temporizador del evento'
-                : '📅 Ver detalles del evento'}
-          </Text>
-        </Pressable>
-      )}
-
-      {/* Ver ticket — visible siempre que hubo pago, salvo en completadas
-          (ahí vive como chip compacto); una cancelada-pagada lo necesita
-          como comprobante durante el reembolso/disputa */}
-      {isPaidReservation && r.folio && r.status !== 'completed' && (
-        <Pressable
-          style={styles.ticketBtn}
-          onPress={() => navigation.navigate('Ticket', { reservation: r })}
-        >
-          <Text style={styles.ticketBtnText}>🎟 Ver ticket</Text>
-        </Pressable>
+      {(canOpenEvent && !isFinished || showTicket) && (
+        <View style={styles.eventActions}>
+          {canOpenEvent && !isFinished && (
+            <Pressable accessibilityRole="button" style={[styles.eventAction, isLive && styles.timerBtnLive]} onPress={openEvent}>
+              {isPaidReservation || isLive
+                ? <Timer size={16} color={isLive ? '#fff' : COLORS.green} />
+                : <FileText size={16} color={COLORS.green} />}
+              <Text style={[styles.timerBtnText, isLive && styles.timerBtnTextLive]}>
+                {isLive ? 'Ver en vivo' : isPaidReservation ? 'Temporizador' : 'Ver detalles'}
+              </Text>
+            </Pressable>
+          )}
+          {showTicket && (
+            <Pressable accessibilityRole="button" style={styles.eventAction}
+              onPress={() => navigation.navigate('Ticket', {reservation:r})}>
+              <Ticket size={16} color={COLORS.green} />
+              <Text style={styles.timerBtnText}>Ver ticket</Text>
+            </Pressable>
+          )}
+        </View>
       )}
 
       {/* ── Contador regresivo para pagar ── */}
@@ -1487,7 +1390,6 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
               <Text style={styles.payBtnText}>{payLabel}</Text>
               <Text style={styles.payBtnSub}>Elige tu forma de pago al confirmar</Text>
             </View>
-            <Text style={styles.payBtnPrice}>${r.total_price?.toLocaleString()} {payCurrency}</Text>
           </View>
         </Pressable>
       )}
@@ -1673,9 +1575,9 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
           inició y terminó, para cualquier categoría (temporizador o código). */}
       {r.status === 'completed' && r.event_started_at && r.event_ended_at && (
         <Text style={styles.scheduleRecordText}>
-          🕐 Inició: {new Date(r.event_started_at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}
+          Inició {new Date(r.event_started_at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}
           {' · '}
-          Terminó: {new Date(r.event_ended_at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}
+          Terminó {new Date(r.event_ended_at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}
         </Text>
       )}
 
@@ -1698,7 +1600,8 @@ function ReservationCard({ reservation: r, navigation, onUpdate, isReviewed, isJ
               style={styles.shareBtn}
               onPress={() => navigation.navigate('Ticket', { reservation: r })}
             >
-              <Text style={styles.shareBtnText}>🎟 Ticket</Text>
+              <Ticket size={15} color={COLORS.muted2} />
+              <Text style={styles.shareBtnText}>Ticket</Text>
             </Pressable>
           )}
           <Pressable
@@ -1834,8 +1737,14 @@ const styles = StyleSheet.create({
     borderColor: 'rgba(0,230,118,0.35)',
     overflow: 'hidden',
   },
-  cardPressable: { padding: 16 },
-  cardTop: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 12 },
+  eventActions: {
+    flexDirection:'row', flexWrap:'wrap', borderTopColor:COLORS.border, borderTopWidth:1,
+    backgroundColor:'rgba(0,230,118,0.045)', gap:1,
+  },
+  eventAction: {
+    flexDirection:'row', alignItems:'center', justifyContent:'center', gap:6, flexGrow:1,
+    minHeight:46, paddingHorizontal:10, paddingVertical:10,
+  },
   groupAvatar: {
     width: 44, height: 44, borderRadius: 22,
     borderWidth: 1, borderColor: COLORS.border,
@@ -1847,30 +1756,8 @@ const styles = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center',
   },
   groupAvatarInitial: { fontFamily: FONTS.bodySemiBold, fontSize: 18, color: COLORS.green },
-  cardLeft: { flex: 1 },
-  groupName:   { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text, marginBottom: 2 },
-  packageName: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted },
-  cardDivider: { height: 1, backgroundColor: COLORS.border, marginBottom: 12 },
-  cardBottom:  { flexDirection: 'row', alignItems: 'center', gap: 8, flexWrap: 'wrap' },
-  infoChip:    {
-    flexDirection: 'row', alignItems: 'center', gap: 5,
-    backgroundColor: COLORS.card2, borderRadius: 10,
-    paddingHorizontal: 9, paddingVertical: 5,
-  },
   infoRow:     { flexDirection: 'row', alignItems: 'center', gap: 4 },
-  infoText:    { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted2 },
-  priceRow:    { flexDirection: 'row', alignItems: 'center', gap: 4, marginLeft: 'auto' as any },
-  price:       { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.green },
 
-  // Paid badge (inline in card)
-  paidBadge: {
-    marginTop: 10,
-    alignSelf: 'flex-start',
-    paddingHorizontal: 10, paddingVertical: 4,
-    borderRadius: RADIUS.full, borderWidth: 1,
-    backgroundColor: 'rgba(0,230,118,0.08)', borderColor: 'rgba(0,230,118,0.3)',
-  },
-  paidBadgeText: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.green },
 
   // ── Countdown ──
   countdownRow: {
@@ -1913,9 +1800,8 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(66,133,244,0.14)',
     alignItems: 'center', justifyContent: 'center',
   },
-  payBtnText:  { fontFamily: FONTS.bodySemiBold, fontSize: 13.5, color: '#000' },
+  payBtnText:  { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: '#000' },
   payBtnSub:   { fontFamily: FONTS.body, fontSize: 10, color: 'rgba(0,0,0,0.55)', marginTop: 1 },
-  payBtnPrice: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.green2, fontVariant: ['tabular-nums'] },
 
   // ── Cancel button ──
   cancelBtnWrapper: {
@@ -1925,8 +1811,7 @@ const styles = StyleSheet.create({
   cancelBtn: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
     gap: 8, paddingVertical: 10, borderRadius: RADIUS.md,
-    backgroundColor: 'rgba(239,83,80,0.08)',
-    borderWidth: 1, borderColor: 'rgba(239,83,80,0.2)',
+    minHeight: 44,
   },
   cancelBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.red },
 
@@ -1971,20 +1856,9 @@ const styles = StyleSheet.create({
   tabBadgePillTextActive: { color: COLORS.bg },
 
   // ── Event countdown ──
-  eventCountdownBox: {
-    flexDirection: 'row', alignItems: 'center', gap: 6,
-    marginTop: 10, paddingHorizontal: 12, paddingVertical: 8,
-    borderRadius: RADIUS.md, borderWidth: 1,
-    backgroundColor: 'rgba(0,230,118,0.07)', borderColor: 'rgba(0,230,118,0.3)',
-  },
-  eventCountdownText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
 
   // ── Timer button ──
   // ── Folio ──
-  folioText: {
-    fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.muted,
-    letterSpacing: 0.5, paddingHorizontal: SPACING.lg, paddingTop: 4, paddingBottom: 2,
-  },
   supportFooter:     { alignSelf: 'center', marginTop: 24, marginBottom: 8, paddingVertical: 8, paddingHorizontal: 14 },
   supportFooterText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, textDecorationLine: 'underline' },
   policyFooter:      { alignSelf: 'center', marginBottom: 12, paddingVertical: 4, paddingHorizontal: 14 },
@@ -1992,19 +1866,8 @@ const styles = StyleSheet.create({
   guideFooterText:   { fontFamily: FONTS.bodySemiBold, fontSize: 12.5, color: COLORS.green, textDecorationLine: 'underline' },
 
   // ── Ticket button ──
-  ticketBtn: {
-    borderTopWidth: 1, borderTopColor: COLORS.border,
-    paddingVertical: 12, paddingHorizontal: SPACING.lg,
-    alignItems: 'center',
-  },
-  ticketBtnText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2 },
 
-  timerBtn: {
-    borderTopWidth: 1, borderTopColor: COLORS.border,
-    paddingVertical: 14, paddingHorizontal: SPACING.lg,
-    alignItems: 'center', flexDirection: 'row', justifyContent: 'center', gap: 8,
-  },
-  timerBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.green },
+  timerBtnText: { flexShrink:1, fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.green },
   timerBtnLive: {
     backgroundColor: '#10b981',
     borderTopWidth: 0,
@@ -2082,12 +1945,6 @@ const styles = StyleSheet.create({
   cardFinished: {
     borderColor: 'rgba(255,255,255,0.10)',   // finalizados sobrios, sin borde verde
   },
-  expressBadge: {
-    backgroundColor: 'rgba(0,230,118,0.12)', borderRadius: 20,
-    paddingHorizontal: 7, paddingVertical: 3,
-    borderWidth: 1, borderColor: 'rgba(0,230,118,0.35)',
-  },
-  expressBadgeText: { fontFamily: FONTS.bodyMedium, fontSize: 10, color: COLORS.green },
 
   // ── Rate button ──
   rateBtn: {
@@ -2095,11 +1952,11 @@ const styles = StyleSheet.create({
     backgroundColor: 'rgba(255,179,0,0.12)',
     borderRadius: RADIUS.lg, paddingVertical: 10, paddingHorizontal: 14,
     borderWidth: 1, borderColor: 'rgba(255,179,0,0.25)',
-    flex: 1,
+    flexGrow:1, flexBasis:'100%', minHeight:44,
   },
   rateBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.gold },
   ratedText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, textAlign: 'center', paddingVertical: 10 },
-  scheduleRecordText: { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginBottom: 6 },
+  scheduleRecordText: { fontFamily:FONTS.bodyMedium, fontSize:13, color:COLORS.muted2, paddingHorizontal:15, marginBottom:10 },
 
   // ── Rating modal ──
   modalOverlay: {
@@ -2138,15 +1995,15 @@ const styles = StyleSheet.create({
     marginTop: 6, lineHeight: 17,
   },
   completedActions: {
-    flexDirection: 'row', gap: 10, alignItems: 'center',
-    marginTop: 4,
+    flexDirection: 'row', flexWrap:'wrap', gap: 8, alignItems:'center',
+    paddingHorizontal:14, paddingBottom:14, paddingTop:4,
   },
   shareBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
     backgroundColor: COLORS.card2,
     borderRadius: RADIUS.lg, paddingVertical: 10, paddingHorizontal: 14,
     borderWidth: 1, borderColor: COLORS.border,
-    flex: 1, justifyContent: 'center',
+    flexGrow:1, minHeight:44, justifyContent:'center',
   },
   shareBtnText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2 },
   reportBtnText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: '#EF5350' },
@@ -2197,8 +2054,6 @@ const styles = StyleSheet.create({
   refundStripText:  { fontFamily: FONTS.bodyMedium, fontSize: 12, flex: 1, lineHeight: 16 },
 
   // Avatar + "Ver perfil" debajo
-  avatarCol:       { alignItems: 'center', gap: 4 },
-  profileLinkText: { fontFamily: FONTS.bodySemiBold, fontSize: 10.5, color: COLORS.green },
 
   // Folio discreto dentro del mapa (abajo a la izquierda)
   folioOnMap: {

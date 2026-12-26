@@ -1,3 +1,4 @@
+import { isPaid } from '../../utils/calculations';
 import {
   ArrowLeft,
   Calendar,
@@ -60,6 +61,7 @@ interface GroupEvent {
   event_id: string;
   event_date: string;
   event_time: string | null;
+  payment_status: string | null;
   address: string;
 }
 
@@ -103,7 +105,7 @@ export default function TalentProfileScreen({ route, navigation }: any) {
       const today = new Date().toISOString().split('T')[0];
       const { data } = await supabase
         .from('reservations')
-        .select('id, event_id, event_date, event_time, address')
+        .select('id, event_id, event_date, event_time, payment_status, address')
         .eq('group_id', groupId)
         .eq('status', 'confirmed')
         .gte('event_date', today)
@@ -411,7 +413,7 @@ export default function TalentProfileScreen({ route, navigation }: any) {
                               <Text style={modal.eventTime}>{ev.event_time.slice(0, 5)}</Text>
                             </View>
                           )}
-                          <Text style={modal.eventAddr} numberOfLines={2}>{ev.address}</Text>
+                          <Text style={modal.eventAddr} numberOfLines={2}>{isPaid(ev.payment_status) ? ev.address : 'Dirección disponible al confirmar el pago'}</Text>
                           {selectedEvent?.id === ev.id && (
                             <CheckCircle size={14} color={COLORS.green} style={{ marginTop: 4 }} />
                           )}

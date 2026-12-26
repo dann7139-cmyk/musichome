@@ -6,14 +6,17 @@ import Image from "next/image";
 import Link from "next/link";
 import Navbar from "@/components/Navbar";
 import Footer from "@/components/Footer";
+import GroupPackages, { PublicPackage } from "@/components/GroupPackages";
 import { supabase, Group } from "@/lib/supabase";
 
 interface Review {
-  id:         string;
-  rating:     number;
-  comment:    string | null;
-  created_at: string;
-  profiles:   { full_name: string } | null;
+  id:            string;
+  rating:        number;
+  comment:       string | null;
+  created_at:    string;
+  /** Nombre de pila del autor, ya resuelto por get_group_reviews (sql/804). */
+  client_name:   string | null;
+  client_avatar: string | null;
 }
 
 interface Post {
@@ -37,8 +40,11 @@ export default function GroupDetailPage() {
   const [posts,   setPosts]   = useState<Post[]>([]);
   const [videos,  setVideos]  = useState<VideoItem[]>([]);
   const [openPost, setOpenPost] = useState<Post | null>(null);
+  const [packages, setPackages] = useState<PublicPackage[]>([]);
   const [loading, setLoading] = useState(true);
   const [showAppModal, setShowAppModal] = useState(false);
+  // Lo que el visitante eligió, solo para decírselo en el aviso de la app.
+  const [elegido, setElegido] = useState<string>("");
 
   useEffect(() => {
     if (!id) return;
@@ -49,18 +55,14 @@ export default function GroupDetailPage() {
         .select("*")
         .eq("id", id)
         .single(),
-      supabase
-        .from("reviews")
-        // Hallazgo real (2026-09-18): "reviews" tiene DOS foreign keys hacia
-        // profiles vía client_id (fk_reviews_client_profile Y
-        // reviews_client_id_fkey, mismo campo) — un embed "profiles(...)" sin
-        // especificar cuál usar es ambiguo para PostgREST y la consulta
-        // fallaba en silencio (nunca llegaban las reseñas, aunque
-        // total_reviews sí las contaba bien).
-        .select("id, rating, comment, created_at, profiles!reviews_client_id_fkey(full_name)")
-        .eq("group_id", id)
-        .order("created_at", { ascending: false })
-        .limit(10),
+      // Se pide por RPC, no leyendo la tabla: un visitante sin sesión no puede
+      // leer `profiles` (RLS), así que el embed devolvía el autor en null y
+      // TODAS las reseñas salían como "Cliente". `get_group_reviews` es
+      // SECURITY DEFINER y devuelve solo el nombre de pila (sql/804).
+      //
+      // La ambigüedad de las dos foráneas de reviews quedó resuelta en el
+      // esquema (sql/803): ahora hay una sola.
+      supabase.rpc("get_group_reviews", { p_group_id: id, p_limit: 10 }),
       // Publicaciones (fotos de eventos reales) — petición real: "quiero
       // que se vean las publicaciones si es que tiene el grupo". Mismo
       // patrón que FeedScreen de la app: group_event_posts + sus fotos,
@@ -82,7 +84,12 @@ export default function GroupDetailPage() {
         .eq("group_id", id)
         .eq("status", "approved")
         .order("position", { ascending: true }),
-    ]).then(([{ data: g }, { data: r }, { data: p }, { data: v }]) => {
+      // Paquetes con su precio AL CLIENTE ya calculado (sql/799). No se leen
+      // de la tabla directo porque el precio final necesita la comisión, y
+      // `pricing_config` no es legible sin sesión — ni debe serlo, ahí está
+      // el margen de Daricefy. La función devuelve el número final y nada más.
+      supabase.rpc("group_packages_public", { p_group_id: id }),
+    ]).then(([{ data: g }, { data: r }, { data: p }, { data: v }, { data: pk }]) => {
       if (g) setGroup(g as Group);
       if (r) setReviews(r as unknown as Review[]);
       if (p) setPosts(
@@ -95,6 +102,7 @@ export default function GroupDetailPage() {
         ? [{ id: "legacy", url: (g as any).promo_video }]
         : [];
       setVideos([...legacy, ...((v as VideoItem[]) ?? [])]);
+      if (Array.isArray(pk)) setPackages(pk as PublicPackage[]);
       setLoading(false);
     });
   }, [id]);
@@ -113,7 +121,10 @@ export default function GroupDetailPage() {
   // la app móvil por ahora — el botón de aquí nunca debe fingir que "ya
   // contrató" en la web (antes mandaba a /dashboard/cliente?booking=... que
   // no hacía absolutamente nada con ese parámetro).
-  const handleContratar = () => setShowAppModal(true);
+  const handleContratar = (texto = "") => {
+    setElegido(texto);
+    setShowAppModal(true);
+  };
 
   if (loading) {
     return (
@@ -139,6 +150,12 @@ export default function GroupDetailPage() {
       </div>
     );
   }
+
+  // El paquete más barato con precio. null = no hay paquetes con precio.
+  const preciosPaquete = packages
+    .map((p) => p.price)
+    .filter((n): n is number => typeof n === "number" && n > 0);
+  const desdePaquete = preciosPaquete.length ? Math.min(...preciosPaquete) : null;
 
   const isVerified = group.is_verified;
   const isBidActive =
@@ -229,6 +246,21 @@ export default function GroupDetailPage() {
               </div>
             )}
 
+            {/* Paquetes — mismo acomodo que en la app: tarjetas chicas con la
+                foto arriba, detalle con carrusel de fotos y video, y varios
+                paquetes se pueden sumar. Aquí NO se cotiza ni se cobra: eso
+                sigue siendo solo de la app. */}
+            {/* `groups` no tiene columna de categoría: la app deriva todo de
+                `genre`, y para la barra compara ese mismo texto. Se copia tal
+                cual para que ambas plataformas decidan igual. */}
+            <GroupPackages
+              rows={packages}
+              bar={(group.genre ?? "").includes("Barra de mixología")}
+              onContratar={(elegidos) =>
+                handleContratar(elegidos.map((p) => p.name).join(" + "))
+              }
+            />
+
             {/* Videos del perfil — petición real: "me gustaría que salgan
                 los videos de los grupos en la web". Sin autoplay a
                 propósito (controles nativos, el usuario decide reproducir)
@@ -318,7 +350,7 @@ export default function GroupDetailPage() {
                 </div>
               ) : (() => {
                 const r = reviews[reviewIdx % reviews.length];
-                const initials = (r.profiles?.full_name ?? "Cliente")
+                const initials = (r.client_name ?? "Cliente")
                   .split(" ").filter(Boolean).slice(0, 2).map((w) => w[0]?.toUpperCase()).join("");
                 return (
                   <>
@@ -340,7 +372,7 @@ export default function GroupDetailPage() {
                             {initials || "C"}
                           </div>
                           <div>
-                            <p className="text-sm font-semibold text-white">{r.profiles?.full_name ?? "Cliente"}</p>
+                            <p className="text-sm font-semibold text-white">{r.client_name ?? "Cliente"}</p>
                             <p className="text-[11px] text-brand-muted">
                               {new Date(r.created_at).toLocaleDateString("es-MX", { year: "numeric", month: "long", day: "numeric" })}
                             </p>
@@ -385,8 +417,23 @@ export default function GroupDetailPage() {
                 <p className="mb-4 text-center text-sm text-brand-muted">📍 {group.city}</p>
               )}
 
+              {/* Un proveedor de paquetes NO anuncia un "precio base por
+                  evento": su precio depende del paquete que elija el cliente,
+                  y enseñar el campo suelto de la ficha miente. Cuando hay
+                  paquetes se muestra el más barato como "desde". */}
               <div className="mb-4 rounded-xl bg-brand-card2 p-4 text-center">
-                {group.price_from ? (
+                {desdePaquete !== null ? (
+                  <>
+                    <p className="text-3xl font-extrabold text-brand-green">
+                      ${desdePaquete.toLocaleString("es-MX", { maximumFractionDigits: 0 })}
+                    </p>
+                    <p className="text-xs text-brand-muted">
+                      {packages[0]?.currency ?? "MXN"} · desde, por paquete
+                    </p>
+                  </>
+                ) : packages.length > 0 ? (
+                  <p className="text-sm font-semibold text-brand-green">Precio por paquete</p>
+                ) : group.price_from ? (
                   <>
                     <p className="text-3xl font-extrabold text-brand-green">
                       ${group.price_from.toLocaleString("es-MX")}
@@ -399,7 +446,7 @@ export default function GroupDetailPage() {
               </div>
 
               <button
-                onClick={handleContratar}
+                onClick={() => handleContratar()}
                 className="mb-3 w-full rounded-xl bg-brand-green py-3.5 text-sm font-bold text-black shadow-lg shadow-brand-green/20 transition-all hover:bg-brand-green2 active:scale-95"
               >
                 Contratar ahora
@@ -428,9 +475,15 @@ export default function GroupDetailPage() {
           <div onClick={(e) => e.stopPropagation()} className="w-full max-w-sm rounded-2xl border border-brand-border bg-brand-card p-6 text-center">
             <p className="mb-2 text-3xl">📱</p>
             <h3 className="mb-2 text-lg font-bold text-white">Contrata desde la app</h3>
+            {elegido && (
+              <p className="mb-3 rounded-xl border border-brand-green/30 bg-brand-green/10 p-3 text-sm font-semibold text-brand-green">
+                {elegido}
+              </p>
+            )}
             <p className="mb-5 text-sm text-brand-muted">
               Cotizar, negociar y pagar a {group?.name ?? "este grupo"} se hace desde la app de Daricefy —
               ahí está todo el proceso protegido (anticipo, confirmación y soporte).
+              {elegido && " Vuelve a elegir tus paquetes ahí y el proveedor te suma el traslado."}
             </p>
             <button
               onClick={() => setShowAppModal(false)}

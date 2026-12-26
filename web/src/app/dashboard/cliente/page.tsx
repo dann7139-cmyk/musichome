@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import Link from "next/link";
+import FieldTeam from "@/components/FieldTeam";
 import Navbar from "@/components/Navbar";
 import { supabase, Reservation } from "@/lib/supabase";
 import { useAuth } from "@/context/AuthContext";
@@ -72,6 +73,7 @@ export default function ClientDashboard() {
     <div className="min-h-screen bg-brand-bg">
       <Navbar />
       <main className="mx-auto max-w-5xl px-4 pb-16 pt-24 sm:px-6 lg:px-8">
+        {profile?.role === "client" && <div className="mb-5"><FieldTeam key={profile.id} mode="worker" /></div>}
         {/* Header */}
         <div className="mb-8 flex flex-wrap items-center justify-between gap-4">
           <div>

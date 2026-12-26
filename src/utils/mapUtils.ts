@@ -1,3 +1,4 @@
+import { eventZone } from './serviceRoute';
 // Geographic utilities shared between ExpressCard and ProposalCard.
 // ExpressCard keeps its own internal copy; this file is used by ProposalCard.
 
@@ -113,7 +114,7 @@ export function privacyOffset(
   const h    = idHash(id);
   const dlat = ((h % 800) - 400) / 50_000;
   const dlng = (((h * 31) % 800) - 400) / 50_000;
-  if (lat != null && lng != null) return { latitude: lat + dlat, longitude: lng + dlng };
+  if (lat != null && lng != null) return eventZone(lat, lng);
   const base = resolveCoords(city, estado);
   return { latitude: base.lat + dlat, longitude: base.lng + dlng };
 }
@@ -136,10 +137,10 @@ export function privacyOffsetZone(
   const dlng = (((h * 31) % 800) - 400) / 200_000;
 
   if (lat != null && lng != null) {
-    return { latitude: lat + dlat, longitude: lng + dlng };
+    return eventZone(lat, lng);
   }
   if (eventLat != null && eventLng != null) {
-    return { latitude: eventLat + dlat, longitude: eventLng + dlng };
+    return eventZone(eventLat, eventLng);
   }
   const base = resolveCoords(city, estado);
   return { latitude: base.lat + dlat, longitude: base.lng + dlng };
@@ -150,31 +151,35 @@ export function privacyOffsetZone(
 // SIN fallback por ciudad: si no hay coords reales devuelve null y la tarjeta
 // no muestra mapa (nunca un punto inventado).
 export function eventCardCenter(r: any): { latitude: number; longitude: number } | null {
-  const lat  = r.latitude  ?? r.event_request?.latitude  ?? r.quote?.latitude  ?? null;
-  const lng  = r.longitude ?? r.event_request?.longitude ?? r.quote?.longitude ?? null;
-  const eLat = r.event_lat ?? r.event_request?.event_lat ?? null;
-  const eLng = r.event_lng ?? r.event_request?.event_lng ?? null;
-  // Solo PARES completos: una fila con lat sin lng (guardado parcial) no debe
-  // caer al default de ciudad (pintaría CDMX para un evento de otra ciudad)
-  const hasPin = lat != null && lng != null;
-  const hasGps = eLat != null && eLng != null;
-  if (!hasPin && !hasGps) return null;
-  return privacyOffsetZone(
-    String(r.id), '', null,
-    hasPin ? lat : null, hasPin ? lng : null,
-    hasGps ? eLat : null, hasGps ? eLng : null,
-  );
+  const pairs = [
+    [r.latitude, r.longitude],
+    [r.event_request?.latitude, r.event_request?.longitude],
+    [r.quote?.latitude, r.quote?.longitude],
+    [r.event_lat, r.event_lng],
+    [r.event_request?.event_lat, r.event_request?.event_lng],
+  ];
+  for (const [lat, lng] of pairs) {
+    if (Number.isFinite(lat) && Number.isFinite(lng) && Math.abs(lat) < 90 && Math.abs(lng) < 180)
+      return eventZone(lat, lng);
+  }
+  return null;
 }
 
 // Ubicación APROXIMADA de un grupo para dibujar la ruta en tarjetas del
-// CLIENTE: centro de su ciudad/estado (nunca su ubicación real). Sin ciudad,
-// punto determinístico a ~7-15 km del evento (misma lógica que ProposalCard).
+// CLIENTE: su propia zona si el grupo ya tiene coordenadas base (misma
+// cuadrícula de privacidad ~310 m que usa eventZone en todos lados — nunca su
+// ubicación exacta), o centro de su ciudad/estado si no las tiene. Sin
+// ninguna de las dos, punto determinístico a ~7-15 km del evento (misma
+// lógica que ProposalCard).
 export function approxGroupLocation(
   groupId: string,
   city?: string | null,
   estado?: string | null,
   near?: { latitude: number; longitude: number },
+  lat?: number | null,
+  lng?: number | null,
 ): { latitude: number; longitude: number } {
+  if (lat != null && lng != null) return eventZone(lat, lng);
   // Solo aciertos REALES del catálogo — una ciudad desconocida no debe caer
   // al default (dibujaría la ruta del grupo desde CDMX cruzando el país)
   const cityHit   = city   ? CITY_COORDS[normalizeCity(city)]   : undefined;
@@ -247,6 +252,34 @@ export function formatEta(min: number): string {
   return m ? `~${h}h ${m}m` : `~${h}h`;
 }
 
+/**
+ * ¿La coordenada sirve para dibujar? Descarta nulos, NaN, fuera de rango y la
+ * "isla nula" (0,0) — un 0,0 colado en el encuadre arrastra el mapa al golfo
+ * de Guinea y deja los dos puntos encimados en el centro (defecto reportado el
+ * 2026-12-22: "al principio jala bien, después todos los círculos encimados").
+ */
+export function isUsablePoint(p: { latitude?: any; longitude?: any } | null | undefined): boolean {
+  if (!p) return false;
+  const { latitude: lat, longitude: lng } = p;
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return false;
+  if (Math.abs(lat) > 90 || Math.abs(lng) > 180) return false;
+  return Math.abs(lat) > 0.0001 || Math.abs(lng) > 0.0001;
+}
+
+/**
+ * Tope del encuadre de una tarjeta de 170 px de alto (~130 km de lado). Pasado
+ * eso el mapa se vuelve un mundo entero donde las dos fotos y el emoji caen en
+ * el mismo pixel, que es el defecto reportado.
+ *
+ * NO se mueve ningún punto real — eso sería mentir sobre dónde está el
+ * proveedor (decisión del 2026-12-22, por eso se quitó clampDistanceKm). Se
+ * acota la CÁMARA, que es justo lo que el comentario de RequestZoneMap dejaba
+ * autorizado. Cuando el par no cabe, el encuadre se queda sobre la zona del
+ * evento —el punto que importa— y la línea sigue saliendo hacia el proveedor
+ * aunque quede fuera del recuadro.
+ */
+export const MAX_CARD_SPAN_DEG = 1.2;
+
 export function mapRegionForPoints(
   p1: { latitude: number; longitude: number },
   p2: { latitude: number; longitude: number },
@@ -259,11 +292,21 @@ export function mapRegionForPoints(
   const maxLat  = Math.max(p1.latitude,  p2.latitude)  + pad;
   const minLng  = Math.min(p1.longitude, p2.longitude) - pad;
   const maxLng  = Math.max(p1.longitude, p2.longitude) + pad;
+  const latitudeDelta  = maxLat - minLat;
+  const longitudeDelta = maxLng - minLng;
+  if (latitudeDelta > MAX_CARD_SPAN_DEG || longitudeDelta > MAX_CARD_SPAN_DEG) {
+    return {
+      latitude:       p2.latitude,
+      longitude:      p2.longitude,
+      latitudeDelta:  MAX_CARD_SPAN_DEG,
+      longitudeDelta: MAX_CARD_SPAN_DEG,
+    };
+  }
   return {
     latitude:       (minLat + maxLat) / 2,
     longitude:      (minLng + maxLng) / 2,
-    latitudeDelta:  maxLat - minLat,
-    longitudeDelta: maxLng - minLng,
+    latitudeDelta,
+    longitudeDelta,
   };
 }
 
@@ -279,4 +322,21 @@ export function cameraForPoints(
     heading:  0,
     altitude,
   };
+}
+
+
+// Cuando no hay pin solo se permite una referencia de la ciudad indicada.
+// No usar la capital del estado ni la ciudad predeterminada como destino.
+export function requestMapCenter(row: any) {
+  if (!row) return null;
+  const zone = eventCardCenter(row);
+  if (zone) return zone;
+  for (const value of [row.location_municipio, row.event_municipio, row.location_city]) {
+    if (typeof value !== 'string') continue;
+    const city = normalizeCity(value.trim());
+    if (city === 'default' || !Object.prototype.hasOwnProperty.call(CITY_COORDS, city)) continue;
+    const point = CITY_COORDS[city];
+    return {latitude: point.lat, longitude: point.lng};
+  }
+  return null;
 }

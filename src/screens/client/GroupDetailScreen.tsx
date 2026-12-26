@@ -1,19 +1,18 @@
 import VideoPlayer from '../../components/ui/VideoPlayer';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as WebBrowser from 'expo-web-browser';
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ActivityIndicator,
   Alert,
   Animated,
-  Dimensions,
+  Dimensions, useWindowDimensions,
   Easing,
   FlatList,
   Image,
   KeyboardAvoidingView,
   Modal,
-  PanResponder,
   Platform,
   Pressable,
   RefreshControl,
@@ -35,7 +34,7 @@ const SCREEN_H = Dimensions.get('window').height;
 // global SPACING.xl.
 const H_PAD = 14;
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
-import { ArrowLeft, CheckCircle, ChevronLeft, ChevronRight, MapPin, Music2, Play, Share2, Shield, Star, FileText, Navigation, Award, TrendingUp, ShieldCheck, ThumbsUp, Zap, Headphones, Heart, MessageCircle, X, Send, Gift as GiftIcon, Volume2, VolumeX } from 'lucide-react-native';
+import { ArrowLeft, CheckCircle, MapPin, Music2, Play, Share2, Shield, Star, FileText, Navigation, Award, TrendingUp, ShieldCheck, ThumbsUp, Zap, Headphones, Heart, MessageCircle, X, Send, Gift as GiftIcon, Volume2, VolumeX } from 'lucide-react-native';
 import * as Location from 'expo-location';
 import { captureRef } from 'react-native-view-shot';
 import * as FileSystem from 'expo-file-system/legacy';
@@ -49,196 +48,22 @@ import { useAuth } from '../../context/AuthContext';
 import { validateComment } from '../../utils/offensiveWordsFilter';
 import GiftPickerModal from '../../components/gifts/GiftPickerModal';
 import { categoryKeyForGenre, CATEGORY_DETAIL_FIELDS } from '../../constants/providerCategories';
+import { ServicePackages } from '../../components/ServicePackages';
+import { calcClientPrice } from '../../utils/calculations';
+import { usePricingConfig } from '../../hooks/usePricingConfig';
+import { packageHours, packageCurrency, offersPackages } from '../../utils/servicePackages';
+
 
 // 🎬 Baraja de videos — MISMO efecto que MiniDeck del explorador:
 // el del frente opaco y grande; los de los lados ATRASITO (fijos,
 // más chicos y semitransparentes). Tap en un lado o deslizar cambia
 // cuál pasa al frente. Los espacios sin video son tarjetas 🔒.
-function VideoDeck({ slots }: { slots: any[] }) {
-  const { t } = useTranslation();
-  const insets = useSafeAreaInsets();
-  const [idx, setIdx] = useState(0);
-  const [fsVisible, setFsVisible] = useState(false);
-  const [fsIndex, setFsIndex] = useState(0);
-  // Cambia solo al ABRIR (no en cada swipe) — sirve de key para que el
-  // ScrollView arranque en el índice correcto sin pelearse con el gesto
-  // del usuario mientras desliza.
-  const [fsOpenToken, setFsOpenToken] = useState(0);
-  const n = slots.length;
-
-  const go = (d: number) => setIdx(i => (i + d + n) % n);
-  const goRef = useRef(go);
-  goRef.current = go;
-
-  // Deslizar izq/der — solo captura gestos horizontales (no roba taps ni el scroll vertical)
-  const pan = useRef(
-    PanResponder.create({
-      onMoveShouldSetPanResponder: (_, g) => Math.abs(g.dx) > 10 && Math.abs(g.dx) > Math.abs(g.dy) * 1.4,
-      onPanResponderRelease: (_, g) => {
-        if (g.dx > 20) goRef.current(-1);
-        else if (g.dx < -20) goRef.current(1);
-      },
-    })
-  ).current;
-
-  // Solo los videos reales (sin los espacios 🔒) entran a la vista en
-  // grande — ahí sí tiene sentido deslizar entre ellos.
-  const playable = slots.filter(s => !s.locked);
-
-  const openFullscreen = (item: any) => {
-    if (item.locked) return;
-    const i = playable.findIndex(p => p.id === item.id);
-    setFsIndex(Math.max(0, i));
-    setFsOpenToken(t => t + 1);
-    setFsVisible(true);
-  };
-
-  if (n === 0) return null;
-
-  const bodyW  = SCREEN_W - H_PAD * 2;
-  const cardW  = Math.round(bodyW * 0.60);   // más chico (pedido 2026-07-16)
-  const cardH  = 160;
-  const peek   = Math.round(cardW * 0.28);   // cuánto asoman los de atrás
-  const leftC  = Math.round((bodyW - cardW) / 2);
-
-  const renderCard = (item: any, isFront: boolean, role: number) =>
-    item.locked ? (
-      <View style={[styles.videoCard, styles.videoCardLocked, { width: cardW, height: cardH, marginTop: 0 }]}>
-        <Text style={{ fontSize: isFront ? 30 : 24 }}>🔒</Text>
-        <Text style={styles.videoLockedTx}>{t('groupDetailScreen.videoDeck.unavailable')}</Text>
-      </View>
-    ) : (
-      <Pressable
-        style={[styles.videoCard, { width: cardW, marginTop: 0 }]}
-        onPress={() => (isFront ? openFullscreen(item) : go(role === 1 ? 1 : -1))}
-      >
-        <VideoPlayer
-          uri={item.url}
-          style={{ width: '100%', height: cardH }}
-          contentFit={isFront ? 'contain' : 'cover'}
-          nativeControls={false}
-          posterFrame
-          muted
-        />
-        {/* Ícono de play chico y del mismo tamaño siempre — antes usaba los
-            controles nativos en la tarjeta de al frente y se veían enormes
-            para lo chica que es la tarjeta. */}
-        <View style={styles.videoDeckPlay} pointerEvents="none">
-          <Play size={isFront ? 20 : 16} color="#fff" fill="#fff" />
-        </View>
-      </Pressable>
-    );
-
-  return (
-    <>
-      <View
-        {...pan.panHandlers}
-        style={{ width: bodyW, height: cardH + 14, justifyContent: 'center', alignItems: 'center', marginTop: 8 }}
-      >
-        {/* Cada video tiene SU PROPIO reproductor con key estable por id —
-            al deslizar solo se le mueve posición/escala/opacidad, nunca se
-            le cambia el uri a un reproductor ajeno. Antes había 3
-            reproductores fijos por POSICIÓN (frente/atrás-izq/atrás-der) y
-            cada swipe les reasignaba qué video mostrar, así que recargaban
-            desde cero (con su "cargando") aunque ese video ya se hubiera
-            visto un momento antes en la posición de al lado. */}
-        {slots.map((item, i) => {
-          const role = (i - idx + n) % n; // 0 = frente, 1 = siguiente (derecha), 2 = anterior (izquierda)
-          if (role === 0) {
-            return <View key={item.id} style={{ zIndex: 3 }}>{renderCard(item, true, role)}</View>;
-          }
-          if (role === 1 && n > 2) {
-            return (
-              <View
-                key={item.id}
-                style={{
-                  position: 'absolute', top: 7, left: leftC, zIndex: 1, opacity: 0.45,
-                  transform: [{ translateX: peek }, { scale: 0.82 }],
-                }}
-              >
-                {renderCard(item, false, role)}
-              </View>
-            );
-          }
-          if (role === n - 1 && n > 1) {
-            return (
-              <View
-                key={item.id}
-                style={{
-                  position: 'absolute', top: 7, left: leftC, zIndex: 1, opacity: 0.45,
-                  transform: [{ translateX: -peek }, { scale: 0.82 }],
-                }}
-              >
-                {renderCard(item, false, role)}
-              </View>
-            );
-          }
-          return null;
-        })}
-      </View>
-      {/* Flechitas + puntos — para que se note que se puede cambiar el video */}
-      {n > 1 && (
-        <View style={styles.videoDeckNav}>
-          <Pressable onPress={() => go(-1)} hitSlop={10} style={styles.videoDeckArrow}>
-            <ChevronLeft size={15} color="#fff" />
-          </Pressable>
-          <View style={[styles.videoDots, { marginTop: 0 }]}>
-            {slots.map((_: any, i: number) => (
-              <View key={i} style={[styles.videoDot, i === idx % n && styles.videoDotOn]} />
-            ))}
-          </View>
-          <Pressable onPress={() => go(1)} hitSlop={10} style={styles.videoDeckArrow}>
-            <ChevronRight size={15} color="#fff" />
-          </Pressable>
-        </View>
-      )}
-
-      {/* 🔎 Vista en grande — desliza entre todos los videos reales del grupo */}
-      <Modal visible={fsVisible} animationType="fade" onRequestClose={() => setFsVisible(false)}>
-        <View style={styles.videoFsSafe}>
-          <View style={[styles.videoFsHeader, { paddingTop: insets.top + 14 }]}>
-            <Pressable hitSlop={10} onPress={() => setFsVisible(false)}>
-              <X size={24} color="#fff" />
-            </Pressable>
-            {playable.length > 1 && (
-              <Text style={styles.videoFsCounter}>{fsIndex + 1}/{playable.length}</Text>
-            )}
-            <View style={{ width: 24 }} />
-          </View>
-          <ScrollView
-            key={`fs-${fsOpenToken}`}
-            horizontal
-            pagingEnabled
-            showsHorizontalScrollIndicator={false}
-            contentOffset={{ x: fsIndex * SCREEN_W, y: 0 }}
-            onMomentumScrollEnd={e => setFsIndex(Math.round(e.nativeEvent.contentOffset.x / SCREEN_W))}
-          >
-            {playable.map((v, i) => (
-              <View key={v.id} style={{ width: SCREEN_W, alignItems: 'center', justifyContent: 'center' }}>
-                {fsVisible && Math.abs(i - fsIndex) <= 1 && (
-                  <VideoPlayer
-                    uri={v.url}
-                    style={{ width: SCREEN_W, height: '100%' }}
-                    contentFit="contain"
-                    nativeControls
-                    autoPlay={i === fsIndex}
-                  />
-                )}
-              </View>
-            ))}
-          </ScrollView>
-          {playable.length > 1 && (
-            <View style={[styles.videoDots, { marginBottom: 24 }]}>
-              {playable.map((_, i) => (
-                <View key={i} style={[styles.videoDot, i === fsIndex && styles.videoDotOn]} />
-              ))}
-            </View>
-          )}
-        </View>
-      </Modal>
-    </>
-  );
-}
+// 🎬 Aqui vivia VideoDeck: la baraja de videos que se pintaba hasta arriba
+// del perfil, con tarjetas 🔒 en los espacios que solo se abrian pagando
+// Plus. Se elimino el 2026-12-26: los videos pasaron al muro, mezclados con
+// las publicaciones, y dejaron de ser un beneficio de Plus (sql/805). El
+// reproductor en grande que tenia dentro ahora esta en el componente, junto
+// al muro, y recorre los videos igual que antes.
 
 // Distancia Haversine en km entre dos puntos GPS
 // 📸 "Hace N días" para fotos de eventos (sql/558)
@@ -340,7 +165,7 @@ function ProfileGiftConfetti() {
 // posición fija adivinada que no coincidía en todos los celulares.
 function GiftCallToAction({ onPress, onMeasured }: { onPress: () => void; onMeasured?: (pos: { x: number; y: number }) => void }) {
   const pulse = useRef(new Animated.Value(0)).current;
-  const btnRef = useRef<View>(null);
+  const btnRef = useRef<React.ComponentRef<typeof View>>(null);
 
   useEffect(() => {
     const loop = Animated.loop(
@@ -392,8 +217,9 @@ function StarRow({ rating, size = 14 }: { rating: number; size?: number }) {
 }
 
 export default function GroupDetailScreen({ route, navigation }: any) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { role, user } = useAuth();
+  const { width: profileWidth } = useWindowDimensions();
   const insets = useSafeAreaInsets();
   const isExplorer = role === 'group' || role === 'talent';
 
@@ -403,6 +229,13 @@ export default function GroupDetailScreen({ route, navigation }: any) {
   const isGift        = !!params.isGift;   // 🎁 modo regalo (viene del explorador)
   // sql/585 (Fase 1) — contexto de "agregar otro proveedor a mi evento",
   // llega desde HomeScreen cuando el cliente navegó con un evento activo.
+  const returnToParty = () => {
+    const state = navigation.getState();
+    const offset = state.routes.slice(0, state.index).reverse()
+      .findIndex((screen: {name: string}) => screen.name === 'PartyProposal');
+    if (offset >= 0) navigation.pop(offset + 1);
+    else navigation.goBack();
+  };
   const eventCtxParams = params.eventId
     ? { eventId: params.eventId, eventDate: params.eventDate ?? null, eventAddress: params.eventAddress ?? null }
     : null;
@@ -430,7 +263,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
   const [isFollowing,     setIsFollowing]     = useState(false);
   const [followLoading,   setFollowLoading]   = useState(false);
   // 📤 Compartir con foto real
-  const shareCardRef = useRef<View>(null);
+  const shareCardRef = useRef<React.ComponentRef<typeof View>>(null);
   const [sharingCard, setSharingCard] = useState(false);
   const [shareCardData, setShareCardData] = useState<{ imageUri: string; title: string } | null>(null);
   // 📸 Detalle de publicación (varias fotos, likes + comentarios, sql/561-562)
@@ -458,6 +291,22 @@ export default function GroupDetailScreen({ route, navigation }: any) {
   // 🎬 Carrusel de videos del perfil (sql/492) + expandir cosas compactas
   const [profileVideos,    setProfileVideos]    = useState<any[]>([]);
   const [trustExpanded,    setTrustExpanded]    = useState(false);
+  // 🎬 Video en grande abierto desde el muro. Son TRES estados a propósito:
+  //  · `videoVisible` manda sobre el modal y nada más.
+  //  · `videoIdx` es en cuál va; lo mueve el deslizador.
+  //  · `videoToken` cambia SOLO al abrir y sirve de `key` del deslizador.
+  // Juntarlos en uno solo (que fue mi primer intento) trajo dos fallas reales:
+  // al cerrar, el deslizador avisaba su posición y volvía a abrir el video; y
+  // la `key` cambiaba en cada deslizada, así que se recargaba desde cero.
+  const [videoVisible,     setVideoVisible]     = useState(false);
+  const [videoIdx,         setVideoIdx]         = useState(0);
+  const [videoToken,       setVideoToken]       = useState(0);
+  const abrirVideo = (i: number) => {
+    if (i < 0) return;
+    setVideoIdx(i);
+    setVideoToken(x => x + 1);
+    setVideoVisible(true);
+  };
   // 🎁 Regalos/donaciones (sql/566-567)
   const [giftModalVisible, setGiftModalVisible] = useState(false);
   const [giftModalPostId,  setGiftModalPostId]  = useState<string | undefined>(undefined);
@@ -619,10 +468,11 @@ export default function GroupDetailScreen({ route, navigation }: any) {
   useEffect(() => {
     if (!initialGroup) return;
     // Si el objeto recibido es incompleto (viene del mapa, RPC o deep link), cargar datos completos.
-    // También recarga si video_status no vino en los params (RPC no lo retorna).
-    const needsFullLoad = !initialGroup.description
-      || !initialGroup.promo_video
-      || initialGroup.video_status === undefined;
+    //
+    // Ya NO se mira promo_video ni video_status: sql/807 los dejó vacíos en
+    // todos los grupos, así que la condición habría dado SIEMPRE verdadero y
+    // cada perfil abierto haría una consulta completa de más.
+    const needsFullLoad = !initialGroup.description;
     if (needsFullLoad) {
       supabase
         .from('groups')
@@ -657,7 +507,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
     // RLS ya filtra: el público solo ve aprobadas. Las más recientes primero.
     supabase
       .from('group_event_posts')
-      .select('id, caption, created_at, photos:group_event_photos(id, url, position)')
+      .select('id, caption, created_at, pinned_at, photos:group_event_photos(id, url, position)')
       .eq('group_id', initialGroup.id)
       .eq('status', 'approved')
       .order('created_at', { ascending: false })
@@ -700,7 +550,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
     // RLS ya filtra: el público solo ve aprobados.
     supabase
       .from('group_videos')
-      .select('id, url, position')
+      .select('id, url, position, created_at, pinned_at')
       .eq('group_id', initialGroup.id)
       .eq('status', 'approved')
       .order('position', { ascending: true })
@@ -725,6 +575,8 @@ export default function GroupDetailScreen({ route, navigation }: any) {
     supabase
       .rpc('get_group_completed_events_count', { p_group_id: initialGroup.id })
       .then(({ data }) => { setGroupCompletedCount(data ?? 0); });
+
+
 
     // Anuncios de perfil (segmentados por ciudad y estado del grupo)
     const profileAdState = (initialGroup as any).state ?? (group as any)?.state ?? null;
@@ -765,7 +617,12 @@ export default function GroupDetailScreen({ route, navigation }: any) {
     // de la BD es una versión vieja o falla. Así los comentarios SIEMPRE salen.
     const { data: raw, error: rawErr } = await supabase
       .from('reviews')
-      .select('id, rating, comment, created_at, client:profiles!client_id(full_name, avatar_url)')
+      // Se nombra la CLAVE, no la columna: `reviews` tiene DOS foráneas sobre
+      // client_id hacia profiles (fk_reviews_client_profile y
+      // reviews_client_id_fkey), así que `profiles!client_id` es ambiguo para
+      // PostgREST y la consulta fallaba entera — las reseñas no se veían.
+      // Mismo criterio que el perfil público de la web.
+      .select('id, rating, comment, created_at, client:profiles!reviews_client_id_fkey(full_name, avatar_url)')
       .eq('group_id', initialGroup.id)
       .order('created_at', { ascending: false })
       .limit(10);
@@ -783,6 +640,57 @@ export default function GroupDetailScreen({ route, navigation }: any) {
   };
 
   // ── 📸 Detalle de publicación: likes + comentarios (sql/561-562) ───────
+  /**
+   * 🧱 EL MURO — videos y publicaciones JUNTOS, lo más nuevo primero.
+   *
+   * Antes los videos vivían en una baraja aparte, hasta arriba del perfil, y
+   * las publicaciones abajo. Se unieron en un solo muro estilo Instagram
+   * (pedido 2026-12-26): el cliente ve más material de un vistazo y se anima
+   * a contratar, que es lo que de verdad deja dinero.
+   *
+   * Los videos salen SOLO de `group_videos`. El campo viejo
+   * `groups.promo_video` se vació en sql/807 y su contenido se copió a esa
+   * tabla: antes eran dos fuentes en paralelo y lo subido por el campo viejo
+   * no aparecía en "Mis videos del perfil" ni se podía anclar.
+   */
+  const muro = useMemo(() => {
+    const videos = profileVideos.map((v: any) => ({
+      kind: 'video' as const, id: v.id, url: v.url,
+      created_at: v.created_at ?? null, pinned_at: v.pinned_at ?? null,
+    }));
+    const posts = eventPosts.map((p: any) => ({
+      kind: 'post' as const, id: p.id, created_at: p.created_at,
+      pinned_at: p.pinned_at ?? null, post: p,
+    }));
+    const fecha = (x: any) => (x.created_at ? new Date(x.created_at).getTime() : 0);
+    // 📌 Anclados primero (sql/806): el proveedor fija hasta 3 arriba, sin
+    // importar cuándo las subió. Entre anclados manda el más recién anclado;
+    // el resto, por fecha.
+    return [...videos, ...posts].sort((a, b) => {
+      if (!!a.pinned_at !== !!b.pinned_at) return a.pinned_at ? -1 : 1;
+      if (a.pinned_at && b.pinned_at) {
+        return new Date(b.pinned_at).getTime() - new Date(a.pinned_at).getTime();
+      }
+      return fecha(b) - fecha(a);
+    });
+  }, [profileVideos, eventPosts]);
+
+  /** Solo los videos, en el orden del muro: es lo que recorre la vista grande. */
+  const videosDelMuro = useMemo(() => muro.filter(x => x.kind === 'video') as any[], [muro]);
+
+  /**
+   * Tamaño del nombre del proveedor en la portada. Baja por tramos conforme
+   * el nombre se alarga, para que no se encime con el sello de verificado ni
+   * con el botón de seguir, y para que no se parta en dos renglones feos.
+   */
+  const tamanoNombre = useMemo(() => {
+    const n = (group?.name ?? '').trim().length;
+    if (n <= 16) return 19;
+    if (n <= 24) return 17;
+    if (n <= 32) return 15.5;
+    return 14;
+  }, [group?.name]);
+
   const openPostDetail = async (post: any) => {
     setSelectedPost(post);
     setCarouselIndex(0);
@@ -1092,6 +1000,33 @@ export default function GroupDetailScreen({ route, navigation }: any) {
     }
   };
 
+  // Paquetes marcados por el cliente. Viven AQUI para poder pintar la barra
+  // flotando cerca de abajo en vez de al final de la lista (pedido
+  // 2026-12-25). `reinicio` remonta el selector al cancelar: es la forma mas
+  // simple de dejarlo en limpio sin duplicar el estado en dos lugares.
+  const pkgCurrency = packageCurrency(group?.country) ?? 'MXN';
+  const { markupRate: pricingMarkup } = usePricingConfig(pkgCurrency);
+  const pedirConPaquetes = (pkgs: any[], totalNeto: number) => {
+    navigation.navigate('QuoteForm', {
+      group, isGift, ...(eventCtxParams ?? {}),
+      presetPackageNote: pkgs.length
+        ? 'Paquete · ' + pkgs.map((p: any) => p.name).join(' + ') +
+          (group?.genre?.includes('Barra de mixología') && pkgs.some((p: any) => !p.includes_alcohol)
+            ? ' · Solo servicio' : '')
+        : null,
+      presetPackageHours: packageHours(pkgs),
+      presetPackagePrice: pkgs.length && totalNeto > 0 ? totalNeto : null,
+      presetPackageName:  pkgs.length ? pkgs.map((p: any) => p.name).join(' + ') : null,
+      presetPackages:     pkgs.length
+        ? pkgs.map((p: any) => ({ slot: p.slot, name: p.name, price: Number(p.price ?? 0) }))
+        : null,
+    });
+  };
+  const [paquetesSel, setPaquetesSel] = useState<any[]>([]);
+  const [totalPaquetes, setTotalPaquetes] = useState(0);
+  const [reinicioPaquetes, setReinicioPaquetes] = useState(0);
+  const totalPaquetesCliente = calcClientPrice(totalPaquetes, pricingMarkup);
+
   return (
     <View style={styles.container}>
       <Particles />
@@ -1099,6 +1034,39 @@ export default function GroupDetailScreen({ route, navigation }: any) {
       {/* 🎁 Regalo en vivo a nivel de todo el perfil (Realtime, sql/570) —
           fijo en pantalla (no se mueve con el scroll) para que se vea sin
           importar en qué parte del perfil esté quien lo esté viendo. */}
+      {/* Barra flotante de paquetes — pedido 2026-12-25: el boton quedaba
+          hasta el final de la lista y no se veia. Aqui va fijo cerca de abajo,
+          encima del contenido, con Cancelar a un lado. Solo aparece cuando hay
+          algo marcado, asi que no estorba al resto del perfil. */}
+      {paquetesSel.length > 0 && (
+        <View style={styles.pkgBar}>
+          <View style={{ flex: 1 }}>
+            <Text style={styles.pkgBarCount}>
+              {paquetesSel.length === 1 ? '1 paquete' : `${paquetesSel.length} paquetes`}
+            </Text>
+            <Text style={styles.pkgBarTotal}>
+              {totalPaquetes > 0
+                ? '$' + totalPaquetesCliente.toLocaleString('es-MX') + ' ' + pkgCurrency
+                : 'Por cotizar'}
+            </Text>
+          </View>
+          <Pressable
+            accessibilityRole="button"
+            style={styles.pkgBarCancel}
+            onPress={() => { setPaquetesSel([]); setTotalPaquetes(0); setReinicioPaquetes(n => n + 1); }}
+          >
+            <Text style={styles.pkgBarCancelTx}>Cancelar</Text>
+          </Pressable>
+          <Pressable
+            accessibilityRole="button"
+            style={styles.pkgBarGo}
+            onPress={() => pedirConPaquetes(paquetesSel, totalPaquetes)}
+          >
+            <Text style={styles.pkgBarGoTx}>Pedir cotización</Text>
+          </Pressable>
+        </View>
+      )}
+
       <View style={styles.liveGiftsLayer} pointerEvents="none">
         {(() => {
           // Si todavía no se midió el botón real (measureInWindow tarda un
@@ -1137,15 +1105,16 @@ export default function GroupDetailScreen({ route, navigation }: any) {
       {ownCelebrating && <ProfileGiftConfetti />}
 
       {/* ScrollView al nivel raíz para que la imagen llegue al borde superior */}
-      <ScrollView showsVerticalScrollIndicator={false} bounces={false} style={{ flex: 1 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.green} />}>
+      <ScrollView showsVerticalScrollIndicator={false} bounces={false} contentInsetAdjustmentBehavior="never" style={{ flex: 1 }} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.green} />}>
 
         {/* ── HERO: Imagen full-bleed hasta los bordes del celular ── */}
         <View style={styles.heroContainer}>
+          <View pointerEvents="none" style={{ height: insets.top + Math.min(205, Math.max(124, profileWidth * 0.39)) }} />
           {group.profile_image ? (
             <Image source={{ uri: group.profile_image }} style={styles.heroBg} resizeMode="cover" />
           ) : (
-            <View style={[styles.heroBg, styles.heroPlaceholder]}>
-              <Text style={styles.heroPlaceholderText}>♪</Text>
+            <View style={[styles.heroBg, styles.heroPlaceholder, { height: insets.top + 156, paddingTop: insets.top }]}>
+              <Text style={styles.heroPlaceholderText}>{group.name?.trim()?.[0]?.toUpperCase() || 'D'}</Text>
             </View>
           )}
 
@@ -1166,7 +1135,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
               <Pressable style={styles.heroBackBtn} onPress={() => navigation.goBack()}>
                 <ArrowLeft size={20} color="#fff" />
               </Pressable>
-              <Pressable style={styles.heroShareBtn} onPress={handleShare} disabled={sharingCard}>
+              <Pressable accessibilityRole="button" accessibilityLabel={i18n.language.startsWith('en') ? 'Share profile' : 'Compartir perfil'} style={styles.heroShareBtn} onPress={handleShare} disabled={sharingCard}>
                 {sharingCard
                   ? <ActivityIndicator size="small" color="#fff" />
                   : <Share2 size={18} color="#fff" />}
@@ -1181,7 +1150,17 @@ export default function GroupDetailScreen({ route, navigation }: any) {
 
             {/* Nombre + verificado + Seguir en la misma fila */}
             <View style={styles.heroNameRow}>
-              <Text style={styles.heroName} numberOfLines={2}>{group.name}</Text>
+              {/* El tamaño se achica solo según lo largo que sea el nombre:
+                  "Miguel Aguilar y su Grupo Estilo" (32 letras) a tamaño fijo
+                  se encimaba con el verificado y el botón de seguir
+                  (reportado 2026-12-26). Se calcula en vez de usar
+                  adjustsFontSizeToFit, que en Android no es de fiar. */}
+              <Text
+                style={[styles.heroName, { fontSize: tamanoNombre, lineHeight: Math.round(tamanoNombre * 1.22) }]}
+                numberOfLines={2}
+              >
+                {group.name}
+              </Text>
               {group.is_verified && (
                 <VerifiedBadge
                   size={22}
@@ -1207,7 +1186,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
             <View style={styles.heroSubRow}>
               {group.genre && (
                 <View style={styles.heroGenreTag}>
-                  <Music2 size={13} color={COLORS.green} />
+                  {categoryKeyForGenre(group.genre) === 'grupo' && <Music2 size={13} color={COLORS.green} />}
                   <Text style={styles.heroGenreText}>{group.genre}</Text>
                 </View>
               )}
@@ -1263,9 +1242,9 @@ export default function GroupDetailScreen({ route, navigation }: any) {
                   )}
                   <Pressable
                     style={styles.heroQuoteBtn}
-                    onPress={() => navigation.navigate('QuoteForm', { group, isGift, ...(eventCtxParams ?? {}) })}
+                    onPress={() => params.fromExpress ? navigation.goBack() : params.fromParty ? returnToParty() : navigation.navigate('QuoteForm', { group, isGift, ...(eventCtxParams ?? {}) })}
                   >
-                    <Text style={styles.heroQuoteBtnTx}>{t('groupDetailScreen.trust.quote')}</Text>
+                    <Text style={styles.heroQuoteBtnTx}>{params.fromExpress ? (i18n.language.startsWith('en') ? 'Back' : 'Volver') : params.fromParty ? (i18n.language.startsWith('en') ? 'Back to party' : 'Volver a mi fiesta') : t('groupDetailScreen.trust.quote')}</Text>
                   </Pressable>
                 </View>
               );
@@ -1298,40 +1277,31 @@ export default function GroupDetailScreen({ route, navigation }: any) {
         {/* ── CONTENIDO ── */}
         <View style={styles.body}>
 
-          {/* 🎬 VIDEOS — carrusel estilo explorador: tarjeta reducida con los
-              de al lado asomándose. Espacios sin video = tarjeta 🔒 "no
-              disponible" (hasta que el grupo suba/pague). Si el Plus expiró,
-              solo se muestran los primeros 3. */}
-          {(profileVideos.length > 0 || (group.promo_video && group.video_status === 'approved')) && (() => {
-            const plusActive = !!(group as any).is_plus_active &&
-              (!(group as any).plus_expires_at || new Date((group as any).plus_expires_at) > new Date());
-            // 🎬 GRATIS: 1 video · con PLUS vigente: 3 (corrección 2026-07-16)
-            const maxSlots = plusActive ? 3 : 1;
-            // El video "legacy" (promo_video) y los del carrusel (group_videos)
-            // son DOS fuentes distintas — antes una tapaba a la otra (si había
-            // algún video en el carrusel, el legacy ya aprobado desaparecía
-            // del todo). Ahora se combinan: legacy primero, luego el carrusel.
-            const real = [
-              ...(group.promo_video && group.video_status === 'approved'
-                ? [{ id: 'legacy', url: group.promo_video }]
-                : []),
-              ...profileVideos,
-            ].slice(0, maxSlots);   // 🔒 sin Plus vigente, solo el primero
-            // Siempre 3 espacios: el real al frente, los 🔒 atrasito a los
-            // lados (al pagar Plus se vuelven sus videos reales)
-            const slots: any[] = [
-              ...real.map(v => ({ ...v, locked: false })),
-              ...Array.from({ length: Math.max(0, 3 - real.length) }, (_, i) => ({ id: `lock-${i}`, locked: true })),
-            ];
-            return (
-              <View style={styles.videoSection}>
-                <Text style={styles.sectionTitle}>{t('groupDetailScreen.sections.videos')}</Text>
-                {/* Baraja estilo explorador: el del frente grande y opaco,
-                    los de los lados ATRASITO (chicos, semitransparentes) */}
-                <VideoDeck slots={slots} />
-              </View>
-            );
-          })()}
+          {params.fromExpress && offersPackages(group.genre, group.country) && (
+            <Text style={{color: COLORS.muted, marginBottom: 8}}>
+              {i18n.language.startsWith('en')
+                ? 'Packages are for reference. Your Express offer shows the confirmed services and price.'
+                : 'Paquetes de referencia. Revisa los servicios y el precio en tu propuesta Express.'}
+            </Text>
+          )}
+          {offersPackages(group.genre, group.country) && (
+            <ServicePackages preview={!!params.fromParty || !!params.fromExpress}
+              key={group.id + ':' + reinicioPaquetes} group={group.id} photo={group.profile_image}
+              onSelectionChange={(pkgs, total) => { setPaquetesSel(pkgs); setTotalPaquetes(total); }}
+              bar={group.genre.includes('Barra de mixología')}
+              /* Pedido 2026-12-23: el cliente puede llevarse VARIOS paquetes y
+                 se suman. Al pedir la cotización viajan los tres datos: la
+                 suma neta (lo que recibe el proveedor), el nombre junto para
+                 los textos, y la lista completa para guardarla en la
+                 cotización (quotes.package_options, sql/794). */
+              choose={pedirConPaquetes} />
+          )}
+
+          {/* 🎬 Los videos YA NO van aquí arriba en una baraja aparte: ahora
+              viven en el muro, mezclados con las publicaciones y ordenados por
+              fecha (pedido 2026-12-26). Tampoco se recortan por Plus — desde
+              sql/805 todos tienen 5 videos gratis, así que ya no hay tarjetas
+              🔒 que empujen a pagar. */}
 
           {/* Lo que ofrece este proveedor — Comida/Renta/Payasos/Fotógrafos
               (2026-09-05, sql/623 category_details). Petición real: "que
@@ -1444,53 +1414,90 @@ export default function GroupDetailScreen({ route, navigation }: any) {
             </View>
           )}
 
-          {/* ── PUBLICACIONES (sql/561) — solo las que el admin aprobó, cada
-                 una puede traer varias fotos ── */}
-          {eventPosts.length > 0 && (
+          {/* ── 🧱 EL MURO — videos y publicaciones juntos, tipo Instagram ──
+                 Cuadrícula de 3 por renglón, lo más nuevo primero. Antes los
+                 videos estaban arriba en una baraja y las publicaciones aquí
+                 en un carrusel horizontal: dos secciones separadas que
+                 enseñaban poco. Se muestran las primeras 6 y "Ver más" abre
+                 todo (pedido 2026-12-26).
+                 Es una rejilla con flexWrap, NO un FlatList: esto vive dentro
+                 del ScrollView del perfil y anidar listas que desplazan en el
+                 mismo sentido rompe el desplazamiento. */}
+          {muro.length > 0 && (
             <View style={styles.reviewsSection}>
               <View style={[styles.reviewsHeader, { justifyContent: 'space-between' }]}>
                 <Text style={styles.reviewsTitle}>{t('groupDetailScreen.sections.posts')}</Text>
-                {eventPosts.length > 3 && (
+                {muro.length > 6 && (
                   <Pressable style={styles.seeMorePostsBtn} onPress={() => setShowAllPosts(true)}>
                     <Text style={styles.seeMorePostsBtnText}>{t('groupDetailScreen.sections.seeMore')}</Text>
                   </Pressable>
                 )}
               </View>
-              <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={{ gap: 10, paddingRight: 4 }}>
-                {eventPosts.map((post, i) => (
+              <View style={styles.muroGrid}>
+                {muro.slice(0, 6).map(item => item.kind === 'video' ? (
                   <Pressable
-                    key={post.id}
-                    style={[styles.eventPhotoCard, i === 0 && styles.eventPhotoCardLatest]}
-                    onPress={() => openPostDetail(post)}
+                    key={'v-' + item.id}
+                    style={styles.muroCell}
+                    accessibilityRole="button"
+                    accessibilityLabel={t('groupDetailScreen.sections.videos')}
+                    onPress={() => abrirVideo(videosDelMuro.findIndex(v => v.id === item.id))}
                   >
-                    {/* Estilo Facebook: descripción arriba, foto abajo */}
-                    <View style={styles.eventPhotoCaptionBox}>
-                      {post.caption ? (
-                        <Text style={styles.eventPhotoCaption} numberOfLines={1} ellipsizeMode="tail">{post.caption}</Text>
-                      ) : null}
-                      <Text style={styles.eventPhotoDate}>{formatPhotoTimeAgo(post.created_at, t)}</Text>
+                    <VideoPlayer
+                      uri={item.url}
+                      style={styles.muroMedia}
+                      contentFit="cover"
+                      nativeControls={false}
+                      posterFrame
+                      muted
+                    />
+                    <View style={styles.muroPlay} pointerEvents="none">
+                      <Play size={16} color="#fff" fill="#fff" />
                     </View>
-                    <View>
-                      <Image source={{ uri: post.photos?.[0]?.url }} style={styles.eventPhotoImg} resizeMode="cover" />
-                      {post.photos?.length > 1 && (
-                        <View style={styles.eventPhotoMultiBadge}>
-                          <Text style={styles.eventPhotoMultiBadgeText}>1/{post.photos.length}</Text>
+                    {!!item.pinned_at && (
+                      <View style={styles.muroTopLeft} pointerEvents="none">
+                        <View style={styles.muroPin}><Text style={styles.muroBadgeText}>📌</Text></View>
+                      </View>
+                    )}
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    key={'p-' + item.id}
+                    style={styles.muroCell}
+                    onPress={() => openPostDetail(item.post)}
+                  >
+                    <Image source={{ uri: item.post.photos?.[0]?.url }} style={styles.muroMedia} resizeMode="cover" />
+                    {item.post.photos?.length > 1 && (
+                      <View style={styles.muroBadge} pointerEvents="none">
+                        <Text style={styles.muroBadgeText}>{item.post.photos.length}📷</Text>
+                      </View>
+                    )}
+                    {/* Esquina de arriba a la izquierda: 📌 si está anclado y
+                        los corazones si tiene. Los corazones son prueba social
+                        y ayudan a que el cliente se decida; solo salen si hay,
+                        para no ensuciar la ficha con un "0". */}
+                    <View style={styles.muroTopLeft} pointerEvents="none">
+                      {!!item.pinned_at && (
+                        <View style={styles.muroPin}><Text style={styles.muroBadgeText}>📌</Text></View>
+                      )}
+                      {(postCounts[item.post.id]?.likes ?? 0) > 0 && (
+                        <View style={styles.muroLikes}>
+                          <Heart
+                            size={9}
+                            color={postLikedMap[item.post.id] ? '#EF5350' : '#fff'}
+                            fill={postLikedMap[item.post.id] ? '#EF5350' : 'transparent'}
+                          />
+                          <Text style={styles.muroBadgeText}>{postCounts[item.post.id].likes}</Text>
                         </View>
                       )}
                     </View>
-                    <View style={styles.eventPhotoCountsRow}>
-                      <Heart
-                        size={12}
-                        color={postLikedMap[post.id] ? '#EF5350' : COLORS.muted2}
-                        fill={postLikedMap[post.id] ? '#EF5350' : 'transparent'}
-                      />
-                      <Text style={styles.eventPhotoCountsText}>{postCounts[post.id]?.likes ?? 0}</Text>
-                      <MessageCircle size={12} color={COLORS.muted2} style={{ marginLeft: 8 }} />
-                      <Text style={styles.eventPhotoCountsText}>{postCounts[post.id]?.comments ?? 0}</Text>
-                    </View>
+                    {!!item.post.caption && (
+                      <View style={styles.muroCaptionBox} pointerEvents="none">
+                        <Text style={styles.muroCaptionText} numberOfLines={2}>{item.post.caption}</Text>
+                      </View>
+                    )}
                   </Pressable>
                 ))}
-              </ScrollView>
+              </View>
             </View>
           )}
 
@@ -1591,7 +1598,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
                   <Pressable
                     key={sg.group_id}
                     style={styles.similarCard}
-                    onPress={() => navigation.push('GroupDetail', { group: { id: sg.group_id, name: sg.name, genre: sg.genre, city: sg.city, average_rating: sg.average_rating, total_reviews: sg.total_reviews } })}
+                    onPress={() => navigation.push('GroupDetail', { fromParty: params.fromParty, fromExpress: params.fromExpress, isGift, ...(eventCtxParams ?? {}), group: { id: sg.group_id, name: sg.name, genre: sg.genre, city: sg.city, average_rating: sg.average_rating, total_reviews: sg.total_reviews } })}
                   >
                     <Text style={styles.similarName} numberOfLines={2}>{sg.name}</Text>
                     {sg.genre ? <Text style={styles.similarGenre} numberOfLines={1}>{sg.genre}</Text> : null}
@@ -1661,7 +1668,7 @@ export default function GroupDetailScreen({ route, navigation }: any) {
                         onPress={async () => {
                           if (ad.link_type === 'group' && ad.link_id) {
                             const { data } = await supabase.from('groups').select('*').eq('id', ad.link_id).single();
-                            if (data) navigation.push('GroupDetail', { group: data });
+                            if (data) navigation.push('GroupDetail', { fromParty: params.fromParty, fromExpress: params.fromExpress, isGift, ...(eventCtxParams ?? {}), group: data });
                             return;
                           }
                           if (ad.link_type === 'video' && ad.youtube_url) {
@@ -1983,31 +1990,103 @@ export default function GroupDetailScreen({ route, navigation }: any) {
               <X size={18} color={COLORS.text} />
             </Pressable>
           </View>
+          {/* Mismo muro que el perfil, completo: videos Y publicaciones. Antes
+              aquí solo venían las publicaciones y los videos quedaban fuera
+              (2026-12-26). */}
           <FlatList
-            data={eventPosts}
-            keyExtractor={(post) => post.id}
+            data={muro}
+            keyExtractor={(item) => item.kind + '-' + item.id}
             numColumns={3}
             contentContainerStyle={{ paddingHorizontal: 3, paddingBottom: insets.bottom + 24 }}
-            renderItem={({ item: post }) => (
+            renderItem={({ item }) => item.kind === 'video' ? (
               <Pressable
                 style={styles.allPostsGridCell}
-                onPress={() => { setShowAllPosts(false); openPostDetail(post); }}
+                accessibilityRole="button"
+                accessibilityLabel={t('groupDetailScreen.sections.videos')}
+                onPress={() => {
+                  setShowAllPosts(false);
+                  abrirVideo(videosDelMuro.findIndex(v => v.id === item.id));
+                }}
               >
-                <Image source={{ uri: post.photos?.[0]?.url }} style={styles.allPostsGridImg} resizeMode="cover" />
-                {post.photos?.length > 1 && (
+                <VideoPlayer
+                  uri={item.url}
+                  style={styles.allPostsGridImg}
+                  contentFit="cover"
+                  nativeControls={false}
+                  posterFrame
+                  muted
+                />
+                <View style={styles.muroPlay} pointerEvents="none">
+                  <Play size={16} color="#fff" fill="#fff" />
+                </View>
+              </Pressable>
+            ) : (
+              <Pressable
+                style={styles.allPostsGridCell}
+                onPress={() => { setShowAllPosts(false); openPostDetail(item.post); }}
+              >
+                <Image source={{ uri: item.post.photos?.[0]?.url }} style={styles.allPostsGridImg} resizeMode="cover" />
+                {item.post.photos?.length > 1 && (
                   <View style={styles.allPostsGridBadge}>
-                    <Text style={styles.allPostsGridBadgeText}>{post.photos.length}📷</Text>
+                    <Text style={styles.allPostsGridBadgeText}>{item.post.photos.length}📷</Text>
                   </View>
                 )}
                 {/* Descripción de cada publicación, sobre la foto (pedido real) */}
-                {!!post.caption && (
+                {!!item.post.caption && (
                   <View style={styles.allPostsGridCaptionBox}>
-                    <Text style={styles.allPostsGridCaptionText} numberOfLines={2}>{post.caption}</Text>
+                    <Text style={styles.allPostsGridCaptionText} numberOfLines={2}>{item.post.caption}</Text>
                   </View>
                 )}
               </Pressable>
             )}
           />
+        </View>
+      </Modal>
+
+      {/* 🎬 Video en grande, abierto desde el muro. Se desliza entre TODOS los
+          videos del grupo, igual que hacía la baraja que vivía arriba. */}
+      <Modal
+        visible={videoVisible}
+        animationType="fade"
+        onRequestClose={() => setVideoVisible(false)}
+      >
+        <View style={styles.videoFsSafe}>
+          <View style={[styles.videoFsHeader, { paddingTop: insets.top + 14 }]}>
+            <Pressable hitSlop={10} onPress={() => setVideoVisible(false)}>
+              <X size={24} color="#fff" />
+            </Pressable>
+            {videosDelMuro.length > 1 && (
+              <Text style={styles.videoFsCounter}>{videoIdx + 1}/{videosDelMuro.length}</Text>
+            )}
+            <View style={{ width: 24 }} />
+          </View>
+          <ScrollView
+            /* La `key` cambia SOLO al abrir, para arrancar en el video que se
+               tocó. Si cambiara en cada deslizada, el deslizador se
+               remontaría a media pasada y pelearía con el dedo. */
+            key={`muro-fs-${videoToken}`}
+            horizontal
+            pagingEnabled
+            showsHorizontalScrollIndicator={false}
+            contentOffset={{ x: videoIdx * SCREEN_W, y: 0 }}
+            onMomentumScrollEnd={e => setVideoIdx(Math.round(e.nativeEvent.contentOffset.x / SCREEN_W))}
+          >
+            {videosDelMuro.map((v, i) => (
+              <View key={v.id} style={{ width: SCREEN_W, alignItems: 'center', justifyContent: 'center' }}>
+                {/* Solo se monta el visible y sus vecinos: con 5 videos, tener
+                    los 5 reproductores vivos a la vez traga memoria. */}
+                {videoVisible && Math.abs(i - videoIdx) <= 1 && (
+                  <VideoPlayer
+                    uri={v.url}
+                    style={{ width: SCREEN_W, height: '100%' }}
+                    contentFit="contain"
+                    nativeControls
+                    autoPlay={i === videoIdx}
+                  />
+                )}
+              </View>
+            ))}
+          </ScrollView>
         </View>
       </Modal>
 
@@ -2059,8 +2138,8 @@ const styles = StyleSheet.create({
   container: { flex: 1, backgroundColor: COLORS.bg },
 
   // ── Hero full-bleed ──
-  heroContainer: { width: '100%', height: 460, position: 'relative' },
-  heroBg: { width: '100%', height: '100%', position: 'absolute' },
+  heroContainer: { width: '100%', position: 'relative', overflow: 'hidden' },
+  heroBg: { position: 'absolute', top: 0, left: 0, width: '100%', height: '100%' },
   heroPlaceholder: { backgroundColor: COLORS.card, alignItems: 'center', justifyContent: 'center' },
   heroPlaceholderText: { fontSize: 80, color: COLORS.muted },
 
@@ -2113,8 +2192,7 @@ const styles = StyleSheet.create({
   },
   shareToastText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: '#fff' },
   heroContent: {
-    position: 'absolute', bottom: 0, left: 0, right: 0,
-    paddingHorizontal: SPACING.xl, paddingBottom: 22,
+    paddingHorizontal: SPACING.xl, paddingBottom: 18,
   },
   heroNameRow: {
     flexDirection: 'row', alignItems: 'center', gap: 8,
@@ -2128,12 +2206,12 @@ const styles = StyleSheet.create({
     flexShrink: 0,
   },
   heroName: {
-    fontFamily: FONTS.title, fontSize: 18, color: '#fff',
-    lineHeight: 23, letterSpacing: 0.2, flexShrink: 1,
+    fontFamily: FONTS.title, fontSize: 21, color: '#fff',
+    lineHeight: 26, letterSpacing: 0.1, flexShrink: 1,
   },
   heroSubRow: { flexDirection: 'row', alignItems: 'center', gap: 14, marginBottom: 6, flexWrap: 'wrap' },
-  heroGenreTag: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  heroGenreText: { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.green },
+  heroGenreTag: { maxWidth: '100%', borderRadius: 12, paddingHorizontal: 9, paddingVertical: 4, backgroundColor: 'rgba(0,0,0,0.55)', flexDirection: 'row', alignItems: 'center', gap: 6 },
+  heroGenreText: { flexShrink: 1, fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.green },
   heroMeta: { flexDirection: 'row', alignItems: 'center', gap: 5 },
   heroMetaText: { fontFamily: FONTS.body, fontSize: 13, color: 'rgba(255,255,255,0.6)' },
 
@@ -2145,9 +2223,9 @@ const styles = StyleSheet.create({
   },
   heroPricePillText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
 
-  heroTrustRow: { flexDirection: 'row', gap: 6, flexWrap: 'wrap', marginBottom: 6 },
+  heroTrustRow: { flexDirection: 'row', alignItems: 'center', gap: 6, flexWrap: 'wrap', marginBottom: 6 },
   trustChip: {
-    paddingHorizontal: 2, paddingVertical: 4,
+    paddingHorizontal: 8, paddingVertical: 5, borderRadius: 10, backgroundColor: 'rgba(255,255,255,0.09)',
   },
   trustChipText: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: 'rgba(255,255,255,0.85)' },
   followerCountNum: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: '#fff' },
@@ -2185,7 +2263,6 @@ const styles = StyleSheet.create({
   body: { paddingHorizontal: H_PAD, paddingTop: 20 },
 
   // 🎬 Carrusel de videos — efecto "destacado" del explorador
-  videoSection: { marginBottom: 20 },
   offerSection: {
     marginBottom: 20, backgroundColor: COLORS.card2, borderRadius: RADIUS.lg,
     padding: SPACING.md, gap: 8,
@@ -2193,26 +2270,9 @@ const styles = StyleSheet.create({
   offerRow: { flexDirection: 'row', justifyContent: 'space-between', gap: 10 },
   offerLabel: { fontFamily: FONTS.body, fontSize: 13, color: 'rgba(255,255,255,0.6)', flex: 1 },
   offerValue: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.text, flexShrink: 1, textAlign: 'right' },
-  videoCard: {
-    borderRadius: 20, overflow: 'hidden', backgroundColor: '#060c06', marginTop: 8,
-    borderWidth: 1.5, borderColor: 'rgba(0,230,118,0.35)',
-    shadowColor: '#00E676', shadowOpacity: 0.25, shadowRadius: 12,
-    shadowOffset: { width: 0, height: 4 }, elevation: 6,
-  },
   videoDots:  { flexDirection: 'row', justifyContent: 'center', gap: 6, marginTop: 10 },
   videoDot:   { width: 6, height: 6, borderRadius: 3, backgroundColor: 'rgba(255,255,255,0.2)' },
   videoDotOn: { backgroundColor: COLORS.green, width: 16 },
-  videoCardLocked: {
-    height: 200, alignItems: 'center', justifyContent: 'center', gap: 8,
-    borderColor: 'rgba(255,255,255,0.12)', borderStyle: 'dashed',
-    shadowOpacity: 0, elevation: 0, backgroundColor: COLORS.card2,
-  },
-  videoLockedTx: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted },
-  videoDeckPlay: {
-    ...StyleSheet.absoluteFill,
-    alignItems: 'center', justifyContent: 'center',
-    backgroundColor: 'rgba(0,0,0,0.28)',
-  },
   // 🔎 Vista en grande del video (tap en la tarjeta de al frente)
   videoFsSafe: { flex: 1, backgroundColor: '#000' },
   videoFsHeader: {
@@ -2220,16 +2280,6 @@ const styles = StyleSheet.create({
     paddingHorizontal: H_PAD, paddingBottom: 12,
   },
   videoFsCounter: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: 'rgba(255,255,255,0.8)' },
-  videoDeckNav: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
-    gap: 14, marginTop: 10,
-  },
-  videoDeckArrow: {
-    width: 26, height: 26, borderRadius: 13,
-    alignItems: 'center', justifyContent: 'center',
-    backgroundColor: 'rgba(255,255,255,0.08)',
-    borderWidth: 1, borderColor: 'rgba(255,255,255,0.16)',
-  },
 
   videoWrapper: { borderRadius: RADIUS.lg, overflow: 'hidden', backgroundColor: '#000', marginTop: 8 },
   video: { width: '100%', height: 200 },
@@ -2248,8 +2298,7 @@ const styles = StyleSheet.create({
   emptyTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text, marginBottom: 4 },
   emptyText: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
 
-  // Packages section
-  packagesSection: { marginBottom: 20 },
+
   minHoursNotice: {
     flexDirection: 'row', alignItems: 'flex-start', gap: 8,
     backgroundColor: COLORS.greenMuted, borderRadius: RADIUS.lg,
@@ -2257,31 +2306,6 @@ const styles = StyleSheet.create({
     padding: SPACING.md, marginBottom: 14,
   },
   minHoursText: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.green, flex: 1, lineHeight: 17 },
-
-  // Package card
-  packageCard: {
-    backgroundColor: COLORS.card, borderRadius: RADIUS.xl,
-    borderWidth: 1, borderColor: COLORS.border,
-    marginBottom: 14, overflow: 'hidden',
-  },
-  pkgTop: {
-    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start',
-    padding: SPACING.lg, paddingBottom: 10,
-  },
-  packageName: { fontFamily: FONTS.bodySemiBold, fontSize: 17, color: COLORS.text, marginBottom: 4 },
-  pkgMeta: { flexDirection: 'row', alignItems: 'center', gap: 5, marginBottom: 6 },
-  pkgMetaText: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
-  pkgPriceCol: { alignItems: 'flex-end', minWidth: 80 },
-  packagePrice: { fontFamily: FONTS.title, fontSize: 26, color: COLORS.green, lineHeight: 30 },
-  pkgPriceSub: { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted, textAlign: 'right' },
-  packageDescription: {
-    fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2, lineHeight: 19,
-    paddingHorizontal: SPACING.lg, paddingBottom: 10,
-  },
-  pkgAction: {
-    backgroundColor: COLORS.green, paddingVertical: 13, alignItems: 'center',
-  },
-  pkgActionText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.bg },
 
   // ── Badges row ──
   badgesRow: { flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginBottom: 16 },
@@ -2339,6 +2363,38 @@ const styles = StyleSheet.create({
     paddingHorizontal: 6, paddingVertical: 4,
   },
   allPostsGridCaptionText: { fontFamily: FONTS.bodyMedium, fontSize: 10, color: '#fff', lineHeight: 13 },
+  // 🧱 Muro del perfil: videos y publicaciones en la misma cuadrícula
+  // (2026-12-26). Mismas medidas que la cuadrícula de "Ver más" para que al
+  // abrirla no cambie de forma lo que el cliente acaba de ver.
+  muroGrid: { flexDirection: 'row', flexWrap: 'wrap', marginHorizontal: -3 },
+  muroCell: { width: '33.33%', padding: 3 },
+  muroMedia: { width: '100%', aspectRatio: 1, borderRadius: RADIUS.md, backgroundColor: '#060c06' },
+  muroPlay: {
+    position: 'absolute', top: 0, left: 0, right: 0, bottom: 0,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  muroBadge: {
+    position: 'absolute', top: 6, right: 6,
+    backgroundColor: 'rgba(0,0,0,0.65)', borderRadius: RADIUS.full,
+    paddingHorizontal: 6, paddingVertical: 2,
+  },
+  muroBadgeText: { fontFamily: FONTS.bodyMedium, fontSize: 9.5, color: '#fff' },
+  muroTopLeft: { position: 'absolute', top: 6, left: 6, flexDirection: 'row', alignItems: 'center', gap: 4 },
+  muroPin: {
+    backgroundColor: 'rgba(0,0,0,0.65)', borderRadius: RADIUS.full,
+    paddingHorizontal: 5, paddingVertical: 2,
+  },
+  muroLikes: {
+    flexDirection: 'row', alignItems: 'center', gap: 3,
+    backgroundColor: 'rgba(0,0,0,0.65)', borderRadius: RADIUS.full,
+    paddingHorizontal: 6, paddingVertical: 2,
+  },
+  muroCaptionBox: {
+    position: 'absolute', left: 3, right: 3, bottom: 3,
+    backgroundColor: 'rgba(0,0,0,0.6)', borderBottomLeftRadius: RADIUS.md, borderBottomRightRadius: RADIUS.md,
+    paddingHorizontal: 6, paddingVertical: 4,
+  },
+  muroCaptionText: { fontFamily: FONTS.bodyMedium, fontSize: 10, color: '#fff', lineHeight: 13 },
   reviewCardH: {
     width: 250,
     backgroundColor: COLORS.card, borderRadius: RADIUS.lg,
@@ -2359,38 +2415,28 @@ const styles = StyleSheet.create({
   // Achicado (2026-09-02, pedido real): antes 160px de ancho dejaba ver
   // apenas ~2 tarjetas completas en pantalla — reducido para que quepan
   // 3 cómodas sin scroll horizontal inmediato.
-  eventPhotoCard: {
-    width: 122, borderRadius: RADIUS.lg, overflow: 'hidden',
-    backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.border,
-  },
   // La publicación más reciente (índice 0) lleva un marco más llamativo —
   // las demás se quedan con el borde discreto de eventPhotoCard.
-  eventPhotoCardLatest: {
-    borderWidth: 1.5, borderColor: 'rgba(0,230,118,0.55)',
-    shadowColor: '#00E676', shadowOpacity: 0.3, shadowRadius: 8,
-    shadowOffset: { width: 0, height: 3 }, elevation: 5,
-  },
-  eventPhotoImg: { width: '100%', height: 110, backgroundColor: '#060c06' },
-  eventPhotoCaptionBox: { height: 42, paddingHorizontal: 10, paddingVertical: 7, backgroundColor: '#0c0c0c' },
-  eventPhotoCaption: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: 'rgba(255,255,255,0.94)' },
-  eventPhotoDate: { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted2, marginTop: 2 },
-  eventPhotoCountsRow: {
-    flexDirection: 'row', alignItems: 'center',
-    paddingHorizontal: 10, paddingVertical: 6,
-  },
-  eventPhotoCountsText: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginLeft: 4 },
-  eventPhotoMultiBadge: {
-    position: 'absolute', top: 6, right: 6,
-    backgroundColor: 'rgba(0,0,0,0.6)', borderRadius: RADIUS.full,
-    paddingHorizontal: 8, paddingVertical: 3,
-  },
-  eventPhotoMultiBadgeText: { fontFamily: FONTS.bodyMedium, fontSize: 10, color: '#fff' },
   // 📸 Detalle de foto de evento — likes + comentarios (sql/559)
   postDetailSafe: { flex: 1, backgroundColor: COLORS.bg },
   floatingGiftsLayer: {
     ...StyleSheet.absoluteFill, zIndex: 50, elevation: 50,
   },
   floatingGiftEmoji: { position: 'absolute', bottom: 120, fontSize: 34 },
+  pkgBar: {
+    position: 'absolute', left: 12, right: 12, bottom: 24, zIndex: 40,
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    backgroundColor: COLORS.card, borderRadius: 18, paddingHorizontal: 14, paddingVertical: 10,
+    borderWidth: 1, borderColor: COLORS.green,
+    shadowColor: '#000', shadowOpacity: 0.45, shadowRadius: 14, shadowOffset: { width: 0, height: 6 }, elevation: 10,
+  },
+  pkgBarCount:   { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2 },
+  pkgBarTotal:   { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.green },
+  pkgBarCancel:  { paddingHorizontal: 12, paddingVertical: 10, minHeight: 44, justifyContent: 'center' },
+  pkgBarCancelTx:{ fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2 },
+  pkgBarGo:      { backgroundColor: COLORS.green, borderRadius: 12, paddingHorizontal: 16, minHeight: 44, justifyContent: 'center' },
+  pkgBarGoTx:    { fontFamily: FONTS.bodySemiBold, fontSize: 13.5, color: COLORS.bg },
+
   liveGiftsLayer: {
     ...StyleSheet.absoluteFill, zIndex: 60, elevation: 60,
   },

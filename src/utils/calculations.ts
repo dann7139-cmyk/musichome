@@ -207,8 +207,42 @@ export function isPaid(status: string | null | undefined): boolean {
  * aritmética de diferencias (diffMs) sea correcta contra eventDateTime
  * construido desde strings locales sin timezone explícita.
  */
+/**
+ * Reloj de pared de `ms` en la zona `timeZone`, como Date en la zona LOCAL del
+ * aparato (mismos números de año/mes/día/hora, no el mismo instante).
+ *
+ * Antes esto se hacía con `new Date(d.toLocaleString('en-US', { timeZone }))`.
+ * Se ve inocente y funciona en Chrome y en el simulador, pero el motor de JS
+ * del celular (Hermes) NO sabe leer el texto que produce toLocaleString
+ * ("12/22/2026, 2:30:00 PM"): devuelve Invalid Date. De ahí salía que en el
+ * teléfono TODO evento se tomara como pasado (2026-12-22). formatToParts da
+ * números, no texto que haya que volver a interpretar.
+ */
+function wallClockInZone(ms: number, timeZone: string): Date | null {
+  try {
+    const parts = new Intl.DateTimeFormat('en-US', {
+      timeZone, year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
+    }).formatToParts(new Date(ms));
+    const p: Record<string, string> = {};
+    parts.forEach(part => { p[part.type] = part.value; });
+    if (!p.year || !p.month || !p.day) return null;
+    // hour12:false puede dar "24" por la medianoche en algunos motores.
+    const hour = p.hour === '24' ? 0 : Number(p.hour ?? '0');
+    const d = new Date(
+      Number(p.year), Number(p.month) - 1, Number(p.day),
+      hour, Number(p.minute ?? '0'), Number(p.second ?? '0'),
+    );
+    return isNaN(d.getTime()) ? null : d;
+  } catch {
+    // Sin Intl completo: se intenta el camino viejo antes de rendirse.
+    const d = new Date(new Date(ms).toLocaleString('en-US', { timeZone }));
+    return isNaN(d.getTime()) ? null : d;
+  }
+}
+
 export function nowMexicoCity(): Date {
-  return new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  return wallClockInZone(Date.now(), 'America/Mexico_City') ?? new Date();
 }
 
 /**
@@ -241,8 +275,9 @@ export function parseEventDateMX(
   // que sí lo tienen (México ya no, pero EE. UU./Canadá sí).
   const naiveMs = new Date(`${eventDate}T${hhmm}:00`).getTime();
   if (isNaN(naiveMs)) return null;
-  const zonedStr = new Date(naiveMs).toLocaleString('en-US', { timeZone: tz });
-  const offsetMs = naiveMs - new Date(zonedStr).getTime();
+  const zoned = wallClockInZone(naiveMs, tz);
+  if (!zoned) return null;
+  const offsetMs = naiveMs - zoned.getTime();
   const result = new Date(naiveMs + offsetMs);
   return isNaN(result.getTime()) ? null : result;
 }

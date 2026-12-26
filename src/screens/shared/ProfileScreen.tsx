@@ -1,4 +1,5 @@
 import {
+  Bell, LockKeyhole, ShieldCheck, Heart, CircleHelp, FileText, Shield, Pencil,
   ArrowLeft,
   Camera,
   CheckCircle,
@@ -44,6 +45,8 @@ import { openSupportEmail, openSupportWhatsApp, SUPPORT_HOURS } from '../../util
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import Particles from '../../components/ui/Particles';
+import FieldTeam from '../../components/FieldTeam';
+import ClientProfileModal from '../../components/requests/ClientProfileModal';
 import { useAuth } from '../../context/AuthContext';
 import { isoToCountryName } from '../../utils/locationUtils';
 import VerifiedBadge from '../../components/ui/VerifiedBadge';
@@ -117,6 +120,7 @@ export default function ProfileScreen({ navigation }: any) {
   const [stripeLoading, setStripeLoading] = useState(false);
 
   // Modals
+  const [previewOpen, setPreviewOpen] = useState(false);
   const [editVisible, setEditVisible]       = useState(false);
   const [passVisible, setPassVisible]       = useState(false);
   const [supportVisible, setSupportVisible] = useState(false);
@@ -127,6 +131,13 @@ export default function ProfileScreen({ navigation }: any) {
 
   // Avatar personal
   const [avatarUrl, setAvatarUrl]       = useState<string | null>(null);
+  // «Mis encargos de trabajo» es para el personal de campo, NO para un cliente
+  // normal. Antes salía en TODOS los perfiles de cliente y les pedía un código
+  // que nunca iban a tener (reportado 2026-12-26). Ahora solo aparece si la
+  // cuenta ya está vinculada como trabajador; quien reciba un código entra por
+  // el enlace discreto de hasta abajo.
+  const [esTrabajador, setEsTrabajador]   = useState(false);
+  const [mostrarEquipo, setMostrarEquipo] = useState(false);
   const [avatarLoading, setAvatarLoading] = useState(false);
 
   // Change password
@@ -163,9 +174,26 @@ export default function ProfileScreen({ navigation }: any) {
   const [citySaving, setCitySaving]             = useState(false);
   const [gpsLoading, setGpsLoading]             = useState(false);
 
-  const appStateRef = useRef(AppState.currentState);
+  // AppState.currentState arranca en null si el modulo nativo no esta
+  // disponible (RN 0.88). 'active' es el valor correcto por defecto: la
+  // pantalla acaba de montarse, asi que esta en primer plano, y con el el
+  // primer evento no dispara el refresco de "regreso" que no corresponde.
+  const appStateRef = useRef(AppState.currentState ?? 'active');
 
   useEffect(() => { fetchProfile(); }, []);
+
+  // ¿Esta cuenta es de un trabajador de campo? Se pregunta callado: si no lo
+  // es (el caso de casi todos los clientes) no se pinta nada y ni se entera.
+  useEffect(() => {
+    if (profile?.role !== 'client') return;
+    let vivo = true;
+    void supabase
+      .rpc('team_worker', { action: 'list', payload: {} })
+      .then(({ data, error }) => {
+        if (vivo && !error && (data as any)?.linked === true) setEsTrabajador(true);
+      });
+    return () => { vivo = false; };
+  }, [profile?.id, profile?.role]);
 
   // Verifica estado real en Stripe cuando el usuario vuelve del browser de onboarding
   useEffect(() => {
@@ -644,7 +672,53 @@ export default function ProfileScreen({ navigation }: any) {
 
         <ScrollView showsVerticalScrollIndicator={false} refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.green} />}>
 
-            {/* ── HERO ARTISTA (foto grande, full-width) ── */}
+          {profile?.role === 'client' ? (
+            <View style={st.clientCard}>
+              <View style={st.identity}>
+                <Pressable accessibilityRole="button" accessibilityLabel="Cambiar foto de perfil"
+                  disabled={avatarLoading} onPress={handleChangeAvatar}>
+                  {heroPhotoUrl ? <Image source={{ uri: heroPhotoUrl }} style={st.clientPhoto} /> : (
+                    <View style={st.clientPhoto}><Text style={st.clientInitial}>{initial || '?'}</Text></View>
+                  )}
+                  <View style={st.camera}>
+                    {avatarLoading ? <ActivityIndicator size="small" color={COLORS.bg} /> : <Camera size={16} color={COLORS.bg} />}
+                  </View>
+                </Pressable>
+                <View style={{ flex: 1, gap: 4 }}>
+                  <View style={st.clientRow}>
+                    <Text style={st.clientLabel}>CLIENTE</Text>
+                    {(profile.id_verified || (profile as any).admin_verified) && <VerifiedBadge size={16} />}
+                  </View>
+                  <Text style={st.clientName}>{profile.full_name || 'Cliente'}</Text>
+                  {!!(profile.city || profile.state) && (
+                    <View style={st.clientRow}>
+                      <MapPin size={14} color={COLORS.muted2} />
+                      <Text style={st.clientMeta}>{[profile.city, profile.state].filter(Boolean).join(', ')}</Text>
+                    </View>
+                  )}
+                </View>
+              </View>
+              <View style={st.clientButtons}>
+                <Pressable accessibilityRole="button" style={st.editClient} onPress={() => setEditVisible(true)}>
+                  <Pencil size={15} color={COLORS.bg} />
+                  <Text style={st.editText}>Editar perfil</Text>
+                </Pressable>
+                <Pressable accessibilityRole="button" style={st.previewClient} onPress={() => setPreviewOpen(true)}>
+                  <Eye size={16} color={COLORS.green} />
+                  <Text style={[st.editText, { color: COLORS.green }]}>Ver perfil público</Text>
+                </Pressable>
+              </View>
+              {!!profile.email && (
+                <View style={st.privateEmail}>
+                  <LockKeyhole size={14} color={COLORS.muted2} />
+                  <View style={{ flex: 1, gap: 3 }}>
+                    <Text style={st.clientMeta}>Correo privado</Text>
+                    <Text style={st.emailValue}>{profile.email}</Text>
+                  </View>
+                </View>
+              )}
+            </View>
+          ) : (
           <View style={st.artistHero}>
             {heroPhotoUrl ? (
               <ImageBackground
@@ -722,6 +796,8 @@ export default function ProfileScreen({ navigation }: any) {
               </View>
             )}
           </View>
+
+          )}
 
           {/* ── TARJETA DE GRUPO (compacta: foto pequeña + info al lado) ── */}
           {group && (
@@ -833,6 +909,7 @@ export default function ProfileScreen({ navigation }: any) {
             </View>
           )}
 
+          {profile?.role === 'client' && <Text style={st.section}>Mis beneficios</Text>}
           {/* ── LEALTAD: CLIENTE ── */}
           {profile?.role === 'client' && loyalty && (
             <ProfileLoyaltyCard loyalty={loyalty} navigation={navigation} />
@@ -863,7 +940,7 @@ export default function ProfileScreen({ navigation }: any) {
                   <View style={st.referralInputRow}>
                     <TextInput
                       style={st.referralInput}
-                      placeholder="Ej: TROVADORES10"
+                      placeholder="Tu código"
                       placeholderTextColor={COLORS.muted}
                       value={referralInput}
                       onChangeText={(t) => setReferralInput(t.toUpperCase())}
@@ -885,7 +962,31 @@ export default function ProfileScreen({ navigation }: any) {
             </View>
           )}
 
-          {/* ── MENÚ ── */}
+          {profile?.role === 'client' ? (
+            <>
+              <Text style={st.section}>Mi cuenta</Text>
+              <View style={st.clientMenu}>
+                <MenuItem icon={<Camera {...clientIcon} />} label="Cambiar foto de perfil" onPress={handleChangeAvatar} loading={avatarLoading} />
+                <MenuItem icon={<Bell {...clientIcon} />} label="Notificaciones" onPress={() => navigation.navigate('Notifications')} />
+                <MenuItem icon={<Heart {...clientIcon} />} label="Grupos que sigues" onPress={() => navigation.navigate('FollowedGroups')} />
+                <MenuItem icon={<ShieldCheck {...clientIcon} />} label="Verificación" onPress={() => navigation.navigate('ClientVerification')} />
+                <MenuItem icon={<LockKeyhole {...clientIcon} />} label="Cambiar contraseña" onPress={() => setPassVisible(true)} />
+              </View>
+              {/* Solo para quien SÍ es trabajador de campo. Un cliente normal
+                  no ve nada aquí. */}
+              {(esTrabajador || mostrarEquipo) && (
+                <View style={{ marginHorizontal: SPACING.xl, marginBottom: 16 }}>
+                  <FieldTeam key={profile.id} mode="worker" />
+                </View>
+              )}
+              <Text style={st.section}>Ayuda y privacidad</Text>
+              <View style={st.clientMenu}>
+                <MenuItem icon={<CircleHelp {...clientIcon} />} label="Ayuda y soporte" onPress={() => setSupportVisible(true)} />
+                <MenuItem icon={<FileText {...clientIcon} />} label="Términos y condiciones" onPress={() => navigation.navigate('Legal', { doc: 'terms' })} />
+                <MenuItem icon={<Shield {...clientIcon} />} label="Aviso de privacidad" onPress={() => navigation.navigate('Legal', { doc: 'privacy' })} />
+              </View>
+            </>
+          ) : (
           <View style={st.menu}>
             <MenuItem icon="👤" label="Editar perfil"        onPress={() => setEditVisible(true)} />
             {profile?.role !== 'admin' && (
@@ -894,7 +995,7 @@ export default function ProfileScreen({ navigation }: any) {
             <MenuItem icon="🔔" label="Notificaciones"       onPress={() => navigation.navigate('Notifications')} />
             <MenuItem icon="🔒" label="Cambiar contraseña"   onPress={() => setPassVisible(true)} />
             {/* Clientes no pueden cambiar estado manualmente — lo detecta el GPS */}
-            {profile?.role !== 'admin' && profile?.role !== 'client' && (
+            {profile?.role !== 'admin' && (
               <MenuItem icon="📍" label="Cambiar estado"      onPress={openCityModal} />
             )}
 
@@ -935,8 +1036,8 @@ export default function ProfileScreen({ navigation }: any) {
               </>
             )}
 
-            {/* Verificación para clientes y talentos */}
-            {(profile?.role === 'client' || profile?.role === 'talent') && (
+            {/* Verificación para talentos */}
+            {profile?.role === 'talent' && (
               <MenuItem icon="🛡️" label="Verificación"       onPress={() => navigation.navigate('ClientVerification')} />
             )}
 
@@ -949,11 +1050,22 @@ export default function ProfileScreen({ navigation }: any) {
             <MenuItem icon="🔐" label="Aviso de privacidad"    onPress={() => navigation.navigate('Legal', { doc: 'privacy' })} />
           </View>
 
+          )}
+
           {/* LOGOUT */}
           <Pressable style={st.logoutBtn} onPress={handleSignOut}>
             <LogOut size={18} color={COLORS.red} />
             <Text style={st.logoutText}>Cerrar sesión</Text>
           </Pressable>
+
+          {/* Entrada para quien recibió un código de trabajo. Va aquí abajo,
+              fuera del camino: el cliente normal lo ignora y el trabajador
+              sabe que tiene que buscarlo porque el propietario se lo dice. */}
+          {profile?.role === 'client' && !esTrabajador && !mostrarEquipo && (
+            <Pressable style={st.deleteAccountBtn} onPress={() => setMostrarEquipo(true)} hitSlop={8}>
+              <Text style={st.deleteAccountText}>¿Tienes un código de trabajo?</Text>
+            </Pressable>
+          )}
 
           {/* Eliminar cuenta — requisito App Store (5.1.1v), discreto */}
           <Pressable style={st.deleteAccountBtn} onPress={handleDeleteAccount} hitSlop={8}>
@@ -963,6 +1075,10 @@ export default function ProfileScreen({ navigation }: any) {
           <Text style={st.version}>Daricefy v1.0</Text>
         </ScrollView>
       </SafeAreaView>
+
+      {profile?.role === 'client' && previewOpen && (
+        <ClientProfileModal clientId={profile.id} onClose={() => setPreviewOpen(false)} />
+      )}
 
       {/* ── MODAL: EDITAR PERFIL ── */}
       <Modal visible={editVisible} transparent animationType="slide">
@@ -1251,11 +1367,11 @@ export default function ProfileScreen({ navigation }: any) {
 // ─── MenuItem ─────────────────────────────────────────────────────────────────
 
 function MenuItem({ icon, label, onPress, loading }: {
-  icon: string; label: string; onPress: () => void; loading?: boolean;
+  icon: React.ReactNode; label: string; onPress: () => void; loading?: boolean;
 }) {
   return (
     <Pressable style={[st.menuItem, loading && { opacity: 0.6 }]} onPress={onPress} disabled={loading}>
-      <Text style={st.menuIcon}>{icon}</Text>
+      {typeof icon === 'string' ? <Text style={st.menuIcon}>{icon}</Text> : icon}
       <Text style={st.menuLabel}>{label}</Text>
       {loading
         ? <ActivityIndicator size="small" color={COLORS.green} />
@@ -1324,7 +1440,25 @@ function ProfileLoyaltyCard({ loyalty, navigation }: { loyalty: any; navigation:
 
 // ─── Styles ───────────────────────────────────────────────────────────────────
 
+const clientIcon = { size: 19, color: COLORS.green };
 const st = StyleSheet.create({
+  clientCard: { marginHorizontal: SPACING.xl, marginBottom: 20, padding: 16, gap: 16, backgroundColor: COLORS.card, borderRadius: 22, borderWidth: 1, borderColor: COLORS.border },
+  identity: { flexDirection: 'row', alignItems: 'center', gap: 16 },
+  clientPhoto: { width: 76, height: 76, borderRadius: 38, backgroundColor: 'rgba(0,230,118,0.12)', alignItems: 'center', justifyContent: 'center' },
+  clientInitial: { fontFamily: FONTS.title, fontSize: 30, color: COLORS.green },
+  camera: { position: 'absolute', bottom: -2, right: -3, width: 31, height: 31, borderRadius: 16, backgroundColor: COLORS.green, borderWidth: 2, borderColor: COLORS.card, alignItems: 'center', justifyContent: 'center' },
+  clientRow: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  clientLabel: { color: COLORS.green, fontFamily: FONTS.bodySemiBold, fontSize: 11, letterSpacing: 1.4 },
+  clientName: { fontFamily: FONTS.title, fontSize: 21, color: COLORS.text },
+  clientMeta: { flexShrink: 1, fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
+  clientButtons: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  editClient: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 44, flexGrow: 1, padding: 8, borderRadius: 12, backgroundColor: COLORS.green },
+  previewClient: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, minHeight: 44, flexGrow: 1, padding: 8, borderRadius: 12, backgroundColor: 'rgba(0,230,118,0.09)' },
+  editText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.bg, flexShrink: 1 },
+  privateEmail: { flexDirection: 'row', alignItems: 'center', gap: 10, borderTopWidth: 1, borderTopColor: COLORS.border, paddingTop: 12 },
+  emailValue: { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text },
+  section: { marginHorizontal: SPACING.xl, marginBottom: 10, fontFamily: FONTS.title, fontSize: 17, color: COLORS.text },
+  clientMenu: { marginHorizontal: SPACING.xl, marginBottom: 22, paddingHorizontal: 14, backgroundColor: COLORS.card, borderRadius: 18, overflow: 'hidden' },
   container: { flex: 1, backgroundColor: COLORS.bg },
 
   header: {
@@ -1536,7 +1670,7 @@ const st = StyleSheet.create({
   referralStatDivider: { width: 1, height: 30, backgroundColor: COLORS.border },
   referralInputRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
   referralInput: {
-    flex: 1, backgroundColor: COLORS.card2, borderRadius: RADIUS.md,
+    flex: 1, minWidth: 0, backgroundColor: COLORS.card2, borderRadius: RADIUS.md,
     borderWidth: 1, borderColor: COLORS.border,
     paddingHorizontal: 14, paddingVertical: 11,
     fontFamily: FONTS.bodySemiBold, fontSize: 15,
@@ -1611,7 +1745,7 @@ const st = StyleSheet.create({
     backgroundColor: COLORS.bg, borderWidth: 1,
     alignItems: 'center', justifyContent: 'center',
   },
-  loyaltyRow:        { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
+  loyaltyRow:        { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 },
   loyaltyTier:       { fontFamily: FONTS.bodySemiBold, fontSize: 14 },
   loyaltyPts:        { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted2 },
   loyaltyBarBg:      { height: 5, backgroundColor: COLORS.border, borderRadius: 3, overflow: 'hidden', marginBottom: 4 },

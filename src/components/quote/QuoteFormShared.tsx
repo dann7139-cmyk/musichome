@@ -1,3 +1,5 @@
+import ServiceRoute from '../requests/ServiceRoute';
+import {eventZone} from '../../utils/serviceRoute';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   Alert, Animated, Image, KeyboardAvoidingView, Linking, Platform, Pressable,
@@ -12,7 +14,7 @@ import { useTranslation } from 'react-i18next';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import { EARTH_STYLE } from '../../constants/mapStyle';
 import { PHONE_WARNING } from '../../utils/phoneFilter';
-import { CATEGORY_DETAIL_FIELDS, EQUIPMENT_CATEGORIES, SOUND_ONLY_CATEGORIES } from '../../constants/providerCategories';
+import { CATEGORY_DETAIL_FIELDS, EQUIPMENT_CATEGORIES, LINEUP_CATEGORIES, SOUND_ONLY_CATEGORIES } from '../../constants/providerCategories';
 
 // ── Helpers de mapa (privacidad + ruta) ──────────────────────────────────────
 const _CITY_COORDS: Record<string, { lat: number; lng: number }> = {
@@ -68,45 +70,7 @@ function _buildRoute(o: { latitude: number; longitude: number }, d: { latitude: 
   }
   return pts;
 }
-function _lerpRoute(route: { latitude: number; longitude: number }[], t: number) {
-  const c = Math.max(0, Math.min(1, t));
-  const idx = c * (route.length - 1);
-  const lo = Math.floor(idx), hi = Math.min(route.length - 1, lo + 1);
-  const f = idx - lo;
-  return { latitude: route[lo].latitude + (route[hi].latitude - route[lo].latitude) * f,
-           longitude: route[lo].longitude + (route[hi].longitude - route[lo].longitude) * f };
-}
-
-type LatLng = { latitude: number; longitude: number };
-
-function _RouteParticle({ route, delay, emoji }: { route: LatLng[]; delay: number; emoji: string }) {
-  const [pos, setPos] = useState(_lerpRoute(route, 0));
-  const [started, setStarted] = useState(false);
-  useEffect(() => {
-    if (route.length < 2) return;
-    let startMs: number | null = null;
-    let lastUpd = 0;
-    let fid: number;
-    const beginAt = Date.now() + delay;
-    const tick = () => {
-      fid = requestAnimationFrame(tick);
-      const now = Date.now();
-      if (now < beginAt) return;
-      if (startMs === null) { startMs = now; setStarted(true); }
-      if (now - lastUpd < 120) return;
-      lastUpd = now;
-      setPos(_lerpRoute(route, ((now - startMs) % 4000) / 4000));
-    };
-    fid = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(fid);
-  }, [route, delay]);
-  if (!started) return null;
-  return (
-    <Marker coordinate={pos} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges>
-      <Text style={qlMapSt.emoji}>{emoji}</Text>
-    </Marker>
-  );
-}
+type LatLng = {latitude: number; longitude: number};
 
 function _DestPin() {
   const ring1 = useRef(new Animated.Value(1)).current;
@@ -143,9 +107,9 @@ const qlMapSt = StyleSheet.create({
 });
 
 // ── QuoteLocationMap ──────────────────────────────────────────────────────────
-function QuoteLocationMap({ quoteId, eventLatitude, eventLongitude, eventMunicipio, eventEstado, onOpenMaps }: {
+function QuoteLocationMap({ quoteId, eventLatitude, eventLongitude, eventMunicipio, eventEstado, genre }: {
   quoteId: string; eventLatitude?: number | null; eventLongitude?: number | null;
-  eventMunicipio?: string; eventEstado?: string; onOpenMaps?: () => void;
+  eventMunicipio?: string; eventEstado?: string; genre?: string | null;
 }) {
   const mapRef = useRef<MapView>(null);
   const [groupOrigin, setGroupOrigin] = useState<LatLng | null>(null);
@@ -156,12 +120,7 @@ function QuoteLocationMap({ quoteId, eventLatitude, eventLongitude, eventMunicip
     // Prioridad: coordenadas REALES del pin del cliente (quotes.latitude/longitude,
     // con jitter de privacidad determinístico) → fallback por nombre de ciudad
     if (eventLatitude != null && eventLongitude != null) {
-      let h = 0; const seed = quoteId;
-      for (let i = 0; i < seed.length; i++) h = (h * 31 + seed.charCodeAt(i)) & 0x7fffffff;
-      setApproxDest({
-        latitude:  eventLatitude  + ((h % 800) - 400) / 200_000,
-        longitude: eventLongitude + (((h * 31) % 800) - 400) / 200_000,
-      });
+      setApproxDest(eventZone(eventLatitude, eventLongitude));
       return;
     }
     const city = eventMunicipio ?? eventEstado ?? 'guadalajara';
@@ -219,9 +178,7 @@ function QuoteLocationMap({ quoteId, eventLatitude, eventLongitude, eventMunicip
         )}
         {routePts.length > 1 && (
           <>
-            <_RouteParticle route={routePts} delay={0}    emoji="🎸" />
-            <_RouteParticle route={routePts} delay={1333} emoji="🎺" />
-            <_RouteParticle route={routePts} delay={2666} emoji="🎻" />
+            <ServiceRoute path={routePts} genre={genre} />
           </>
         )}
         <Marker coordinate={approxDest} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}>
@@ -329,8 +286,11 @@ export interface QuoteFormSharedProps {
   mode: 'quote' | 'propose';
 
   // Financial (calculated by wrapper)
+  currency: string;
+  entryIssue: string;
   earnings: number;
   contadoPublico: number;
+  transferOfferPreview?: boolean;
   commission: number;
   commPct: string;
   ownerNet: number;
@@ -351,12 +311,12 @@ export interface QuoteFormSharedProps {
 
   // Location — mode='quote': map privacidad; mode='propose': zone only
   quoteId?: string;
-  eventAddress?: string;
+
   eventLatitude?: number | null;    // pin real del cliente (quotes.latitude)
   eventLongitude?: number | null;
   eventMunicipio?: string;
   eventEstado?: string;
-  onOpenMaps?: () => void;
+  serviceGenre?: string | null;
   locationCity?: string;
   locationMunicipio?: string;
   locationEstado?: string;
@@ -437,6 +397,15 @@ export interface QuoteFormSharedProps {
   /** Comida/Renta (2026-09-05): cobran por contrato, no por hora — precio
    *  total en vez de precio/hora, y sin paquetes de horas extra. */
   isFlatRate?: boolean;
+  soundPackage?: boolean;
+  packageReference?: React.ReactNode;
+  // true cuando el proveedor manda TODOS sus paquetes y el cliente elige
+  // (sql/792): ahi el campo de precio no decide nada, el importe sale del
+  // paquete elegido, asi que se oculta en vez de dejar una caja muerta.
+  // true cuando se mandan varios paquetes: entonces NO va ningun importe
+  // arriba. Primero salia el mas barato (hacia creer que era el unico precio)
+  // y luego el rango, que tampoco: los numeros de cada paquete ya estan en la
+  // lista de abajo, repetirlos arriba estorba (reportado 2026-12-22).
   /** Tocadas del grupo ese día (horas decimales) → rejilla de disponibilidad */
   busyRanges?: { bs: number; be: number }[];
   /** Duración del evento a proponer (para calcular qué horas caben) */
@@ -470,7 +439,7 @@ function EarningsPanel(p: QuoteFormSharedProps) {
         <Text style={ep.managerLabel}>Esta cotización la gestiona</Text>
         <Text style={ep.managerName}>{p.ownerName ?? 'el dueño del grupo'}</Text>
         {p.contadoPublico > 0 && (
-          <Text style={ep.managerTotal}>Total acordado: ${p.contadoPublico.toLocaleString()} MXN</Text>
+          <Text style={ep.managerTotal}>Total acordado: ${p.contadoPublico.toLocaleString()} {p.currency}</Text>
         )}
       </View>
     );
@@ -491,7 +460,7 @@ function EarningsPanel(p: QuoteFormSharedProps) {
       <View style={ep.panel}>
         <Text style={ep.rejectedLabel}>Hubieras ganado</Text>
         {p.earnings > 0 && (
-          <Text style={ep.rejectedAmount}>${p.earnings.toLocaleString()} MXN</Text>
+          <Text style={ep.rejectedAmount}>${p.earnings.toLocaleString()} {p.currency}</Text>
         )}
       </View>
     );
@@ -501,17 +470,17 @@ function EarningsPanel(p: QuoteFormSharedProps) {
   if (p.pph === 0) {
     return (
       <View style={ep.panel}>
-        <Text style={ep.placeholder}>Escribe tu precio/hora para ver tu ganancia</Text>
+        <Text style={ep.placeholder}>{p.isFlatRate ? 'Escribe el precio total de tu servicio' : 'Escribe tu tarifa por hora'}</Text>
       </View>
     );
   }
 
-  const label = p.isReadOnly ? 'Ganarás' : 'Tu ganancia neta';
+  const label = p.groupMembers.length > 1 || p.numAdditional > 0 ? 'Total del grupo antes del reparto' : 'Importe para ti';
 
   return (
     <View style={ep.panel}>
       <Text style={ep.panelLabel}>{label}</Text>
-      <Text style={ep.amount}>${p.earnings.toLocaleString()} MXN</Text>
+      <Text numberOfLines={1} adjustsFontSizeToFit style={ep.amount}>${p.earnings.toLocaleString()} {p.currency}</Text>
     </View>
   );
 }
@@ -544,13 +513,25 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
     || EQUIPMENT_CATEGORIES.has(p.categoryKey)
     || SOUND_ONLY_CATEGORIES.has(p.categoryKey);
   const isReadOnly      = p.isReadOnly ?? false;
+  // El mapa se abre a peticion: ver comentario donde se dibuja (2026-12-22).
+  const [mapOpen, setMapOpen] = useState(false);
+  const scroll = useRef<React.ElementRef<typeof ScrollView>>(null);
+  const priceY = useRef(0);
+  const goToPrice = () => scroll.current?.scrollTo({ y: Math.max(0, priceY.current - 10), animated: true });
+  const money = (value: number) => '$' + value.toLocaleString('es-MX', {maximumFractionDigits: 2}) + ' ' + p.currency;
   const overtimeReqd    = p.isOvertimeRequired ?? (p.mode === 'quote');
   const formSectionTitle = p.mode === 'quote'
-    ? (isReadOnly ? 'Tu cotización enviada' : 'Tu respuesta')
-    : 'Tu respuesta';
+    ? (isReadOnly ? 'Tu cotización enviada' : 'Tu cotización')
+    : 'Tu cotización';
 
-  const showMemberSection =
-    p.groupMembers.length > 0 || (p.numAdditional > 0 && p.mode === 'quote');
+  // Reparto entre integrantes: solo donde existen integrantes de verdad
+  // (bandas). Una taqueria no reparte la taquiza entre los taqueros desde la
+  // app, y aun asi le salia "Distribucion de pago" con su propio importe
+  // debajo del recargo (reportado 2026-12-22). Categoria desconocida =
+  // comportamiento de siempre, para no esconderselo a una cotizacion vieja.
+  const tieneIntegrantes = p.categoryKey ? LINEUP_CATEGORIES.has(p.categoryKey) : true;
+  const showMemberSection = tieneIntegrantes
+    && (p.groupMembers.length > 0 || (p.numAdditional > 0 && p.mode === 'quote'));
 
   const otPackages = [
     { label: '+1 hora extra',  val: p.ot1Val, clientPrice: p.ot1ClientPrice, value: p.overtime1h, onChange: p.onOt1Change },
@@ -562,9 +543,13 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
     <View style={s.root}>
       {/* ── Panel fijo de ganancias ───────────────────────────────────── */}
       <EarningsPanel {...p} />
-
       <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === 'ios' ? 'padding' : undefined}>
-        <ScrollView contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false}>
+        <ScrollView ref={scroll} contentContainerStyle={s.scroll} showsVerticalScrollIndicator={false}
+          keyboardShouldPersistTaps="handled" keyboardDismissMode="on-drag">
+          {!isReadOnly && <Pressable accessibilityRole="button" onPress={goToPrice}
+            style={{minHeight: 44, justifyContent: 'center', alignSelf: 'flex-end'}}>
+            <Text style={{color: COLORS.green, fontFamily: FONTS.bodySemiBold}}>Ir a mi cotización ↓</Text>
+          </Pressable>}
 
           {/* Banner de integrante (azul, informacional) */}
           {p.mode === 'quote' && p.isOwner === false && (
@@ -641,7 +626,7 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
             {p.eventTime ? <DetailRow label="Hora"     value={p.eventTime} />       : null}
             {/* Comida/Renta cobran por contrato — no se le pidió duración
                 al cliente, mostrar "3 horas" aquí sería un dato inventado. */}
-            {!p.isFlatRate && <DetailRow label="Duración" value={p.durationLabel} />}
+            {(!p.isFlatRate || p.soundPackage) && <DetailRow label="Duración" value={p.durationLabel} />}
             {p.numPersonas != null ? <DetailRow label="Personas" value={`~${p.numPersonas}`} /> : null}
           </View>
 
@@ -649,22 +634,41 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
           {p.mode === 'quote' && p.quoteId && (p.eventLatitude != null || p.eventMunicipio || p.eventEstado) ? (
             <View style={s.section}>
               <Text style={s.sectionTitle}>Ubicación</Text>
-              <QuoteLocationMap
-                quoteId={p.quoteId}
-                eventLatitude={p.eventLatitude}
-                eventLongitude={p.eventLongitude}
-                eventMunicipio={p.eventMunicipio}
-                eventEstado={p.eventEstado}
-                onOpenMaps={p.onOpenMaps}
-              />
+              {/* El mapa ya NO se dibuja de entrada (pedido 2026-12-22: "cuando
+                  le pongo cotizar no quiero que salga ya el mapa"). Era además
+                  lo más pesado de la pantalla: un MapView de Google con ruta
+                  animada que tardaba en aparecer. La zona en texto se queda
+                  siempre, y quien necesite ver qué tan lejos queda —por ejemplo
+                  para calcular la gasolina— lo abre de un toque. */}
+              <Text style={s.locationCity}>
+                📍 {p.eventMunicipio}{p.eventEstado ? `, ${p.eventEstado}` : ''} — Zona aproximada
+              </Text>
+              {mapOpen ? (
+                <QuoteLocationMap
+                  quoteId={p.quoteId}
+                  eventLatitude={p.eventLatitude}
+                  eventLongitude={p.eventLongitude}
+                  eventMunicipio={p.eventMunicipio}
+                  eventEstado={p.eventEstado}
+                  genre={p.serviceGenre || p.categoryKey}
+                />
+              ) : (
+                <Pressable accessibilityRole="button" onPress={() => setMapOpen(true)} style={s.mapToggle}>
+                  <Text style={s.mapToggleTx}>🗺️ Ver en el mapa</Text>
+                </Pressable>
+              )}
             </View>
-          ) : p.mode === 'propose' && p.locationEstado ? (
+          ) : p.mode === 'propose' && (p.locationEstado || p.locationCity) ? (
             <View style={s.section}>
               <Text style={s.sectionTitle}>Zona del evento</Text>
               <Text style={s.locationCity}>
                 📍 {p.locationCity}
                 {p.locationMunicipio ? `, ${p.locationMunicipio}` : ''}, {p.locationEstado}
               </Text>
+              {p.quoteId && p.eventLatitude != null && p.eventLongitude != null && (
+                <QuoteLocationMap quoteId={p.quoteId} eventLatitude={p.eventLatitude}
+                  eventLongitude={p.eventLongitude} genre={p.serviceGenre || p.categoryKey} />
+              )}
               <Text style={s.locationNote}>La dirección exacta se comparte después de confirmar el pago.</Text>
             </View>
           ) : null}
@@ -758,6 +762,9 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
           ) : null}
 
           {/* Comentarios del cliente */}
+          {typeof p.categoryDetails?.Paquete === 'string' && (
+            <Text style={s.commentText}>Paquete solicitado · {p.categoryDetails.Paquete}</Text>
+          )}
           {p.comments ? (
             <View style={s.section}>
               <Text style={s.sectionTitle}>Comentarios del cliente</Text>
@@ -768,9 +775,13 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
           ) : null}
 
           {/* ── Sección de respuesta / formulario ─────────────────────── */}
-          <View style={s.section}>
+          <View style={s.section} onLayout={event => { priceY.current = event.nativeEvent.layout.y; }}>
             <Text style={s.sectionTitle}>{formSectionTitle}</Text>
 
+            {p.packageReference}
+            {!isReadOnly && <Text style={s.hint}>{p.isFlatRate
+              ? 'Escribe lo que quieres recibir por todo el servicio. Agrega el traslado solo si lo cobras aparte.'
+              : 'Escribe lo que cobras por una hora. Multiplicaremos esa tarifa por las horas solicitadas.'}</Text>}
             <FieldLabel>{p.isFlatRate ? 'Tu precio neto total del servicio *' : 'Tu precio neto por hora *'}</FieldLabel>
             <View style={s.currencyRow}>
               <DollarSign size={16} color={COLORS.muted2} />
@@ -779,34 +790,42 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
                 placeholder="0"
                 placeholderTextColor={COLORS.muted}
                 value={p.pricePerHour}
-                onChangeText={p.onPriceChange}
-                keyboardType="numeric"
+                onChangeText={v => p.onPriceChange(v.replace(',', '.'))}
+                keyboardType="decimal-pad"
                 editable={!isReadOnly}
               />
               {!p.isFlatRate && <Text style={s.currencyUnit}>/hora</Text>}
             </View>
             {p.isFlatRate ? (
               p.pph > 0 && (
-                <Text style={s.calcHint}>Precio total del servicio: ${p.base.toLocaleString()} MXN</Text>
+                <Text style={s.calcHint}>Precio total del servicio: ${p.base.toLocaleString()} {p.currency}</Text>
               )
             ) : (
               p.pph > 0 && (
                 <Text style={s.calcHint}>
-                  {p.hours}h × ${p.pph.toLocaleString()} = ${p.base.toLocaleString()} MXN
+                  {p.hours}h × ${p.pph.toLocaleString()} = ${p.base.toLocaleString()} {p.currency}
                 </Text>
               )
             )}
 
-            <FieldLabel>Costo extra por traslado</FieldLabel>
+            {/* Para quien cobra por paquete, esto ES el recargo por la
+                distancia (la gasolina): se suma encima del paquete y el cliente
+                lo ve ya incluido en el total, nunca como una línea aparte que
+                tenga que sumar él (pedido 2026-12-22). Para música sigue siendo
+                "Traslado", que es como siempre se ha llamado. */}
+            <FieldLabel>{p.isFlatRate ? 'Recargo por distancia · opcional' : 'Traslado · opcional'}</FieldLabel>
+            {!isReadOnly && p.isFlatRate && (
+              <Text style={s.hint}>Se suma a tu paquete. El cliente ve un solo total, ya con esto adentro.</Text>
+            )}
             <View style={s.currencyRow}>
               <Truck size={16} color={COLORS.muted2} />
               <TextInput
                 style={s.currencyInput}
-                placeholder="0  (0 = sin costo)"
+                placeholder="Sin costo"
                 placeholderTextColor={COLORS.muted}
-                value={p.travelCost}
-                onChangeText={p.onTravelChange}
-                keyboardType="numeric"
+                selectTextOnFocus value={p.travelCost}
+                onChangeText={v => p.onTravelChange(v.replace(',', '.'))}
+                keyboardType="decimal-pad"
                 editable={!isReadOnly}
               />
             </View>
@@ -856,8 +875,8 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
                               placeholder="0"
                               placeholderTextColor={COLORS.muted}
                               value={p.memberAmounts[memberIdx] ?? ''}
-                              onChangeText={v => p.onMemberAmountChange(memberIdx, v)}
-                              keyboardType="numeric"
+                              onChangeText={v => p.onMemberAmountChange(memberIdx, v.replace(',', '.'))}
+                              keyboardType="decimal-pad"
                               editable={!isReadOnly}
                             />
                           </View>
@@ -880,8 +899,8 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
                             placeholder="0"
                             placeholderTextColor={COLORS.muted}
                             value={p.memberAmounts[i] ?? ''}
-                            onChangeText={v => p.onMemberAmountChange(i, v)}
-                            keyboardType="numeric"
+                            onChangeText={v => p.onMemberAmountChange(i, v.replace(',', '.'))}
+                            keyboardType="decimal-pad"
                             editable={!isReadOnly}
                           />
                         </View>
@@ -970,10 +989,10 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
                   </Text>
                 </Pressable>
                 <Text style={[s.hint, { marginTop: -2, marginBottom: 14 }]}>
-                  Hora en que llegará el grupo para instalarse.
+                  Indica cuándo llegarás para preparar el servicio.
                 </Text>
 
-                <FieldLabel>Hora de inicio de tocada</FieldLabel>
+                <FieldLabel>Inicio del servicio · opcional</FieldLabel>
                 <Pressable
                   style={[s.currencyRow, p.startTime ? s.timeSelected : null]}
                   onPress={p.onStartTimePress}
@@ -987,16 +1006,21 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
                   </Text>
                 </Pressable>
                 <Text style={[s.hint, { marginTop: -2, marginBottom: 14 }]}>
-                  Hora en que comienza la música.
+                  Indica a qué hora comenzarás a atender el evento.
                 </Text>
               </>
             )}
 
-            {/* Notas para el cliente */}
-            <FieldLabel>Notas para el cliente</FieldLabel>
+            {/* Notas para el cliente. Para quien cobra por paquete se aclara que
+                es UNA nota de esta cotizacion, no una por paquete: lo que
+                incluye ya lo dice el paquete (reportado 2026-12-22). */}
+            <FieldLabel>{p.isFlatRate ? 'Nota de esta cotizacion · opcional' : 'Notas para el cliente'}</FieldLabel>
+            {!isReadOnly && p.isFlatRate && (
+              <Text style={s.hint}>Lo que incluye ya lo dice tu paquete. Aqui solo lo de este evento: hora de montaje, si necesitas corriente, donde estacionarte.</Text>
+            )}
             <TextInput
               style={s.notesInput}
-              placeholder={'Ej: "Incluye sonido" · "No incluye transporte de equipo"'}
+              placeholder={p.isFlatRate ? 'Ej. Llegamos una hora antes a montar. Necesitamos una toma de corriente.' : 'Equipo incluido, montaje o requisitos del lugar'}
               placeholderTextColor={COLORS.muted}
               value={p.groupNotes}
               onChangeText={p.onNotesChange}
@@ -1023,15 +1047,7 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
           {/* Paquetes de horas extra — ocultos si el grupo tiene otra tocada
               después ese día (el traslado de 2h es obligatorio) o si la
               categoría cobra por contrato, no por hora (Comida/Renta). */}
-          {p.isFlatRate ? (
-            <View style={s.section}>
-              <Text style={s.sectionTitle}>Paquetes de horas extra</Text>
-              <Text style={s.hint}>
-                Este servicio se cobra por contrato, no por hora — no aplican
-                paquetes de horas extra.
-              </Text>
-            </View>
-          ) : p.hideOvertime ? (
+          {p.isFlatRate && !p.soundPackage ? null : p.hideOvertime ? (
             <View style={s.section}>
               <Text style={s.sectionTitle}>Paquetes de horas extra</Text>
               <Text style={s.hint}>
@@ -1042,17 +1058,17 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
           ) : (
           <View style={s.section}>
             <Text style={s.sectionTitle}>
-              {overtimeReqd ? 'Paquetes de horas extra *' : 'Paquetes de horas extra'}
+              {p.soundPackage ? 'Extender Luz y sonido · opcional' : overtimeReqd ? 'Paquetes de horas extra *' : 'Paquetes de horas extra'}
             </Text>
             {!isReadOnly && (
               <Text style={s.hint}>
-                {overtimeReqd
-                  ? 'Obligatorio. El cliente podrá contratar horas extra durante el evento.'
+                {p.soundPackage ? 'Indica el total por 1 o 2 horas adicionales. Deja en blanco lo que no ofrezcas. Cada hora incluye además 15 min de descanso.' : overtimeReqd
+                  ? 'Indica el precio total de cada opción. Estas horas solo se cobran si el cliente las contrata.'
                   : 'Opcional. El cliente podrá contratar horas extra si los llenas.'}
               </Text>
             )}
             <View style={s.overtimeGrid}>
-              {otPackages.map((ot) => (
+              {otPackages.slice(0, p.soundPackage ? 2 : 3).map((ot) => (
                 <View key={ot.label} style={s.overtimeCard}>
                   <View style={s.overtimeHeader}>
                     <Clock size={14} color={COLORS.green} />
@@ -1068,8 +1084,8 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
                       placeholder="0"
                       placeholderTextColor={COLORS.muted}
                       value={ot.value}
-                      onChangeText={ot.onChange}
-                      keyboardType="numeric"
+                      onChangeText={v => ot.onChange(v.replace(',', '.'))}
+                      keyboardType="decimal-pad"
                       editable={!isReadOnly}
                     />
                   </View>
@@ -1121,6 +1137,23 @@ export default function QuoteFormShared(p: QuoteFormSharedProps) {
             </>
           )}
 
+          {!isReadOnly && (
+            <View style={s.section}>
+              <Text style={s.sectionTitle}>Revisa antes de enviar</Text>
+              <Text style={s.hint}>{[p.eventDateStr, p.eventTime].filter(Boolean).join(' · ')}</Text>
+              {p.entryIssue ? <Text style={[s.hint, {color: COLORS.gold}]}>{p.entryIssue}</Text> : <>
+                <DetailRow label={p.isFlatRate ? 'Servicio' : 'Servicio · ' + p.hours + ' h'} value={money(p.base)} />
+                <DetailRow label="Traslado" value={p.travel ? money(p.travel) : 'Sin costo'} />
+                {p.mode === 'propose' && !!p.arrivalTime && <DetailRow label="Llegada" value={p.arrivalTime} />}
+                {p.mode === 'propose' && !!p.startTime && <DetailRow label="Inicio" value={p.startTime} />}
+                <DetailRow label={showMemberSection ? 'Total del grupo' : 'Recibirás'} value={money(p.earnings)} />
+                {p.transferOfferPreview && <Text style={s.hint}>Si aplica el descuento de $100 MXN por anticipo, Daricefy lo cubre una vez por evento. Tu importe se mantiene.</Text>}
+              </>}
+              <Pressable accessibilityRole="button" style={{minHeight: 44, justifyContent: 'center'}} onPress={goToPrice}>
+                <Text style={{fontFamily: FONTS.bodySemiBold, color: COLORS.green}}>Revisar mis datos ↑</Text>
+              </Pressable>
+            </View>
+          )}
           {/* Acciones */}
           {!isReadOnly && (
             <View style={p.mode === 'quote' ? s.actionsRow : undefined}>
@@ -1165,14 +1198,17 @@ const ep = StyleSheet.create({
     paddingHorizontal: SPACING.xl, paddingTop: 14, paddingBottom: 16,
   },
   panelLabel: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted2, textTransform: 'uppercase', letterSpacing: 0.6, marginBottom: 4 },
-  amount:     { fontFamily: FONTS.title, fontSize: 34, color: COLORS.green, lineHeight: 42 },
+  // 28pt desbordaba con importes de taquiza ($19,800 MXN) y se veia enorme
+  // (reportado 2026-12-22). 22 entra completo sin que el numero deje de ser lo
+  // primero que se ve; adjustsFontSizeToFit sigue cuidando los extremos.
+  amount:     { fontFamily: FONTS.title, fontSize: 22, color: COLORS.green, lineHeight: 29 },
 
   managerLabel: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
   managerName:  { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text, marginTop: 2 },
   managerTotal: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginTop: 6 },
 
   rejectedLabel:  { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginBottom: 2 },
-  rejectedAmount: { fontFamily: FONTS.title, fontSize: 28, color: COLORS.muted },
+  rejectedAmount: { fontFamily: FONTS.title, fontSize: 22, color: COLORS.muted },
   cancelledLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.muted2 },
   placeholder:    { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted, textAlign: 'center', paddingVertical: 4 },
 });
@@ -1225,6 +1261,9 @@ const s = StyleSheet.create({
   locationAddr:  { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text },
   locationCity:  { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text, marginBottom: 6 },
   locationNote:  { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, lineHeight: 18 },
+  mapToggle:     { alignSelf: 'flex-start', paddingVertical: 10, paddingHorizontal: 14, borderRadius: RADIUS.full,
+                   borderWidth: 1, borderColor: 'rgba(0,230,118,0.35)', backgroundColor: 'rgba(0,230,118,0.08)', minHeight: 44, justifyContent: 'center' },
+  mapToggleTx:   { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
   mapsBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 4,
     paddingHorizontal: 10, paddingVertical: 6,
@@ -1265,7 +1304,7 @@ const s = StyleSheet.create({
     paddingHorizontal: 14, marginBottom: 4,
   },
   currencyInput: {
-    flex: 1, paddingVertical: 13,
+    minWidth: 0, flex: 1, paddingVertical: 13,
     fontFamily: FONTS.bodySemiBold, fontSize: 18, color: COLORS.text,
   },
   currencyUnit: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
@@ -1374,7 +1413,7 @@ const s = StyleSheet.create({
     flex: 1, paddingVertical: 15, borderRadius: RADIUS.lg, borderWidth: 1,
     borderColor: 'rgba(239,83,80,0.4)', backgroundColor: 'rgba(239,83,80,0.08)',
   },
-  declineBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.red },
+  declineBtnText: { flexShrink: 1, textAlign: 'center', fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.red },
 
   sendBtn: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
@@ -1383,5 +1422,5 @@ const s = StyleSheet.create({
   },
   sendBtnFlex:     { flex: 2, marginTop: 0, marginBottom: 0 },
   sendBtnDisabled: { opacity: 0.4 },
-  sendBtnText:     { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.bg },
+  sendBtnText:     { flexShrink: 1, textAlign: 'center', fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.bg },
 });

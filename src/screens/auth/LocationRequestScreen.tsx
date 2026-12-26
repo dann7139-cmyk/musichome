@@ -471,7 +471,11 @@ export default function LocationRequestScreen() {
 
   return (
     <SafeAreaView style={styles.root}>
-      <StatusBar barStyle="light-content" backgroundColor={COLORS.bg} />
+      {/* RN 0.88 quitó `backgroundColor` de StatusBar —de los tipos Y de la
+          implementación— porque Android pasó a edge-to-edge obligatorio. La
+          prop ya se ignoraba en silencio, así que quitarla no pierde nada:
+          el fondo de la franja lo pinta styles.root, que ya es COLORS.bg. */}
+      <StatusBar barStyle="light-content" />
       {screen === 'initial'    && renderInitial()}
       {screen === 'detecting'  && renderDetecting()}
       {screen === 'confirming' && renderConfirming()}

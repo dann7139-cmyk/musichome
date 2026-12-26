@@ -14,13 +14,22 @@
  * 310 m) lo calcula el caller con privacyOffsetZone de utils/mapUtils —
  * la dirección exacta NUNCA pasa por aquí.
  */
-import React, { useEffect, useState } from 'react';
+import ServiceRoute, {ServiceIcon} from './ServiceRoute';
+import React from 'react';
+import { useIsFocused } from '@react-navigation/native';
 import { Image, Platform, StyleSheet, Text, View } from 'react-native';
 import MapView, { Circle, Marker, Polyline } from 'react-native-maps';
-import { Zap } from 'lucide-react-native';
+
 import { COLORS, FONTS } from '../../config/theme';
 import { EARTH_STYLE } from '../../constants/mapStyle';
-import { cameraForPoints, mapRegionForPoints } from '../../utils/mapUtils';
+import { cameraForPoints, isUsablePoint, mapRegionForPoints } from '../../utils/mapUtils';
+
+// 2026-12-22: se probó acercar el punto lejano con clampDistanceKm (existía,
+// nunca se usaba) para que la tarjeta no se viera tan alejada con el
+// proveedor en otra ciudad. Se quitó a propósito: mostrar al proveedor cerca
+// del evento cuando no lo está es mentir sobre dónde está — peor que un mapa
+// alejado. Si algún día hace falta acotar el zoom, que sea en la cámara
+// (altitud/zoom máximo), nunca moviendo el punto real que se dibuja.
 
 export const MAP_H = 170;
 
@@ -45,10 +54,18 @@ export function fmtDate(d: string) {
 }
 
 interface RequestZoneMapProps {
+  genre?: string | null;
+  client?: boolean;
   mapId:          string;
-  center:         { latitude: number; longitude: number };
+  center:         { latitude: number; longitude: number } | null;
   userLocation?:  { latitude: number; longitude: number } | null;
   groupPhotoUrl?: string | null;
+  centerPhotoUrl?: string | null;  // foto de quien esta en `center`: en la
+                                    // pantalla del grupo es la del cliente; en
+                                    // la del cliente es la suya propia (su
+                                    // evento SIEMPRE es `center`). Opcional —
+                                    // sin ella, `center` solo muestra el
+                                    // circulo de zona, como antes.
   zoneLabelRight?: number;   // corre el chip "Zona aproximada" cuando la tarjeta pone una X encima
   typeLabel?:      string;   // chip arriba-izquierda: "⚡ Express" / "📅 Programada".
                              // Sin chip de género: el grupo ya sabe su género — si la
@@ -56,44 +73,46 @@ interface RequestZoneMapProps {
 }
 
 const RequestZoneMap = React.memo(function RequestZoneMap({
-  mapId, center, userLocation, groupPhotoUrl, zoneLabelRight = 10, typeLabel,
+  mapId, genre, client, center, userLocation, groupPhotoUrl, centerPhotoUrl, zoneLabelRight = 10, typeLabel,
 }: RequestZoneMapProps) {
-  const showRoute = !!userLocation;
+  // El mapa nativo SOLO vive mientras su pantalla esta al frente. React
+  // Navigation deja montadas las pantallas por las que ya pasaste, asi que
+  // tras un rato en la app habia decenas de MKMapView vivos a la vez; iOS deja
+  // de encuadrar los nuevos y los pinta en vista mundial, con los puntos
+  // encimados. Es exactamente el "al principio jala bien y despues falla" que
+  // se reporto tres veces (2026-12-22). Al salir de la pantalla se libera, y al
+  // volver se vuelve a dibujar.
+  const enPantalla = useIsFocused();
 
-  // ── Instrument animation: 80ms tick (≈12fps) — smooth movement, no jank ──
-  // Markers inside MapView → coordinates pixel-perfect on the green line.
-  const [instrT, setInstrT] = useState(0);
-  useEffect(() => {
-    if (!showRoute) { setInstrT(0); return; }
-    const id = setInterval(() => setInstrT(prev => (prev + 0.022) % 1.0), 80);
-    return () => clearInterval(id);
-  }, [showRoute]);
+  if (!center) return (
+    <View style={[s.mapWrap, {alignItems: 'center', justifyContent: 'center', gap: 6}]} pointerEvents="none">
+      <ServiceIcon genre={genre} size={24} />
+      {typeLabel && <Text style={s.typeTx}>{typeLabel}</Text>}
+      <Text style={[s.zoneLabelTx, {fontSize: 12}]}>Zona sin coordenadas disponibles</Text>
+    </View>
+  );
+  // Una coordenada inservible (0,0, NaN o fuera de rango) encuadraba el mapa
+  // entre el evento y la nada, dejando todo encimado en el centro. Si el punto
+  // del proveedor no sirve, se dibuja solo la zona del evento — que es cierto —
+  // en vez de una ruta inventada (2026-12-22).
+  const routeFrom = isUsablePoint(userLocation) ? userLocation! : null;
 
-  // 5 instruments evenly spaced 0.2 apart along the route
-  const instrCoords = showRoute && userLocation ? (() => {
-    const fLat = userLocation.latitude,  fLng = userLocation.longitude;
-    const tLat = center.latitude,        tLng = center.longitude;
-    const pos = (off: number) => {
-      const t = (instrT + off) % 1.0;
-      return { latitude: fLat + t * (tLat - fLat), longitude: fLng + t * (tLng - fLng) };
-    };
-    return {
-      guitar:    pos(0.0),
-      trumpet:   pos(0.2),
-      accordion: pos(0.4),
-      drum:      pos(0.6),
-      violin:    pos(0.8),
-    };
-  })() : null;
+  if (!enPantalla) return (
+    <View style={[s.mapWrap, {alignItems: 'center', justifyContent: 'center', gap: 6}]} pointerEvents="none">
+      <ServiceIcon genre={genre} size={24} />
+      {typeLabel && <Text style={s.typeTx}>{typeLabel}</Text>}
+      <Text style={[s.zoneLabelTx, {fontSize: 12}]}>Zona aprox.</Text>
+    </View>
+  );
 
   // ── Map config ─────────────────────────────────────────────────────────────
-  const region = showRoute && userLocation ? mapRegionForPoints(userLocation, center) : null;
+  const region = routeFrom ? mapRegionForPoints(routeFrom, center) : null;
   let mapProps: object;
   if (Platform.OS === 'ios') {
-    mapProps = { camera: showRoute && userLocation
-      ? cameraForPoints(userLocation, center)
+    mapProps = { camera: routeFrom
+      ? cameraForPoints(routeFrom, center)
       : { center: { latitude: center.latitude, longitude: center.longitude }, pitch: 0, heading: 0, altitude: 9000 } };
-  } else if (showRoute && region) {
+  } else if (region) {
     mapProps = { initialRegion: region };
   } else {
     mapProps = {
@@ -105,7 +124,15 @@ const RequestZoneMap = React.memo(function RequestZoneMap({
   return (
     <View style={s.mapWrap}>
       <MapView
-        key={showRoute ? `r-${mapId}` : `z-${mapId}`}
+        /* El `key` remonta el mapa nativo entero cuando cambia. Con las
+           coordenadas crudas, cualquier temblor del GPS (metros) remontaba
+           TODOS los mapas visibles; tras un rato en la app, iOS deja de
+           encuadrar los mapas nuevos y los pinta en vista mundial, con los
+           puntos encimados. Redondeado a 3 decimales (~110 m) un evento
+           distinto sigue teniendo su propio mapa, pero el temblor ya no
+           remonta nada (2026-12-22). */
+        key={[mapId, center.latitude.toFixed(3), center.longitude.toFixed(3),
+              routeFrom?.latitude.toFixed(3), routeFrom?.longitude.toFixed(3)].join(':')}
         style={StyleSheet.absoluteFill}
         customMapStyle={EARTH_STYLE}
         scrollEnabled={false}
@@ -116,48 +143,57 @@ const RequestZoneMap = React.memo(function RequestZoneMap({
         {...mapProps}
       >
         <Circle center={center} radius={310} strokeColor="rgba(0,230,118,0.65)" fillColor="rgba(0,230,118,0.13)" strokeWidth={2} />
-        {showRoute && userLocation && (
+        {centerPhotoUrl && (
+          <Marker coordinate={center} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}>
+            <View style={s.groupMarker}>
+              <Image source={{ uri: centerPhotoUrl }} style={s.groupMarkerImg} />
+            </View>
+          </Marker>
+        )}
+        {routeFrom && (
           <>
-            <Polyline coordinates={[userLocation, center]} strokeColor={COLORS.green} strokeWidth={1} />
-            <Marker coordinate={userLocation} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}>
+            <Polyline coordinates={[routeFrom, center]} strokeColor={COLORS.green} strokeWidth={2} />
+            <Marker coordinate={routeFrom} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}>
               <View style={s.groupMarker}>
                 {groupPhotoUrl
                   ? <Image source={{ uri: groupPhotoUrl }} style={s.groupMarkerImg} />
                   : <View style={s.groupMarkerFallback} />}
               </View>
             </Marker>
-            {instrCoords && (
-              <>
-                <Marker coordinate={instrCoords.guitar}    anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🎸</Text></Marker>
-                <Marker coordinate={instrCoords.trumpet}   anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🎺</Text></Marker>
-                <Marker coordinate={instrCoords.accordion} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🪗</Text></Marker>
-                <Marker coordinate={instrCoords.drum}      anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🥁</Text></Marker>
-                <Marker coordinate={instrCoords.violin}    anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🎻</Text></Marker>
-              </>
-            )}
+            <ServiceRoute path={[routeFrom, center]} genre={genre} client={client} />
           </>
         )}
       </MapView>
 
       <View style={[s.zoneLabel, { right: zoneLabelRight }]} pointerEvents="none">
-        <Text style={s.zoneLabelTx}>Zona aproximada</Text>
+        <Text style={s.zoneLabelTx}>Zona aprox.</Text>
       </View>
       {typeLabel ? (
         <View style={s.typeChip} pointerEvents="none">
-          <Zap size={9} color={COLORS.green} />
+          <ServiceIcon genre={genre} size={12} />
           <Text style={s.typeTx}>{typeLabel}</Text>
         </View>
       ) : null}
     </View>
   );
 }, (prev, next) =>
+  prev.genre === next.genre && prev.client === next.client &&
+  prev.center?.latitude === next.center?.latitude && prev.center?.longitude === next.center?.longitude &&
   prev.mapId         === next.mapId         &&
   prev.groupPhotoUrl === next.groupPhotoUrl &&
+  prev.centerPhotoUrl === next.centerPhotoUrl &&
   prev.zoneLabelRight === next.zoneLabelRight &&
   prev.typeLabel     === next.typeLabel     &&
-  prev.userLocation?.latitude  === next.userLocation?.latitude  &&
-  prev.userLocation?.longitude === next.userLocation?.longitude
+  // Redondeado igual que el `key`: un cambio de GPS de metros no tiene por qué
+  // repintar el mapa ni reaplicar la camara en iOS (2026-12-22).
+  near(prev.userLocation?.latitude,  next.userLocation?.latitude)  &&
+  near(prev.userLocation?.longitude, next.userLocation?.longitude)
 );
+
+function near(a?: number | null, b?: number | null) {
+  if (a == null || b == null) return a == null && b == null;
+  return Math.abs(a - b) < 0.001;
+}
 
 export default RequestZoneMap;
 

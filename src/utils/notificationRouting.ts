@@ -1,3 +1,4 @@
+import { activeDispatch } from './requestVisibility';
 /**
  * Ruteo compartido para notificaciones de solicitudes al GRUPO
  * (type 'booking' con screen 'OpenRequests' — olas de sql/95/103/108).
@@ -32,10 +33,10 @@ export async function openForRequestNotification(requestId?: string): Promise<vo
       const DISPATCH_MUERTOS = ['expired', 'ignored', 'taken'];
       const { data } = await supabase
         .from('express_dispatches')
-        .select('status')
+        .select('status,expires_at')
         .eq('request_id', requestId);
       const isExpress = (data ?? []).some(
-        (d: any) => !DISPATCH_MUERTOS.includes(String(d?.status)),
+        (d: any) => activeDispatch(d) && !DISPATCH_MUERTOS.includes(String(d?.status)),
       );
       if (isExpress) {
         await reviveAllExpressDispatches();

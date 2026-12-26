@@ -1,7 +1,9 @@
 import { setAudioModeAsync } from 'expo-audio';
 import * as ImagePicker from 'expo-image-picker';
+import * as ImageManipulator from 'expo-image-manipulator';
 import { useVideoPlayer, VideoView } from 'expo-video';
 import VideoPlayer from '../../components/ui/VideoPlayer';
+import ImageCropperModal, { CroppedImage, BANNER_HEIGHT_PX, PROFILE_AD_HEIGHT_PX } from '../../components/ui/ImageCropperModal';
 import { LinearGradient } from 'expo-linear-gradient';
 import { AlertCircle, Check, Clock, Eye, Image as ImageIcon, Pause, Pencil, Play, Trash2, Video as VideoIcon, X } from 'lucide-react-native';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -18,6 +20,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -135,6 +138,10 @@ export default function AdApprovalScreen({ navigation }: any) {
 
   // ── Modal "Crear anuncio gratis" ────────────────────────────────────────────
   const [createModal, setCreateModal]   = useState(false);
+  // Se resuelve cuando el <Modal> de abajo termina de verdad su animación de
+  // cierre (onDismiss, iOS) — más confiable que una espera fija a ciegas
+  // para el candado de "cerrar antes de abrir la galería" (ver pickFreeMediaInner).
+  const createModalDismissResolveRef = useRef<(() => void) | null>(null);
   const [freeSegment, setFreeSegment]   = useState<0 | 1>(0); // 0=imagen, 1=grupo
   // Campos imagen — media subida al bucket 'advertisements' (no URL manual)
   const [freeType, setFreeType]         = useState('banner_home');
@@ -147,6 +154,17 @@ export default function AdApprovalScreen({ navigation }: any) {
   const [freeMediaType, setFreeMediaType] = useState<'image' | 'video'>('image');
   const [freeMediaUploading, setFreeMediaUploading] = useState(false);
   const [freeUploadPct, setFreeUploadPct] = useState(0);
+  // Recorte con marco real (petición real 2026-09-20: "editar un anuncio y
+  // la imagen que puse no la puedo acercar ni nada... no aparece nada como
+  // el lápiz") — mismo ImageCropperModal ya usado en CreateAdvertisementScreen
+  // (compra pagada), ahora también aquí (anuncios gratis del admin, sql/583).
+  const [rawPickUri, setRawPickUri] = useState<string | null>(null);
+  const [rawPickW,   setRawPickW]   = useState(0);
+  const [rawPickH,   setRawPickH]   = useState(0);
+  const [cropOpen,   setCropOpen]   = useState(false);
+  const { width: winW } = useWindowDimensions();
+  const cropAspectRatio = (winW - SPACING.xl * 2) / (freeType === 'profile_ad' ? PROFILE_AD_HEIGHT_PX : BANNER_HEIGHT_PX);
+  const cropFrameLabel = freeType === 'profile_ad' ? 'Así se ve en el Perfil' : 'Así se ve en tu Banner';
   const [freeVideoStartSecs, setFreeVideoStartSecs]       = useState(0);
   const [freeVideoDurationSecs, setFreeVideoDurationSecs] = useState(0);
   const [freeVideoTotalSecs, setFreeVideoTotalSecs]       = useState(0);
@@ -418,6 +436,7 @@ export default function AdApprovalScreen({ navigation }: any) {
   const resetCreateForm = () => {
     setFreeTitle(''); setFreeSub(''); setFreeShowBtn(true); setFreeBtnText(t('adminAdApprovalScreen.createModal.buttonTextDefault')); setFreeLinkUrl('');
     setFreeImageUrl(''); setFreeMediaType('image');
+    setRawPickUri(null); setRawPickW(0); setRawPickH(0); setCropOpen(false);
     setFreeVideoStartSecs(0); setFreeVideoDurationSecs(0); setFreeVideoTotalSecs(0);
     if (playTimerRef.current) clearTimeout(playTimerRef.current);
     trimPlayer.pause(); setPreviewPlaying(false);
@@ -443,6 +462,11 @@ export default function AdApprovalScreen({ navigation }: any) {
     setFreeLinkUrl(ad.link_url ?? '');
     setFreeImageUrl(ad.media_url ?? '');
     setFreeMediaType(ad.media_type === 'video' ? 'video' : 'image');
+    // Sin rawPickUri todavía — es la imagen YA guardada de este anuncio, no
+    // una recién elegida. "Recortar de nuevo" la trae de su URL real
+    // (openRecrop). Evita además usar por error el rawPickUri de otro
+    // anuncio que se haya editado antes en esta misma sesión.
+    setRawPickUri(null); setRawPickW(0); setRawPickH(0);
     setFreeVideoStartSecs(ad.video_start_seconds ?? 0);
     setFreeVideoDurationSecs(ad.duration_seconds ?? 0);
     // freeVideoTotalSecs NO se llena aquí — la duración total del video
@@ -471,21 +495,81 @@ export default function AdApprovalScreen({ navigation }: any) {
 
   // ── Subir imagen/video al bucket de anuncios (streaming, no memoria) ────────
   const pickFreeMedia = async (kind: 'images' | 'videos') => {
+    try {
+      await pickFreeMediaInner(kind);
+    } catch (e: any) {
+      // Hallazgo real (2026-09-22): esta función no tenía try/catch propio —
+      // cualquier excepción (ImageManipulator, Image.getSize, lo que sea)
+      // se perdía en silencio y la pantalla se quedaba "sin cargar" sin
+      // ningún aviso. Reporte real: "elijo la foto, se sale de galería y no
+      // carga".
+      Alert.alert('Error', e?.message ?? 'No se pudo procesar la imagen/video.');
+    }
+  };
+
+  const pickFreeMediaInner = async (kind: 'images' | 'videos') => {
     const isVideo = kind === 'videos';
-    const result = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: kind,
-      allowsEditing: false,
-      quality: 0.85,
-      // Videos de banner deben ser cortos — también limita el peso
-      videoMaxDuration: 60,
+    // Hallazgo real (2026-09-22, segundo intento): el picker seguía sin
+    // funcionar ("selecciono la imagen y no se puede") incluso después de
+    // actualizar expo-image-picker y quitar el permiso adelantado. Causa
+    // más probable que queda: este botón vive DENTRO de un <Modal> ya
+    // abierto ("Crear anuncio gratis") — abrir el picker nativo de fotos
+    // de iOS mientras OTRO modal nativo ya está presentado es una causa
+    // documentada de que el picker se cierre sin regresar nada (ver
+    // github.com/expo/expo/issues/13221, #25705). Se cierra este modal
+    // ANTES de abrir la galería y se vuelve a abrir después — el
+    // formulario no se pierde, closeCreateModal no se llama, solo se
+    // oculta un momento.
+    //
+    // 2026-09-23 — la primera versión usaba una espera fija de 400ms a
+    // ciegas, que puede no alcanzar a que iOS termine de verdad la
+    // animación de cierre antes de invocar el picker (mismo tipo de choque
+    // de origen). Ahora se espera al evento real `onDismiss` del <Modal>
+    // (solo iOS, dispara cuando la animación de cierre YA terminó), con un
+    // tope de 800ms por si acaso (Android no dispara onDismiss).
+    setCreateModal(false);
+    await new Promise<void>(resolve => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      createModalDismissResolveRef.current = finish;
+      setTimeout(finish, 800);
     });
-    if (result.canceled || !result.assets[0]) return;
+
+    // Hallazgo real (2026-09-23, "regresa a la lista de anuncios y no se ve
+    // la foto"): reabrir este modal AQUÍ, justo antes de que la ruta de
+    // imagen abra el recortador (otro <Modal> aparte, de pantalla
+    // completa), hace que dos presentaciones nativas se disparen casi
+    // encimadas — la MISMA clase de choque que ya se arregló para el
+    // picker, ahora entre "reabrir este modal" y "abrir el recortador".
+    // Por eso ya NO se reabre a ciegas en un `finally` — cada rama decide
+    // cuándo es seguro reabrirlo (ver comentarios abajo).
+    let result: ImagePicker.ImagePickerResult;
+    try {
+      result = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: kind,
+        allowsEditing: false,
+        quality: 0.85,
+        // Videos de banner deben ser cortos — también limita el peso
+        videoMaxDuration: 60,
+      });
+    } catch (e) {
+      setCreateModal(true); // el picker en sí falló — no hay nada más que abrir encima
+      throw e;
+    }
+    if (result.canceled || !result.assets[0]) {
+      setCreateModal(true); // no hay recortador que abrir — seguro reabrir ya
+      return;
+    }
 
     const asset = result.assets[0];
 
     // Validar tamaño ANTES de subir — error claro en vez de timeout
     const sizeError = checkMediaSize(asset.fileSize, isVideo);
-    if (sizeError) { Alert.alert(t('adminAdApprovalScreen.alerts.heavyFile.title'), sizeError); return; }
+    if (sizeError) {
+      setCreateModal(true); // se cancela aquí, no hay recortador que abrir
+      Alert.alert(t('adminAdApprovalScreen.alerts.heavyFile.title'), sizeError);
+      return;
+    }
 
     // Usar el MIME y extensión REALES del archivo — un .mov de iPhone subido
     // como "video/mp4" puede no reproducirse en el banner.
@@ -510,6 +594,8 @@ export default function AdApprovalScreen({ navigation }: any) {
     // y el aviso de arriba no lo habría detectado. `looksLikeHevc` revisa
     // el códec real del archivo (nunca bloquea si falla la lectura).
     if (isVideo) {
+      // El video nunca abre el recortador — seguro reabrir el modal ya.
+      setCreateModal(true);
       const isMov = ext === 'mov';
       const isHevc = await looksLikeHevc(asset.uri, asset.fileSize);
       if (isMov || isHevc) {
@@ -528,7 +614,79 @@ export default function AdApprovalScreen({ navigation }: any) {
         });
         if (!proceed) return;
       }
+      await uploadFreeAsset(asset.uri, ext, contentType, true, asset.duration);
+      return;
     }
+
+    // IMAGEN: recortar con el marco real (banner/perfil) ANTES de subir —
+    // petición real 2026-09-20: "la imagen que puse no la puedo acercar
+    // ni nada... no aparece nada como el lápiz" (mismo recortador que ya
+    // usa CreateAdvertisementScreen para la compra pagada). Foto de cámara
+    // moderna: se reduce primero a un ancho de trabajo razonable — mostrarla
+    // completa en el recortador se sentía pesado.
+    // isHeic fuerza el paso de abajo AUNQUE la foto sea chica — hallazgo
+    // real: las fotos de iPhone vienen en HEIC (formato default de la
+    // cámara desde iOS 11), y eso no se ve confiable en todos lados (el
+    // navegador del admin en la web, ciertos Android) — se convierte a
+    // JPEG aquí de una vez, la única vez que se toca el archivo.
+    const isHeic = mime.includes('heic') || mime.includes('heif');
+    const CROPPER_WORKING_WIDTH = 1600;
+    let workUri = asset.uri;
+    let workW   = asset.width ?? 0;
+    let workH   = asset.height ?? 0;
+    if (workW > CROPPER_WORKING_WIDTH || isHeic) {
+      try {
+        // Sin acción de resize cuando solo es para convertir formato (HEIC
+        // chica) — pasarle un resize más grande que la foto real la
+        // AGRANDARÍA en vez de solo convertirla.
+        const actions = workW > CROPPER_WORKING_WIDTH
+          ? [{ resize: { width: CROPPER_WORKING_WIDTH } }]
+          : [];
+        const resized = await ImageManipulator.manipulateAsync(
+          asset.uri,
+          actions,
+          { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG },
+        );
+        workUri = resized.uri; workW = resized.width; workH = resized.height;
+      } catch (resizeErr) {
+        console.warn('[AdApproval] No se pudo reducir/convertir la imagen:', (resizeErr as any)?.message);
+      }
+    }
+
+    // Hallazgo real: el picker a veces regresa width/height en 0 (típico de
+    // un content:// de Android) — el recortador entonces asumía un tamaño
+    // inventado y terminaba pidiéndole a ImageManipulator un pedazo de la
+    // imagen que no existe (recorte fallaba en silencio, "intento subir una
+    // imagen y no la carga"). Se confirma el tamaño real antes de abrir el
+    // recortador, nunca se le pasa un tamaño adivinado.
+    if (!workW || !workH) {
+      try {
+        const [realW, realH] = await new Promise<[number, number]>((resolve, reject) => {
+          Image.getSize(workUri, (w, h) => resolve([w, h]), reject);
+        });
+        workW = realW; workH = realH;
+      } catch {
+        setCreateModal(true); // falló antes de llegar al recortador
+        Alert.alert('No se pudo leer la imagen', 'Intenta con otra foto.');
+        return;
+      }
+    }
+
+    // createModal se queda cerrado a propósito — el recortador (abajo) es
+    // otro <Modal> de pantalla completa; reabrir este ANTES causaría el
+    // mismo choque de dos modales que ya se corrigió arriba. Se reabre en
+    // handleCropDone/handleCropCancel, una vez que el recortador ya cerró.
+    setRawPickUri(workUri);
+    setRawPickW(workW);
+    setRawPickH(workH);
+    setCropOpen(true);
+  };
+
+  // Sube al bucket 'advertisements' — extraído de pickFreeMedia para
+  // reutilizarlo también desde el recorte (handleCropDone).
+  const uploadFreeAsset = async (
+    uri: string, ext: string, contentType: string, isVideo: boolean, durationMs?: number | null,
+  ) => {
     // Carpeta del uid — mismo patrón que CreateAdvertisementScreen, compatible
     // con policies de storage restringidas por carpeta del usuario.
     const { data: sd } = await supabase.auth.getSession();
@@ -542,14 +700,14 @@ export default function AdApprovalScreen({ navigation }: any) {
     await new Promise<void>(r => setTimeout(r, 60));
     try {
       const publicUrl = await uploadMediaToStorage({
-        bucket: 'advertisements', path, uri: asset.uri, contentType,
+        bucket: 'advertisements', path, uri, contentType,
         onProgress: setFreeUploadPct,
       });
       setFreeImageUrl(publicUrl);
       setFreeMediaType(isVideo ? 'video' : 'image');
-      if (isVideo && asset.duration) {
+      if (isVideo && durationMs) {
         // expo-image-picker v17 siempre devuelve ms en ambas plataformas
-        const total = Math.max(1, Math.round(asset.duration / 1000));
+        const total = Math.max(1, Math.round(durationMs / 1000));
         setFreeVideoTotalSecs(total);
         setFreeVideoDurationSecs(total);
         setFreeVideoStartSecs(0);
@@ -559,6 +717,50 @@ export default function AdApprovalScreen({ navigation }: any) {
       Alert.alert('Error', e?.message ?? 'No se pudo subir el archivo.');
     }
     setFreeMediaUploading(false);
+  };
+
+  // Recorte listo — subir el resultado (mismo pipeline de siempre).
+  // setCreateModal(true) aquí es lo que reabre la hoja de "Crear anuncio"
+  // (se dejó cerrada a propósito en pickFreeMediaInner mientras el
+  // recortador estaba abierto) — para "Recortar de nuevo" (openRecrop) ya
+  // estaba abierta desde antes, así que esto es un no-op ahí, inofensivo.
+  const handleCropDone = async (result: CroppedImage) => {
+    setCropOpen(false);
+    setCreateModal(true);
+    await uploadFreeAsset(result.uri, 'jpg', 'image/jpeg', false);
+  };
+  const handleCropCancel = () => { setCropOpen(false); setCreateModal(true); };
+
+  // "Recortar de nuevo": si la foto se acaba de elegir esta sesión, usa el
+  // original sin comprimir (rawPickUri); si es la imagen YA guardada de un
+  // anuncio que se está editando, no hay un rawPickUri local todavía — se
+  // trae el tamaño real de esa URL remota primero (ImageManipulator sí
+  // puede recortar directo desde una URL http, no hace falta descargarla
+  // a mano aquí).
+  const openRecrop = () => {
+    try {
+      if (rawPickUri && rawPickW > 0 && rawPickH > 0) { setCropOpen(true); return; }
+      if (!freeImageUrl) {
+        Alert.alert('Sin imagen', 'Primero sube una imagen para poder recortarla.');
+        return;
+      }
+      Image.getSize(
+        freeImageUrl,
+        (w, h) => { setRawPickUri(freeImageUrl); setRawPickW(w); setRawPickH(h); setCropOpen(true); },
+        (err) => {
+          // RN 0.88 ya no tipa este error como `any`. Se lee `message` sin
+          // dar por hecho que venga: el mensaje mostrado es el mismo de
+          // antes en todos los casos (objeto Error, objeto plano, nulo o
+          // ausente), solo deja de leerse a ciegas.
+          const detalle = (err as { message?: unknown } | null | undefined)?.message;
+          Alert.alert('Error', `No se pudo cargar la imagen para recortar: ${detalle == null ? 'desconocido' : String(detalle)}`);
+        },
+      );
+    } catch (e: any) {
+      // Reporte real: "el lápiz para editar no jala" — que nunca quede en
+      // silencio si algo truena aquí.
+      Alert.alert('Error', e?.message ?? 'No se pudo abrir el recortador.');
+    }
   };
 
   // ── Play/pause del preview de trim ─────────────────────────────────────────
@@ -1004,9 +1206,20 @@ export default function AdApprovalScreen({ navigation }: any) {
                           }
                         </Pressable>
                       )}
-                      <Pressable style={[s.actionBtn, s.actionDelete]} onPress={() => handleDelete(ad.id, ad.title)}>
-                        <Trash2 size={14} color="#EF4444" />
-                      </Pressable>
+                      {/* Bug real (2026-09-23, "no puedo borrar anuncios"):
+                          este botón era el ÚNICO de la fila sin el candado
+                          `!ad._source` — los anuncios de puja/patrocinio
+                          (bid_packages/sponsored_groups) se mezclan en esta
+                          misma lista con `ad._source` puesto, pero su `id`
+                          NO existe en la tabla `advertisements` que busca
+                          delete_ad() — de ahí el error "ad_not_found" al
+                          intentar borrarlos. Mismo criterio que ya usan
+                          Editar/Aprobar/Pausar arriba. */}
+                      {!ad._source && (
+                        <Pressable style={[s.actionBtn, s.actionDelete]} onPress={() => handleDelete(ad.id, ad.title)}>
+                          <Trash2 size={14} color="#EF4444" />
+                        </Pressable>
+                      )}
                     </View>
                   </View>
                 </View>
@@ -1019,9 +1232,28 @@ export default function AdApprovalScreen({ navigation }: any) {
       {/* ════════════════════════════════════════════════════════════════════
           MODAL: Crear anuncio gratis — con SegmentedControl
           ════════════════════════════════════════════════════════════════════ */}
-      <Modal visible={createModal} transparent animationType="slide" onRequestClose={() => { setCreateModal(false); resetCreateForm(); }}>
-        <Pressable style={s.overlay} onPress={() => { setCreateModal(false); resetCreateForm(); }}>
-          <Pressable style={[s.sheet, { height: Dimensions.get('window').height * 0.92 }]} onPress={() => {}}>
+      <Modal
+        visible={createModal}
+        transparent
+        animationType="slide"
+        onRequestClose={() => { setCreateModal(false); resetCreateForm(); }}
+        onDismiss={() => { createModalDismissResolveRef.current?.(); createModalDismissResolveRef.current = null; }}
+      >
+        {/* Fondo y cuadro como HERMANOS (ninguno adentro del otro) — no uno
+            envolviendo al otro. Petición real 2026-09-20: primero "se traba
+            al deslizar" (un Pressable vacío envolviendo el ScrollView
+            competía por el gesto de scroll); al quitar ese Pressable, un
+            toque en espacio vacío del formulario (la imagen, entre campos)
+            ya no tenía nada que lo detuviera y se colaba hasta el fondo,
+            cerrando el modal ("me saca"). Con hermanos, un toque golpea a
+            quien esté encima en ESE punto — nunca sube de uno a otro — así
+            que ninguno de los 2 problemas puede volver a pasar. */}
+        <View style={{ flex: 1 }}>
+          <Pressable
+            style={[StyleSheet.absoluteFill, { backgroundColor: 'rgba(0,0,0,0.6)' }]}
+            onPress={() => { setCreateModal(false); resetCreateForm(); }}
+          />
+          <View style={[s.sheet, { height: Dimensions.get('window').height * 0.92, position: 'absolute', left: 0, right: 0, bottom: 0 }]}>
             <ScrollView style={{ flex: 1 }} showsVerticalScrollIndicator={false} keyboardShouldPersistTaps="handled">
               <View style={s.sheetHandle} />
               <Text style={s.sheetTitle}>{editingAdId ? 'Editar anuncio' : 'Crear anuncio gratis'}</Text>
@@ -1161,12 +1393,19 @@ export default function AdApprovalScreen({ navigation }: any) {
                         </Pressable>
                       </>
                     ) : (
-                      <Image source={{ uri: freeImageUrl }} style={s.freeMediaImg} resizeMode="cover" />
+                      <>
+                        <Image source={{ uri: freeImageUrl }} style={s.freeMediaImg} resizeMode="cover" />
+                        <Pressable style={s.freeMediaRecrop} onPress={openRecrop} hitSlop={10}>
+                          <Pencil size={12} color="#fff" />
+                          <Text style={s.freeMediaRecropText}>Recortar de nuevo</Text>
+                        </Pressable>
+                      </>
                     )}
                     <Pressable
                       style={s.freeMediaRemove}
                       onPress={() => {
                         setFreeImageUrl(''); setFreeMediaType('image');
+                        setRawPickUri(null); setRawPickW(0); setRawPickH(0);
                         if (playTimerRef.current) clearTimeout(playTimerRef.current);
                         trimPlayer.pause(); setPreviewPlaying(false);
                       }}
@@ -1549,8 +1788,8 @@ export default function AdApprovalScreen({ navigation }: any) {
                 </Pressable>
               </View>
             </ScrollView>
-          </Pressable>
-        </Pressable>
+          </View>
+        </View>
       </Modal>
 
       {/* Modal: Reject */}
@@ -1636,6 +1875,17 @@ export default function AdApprovalScreen({ navigation }: any) {
           </View>
         </Pressable>
       </Modal>
+
+      <ImageCropperModal
+        visible={cropOpen && !!rawPickUri}
+        imageUri={rawPickUri}
+        imageWidth={rawPickW}
+        imageHeight={rawPickH}
+        aspectRatio={cropAspectRatio}
+        frameLabel={cropFrameLabel}
+        onCancel={handleCropCancel}
+        onDone={handleCropDone}
+      />
     </SafeAreaView>
   );
 }
@@ -1922,6 +2172,13 @@ const s = StyleSheet.create({
     width: 28, height: 28, borderRadius: 14,
     backgroundColor: 'rgba(0,0,0,0.65)', alignItems: 'center', justifyContent: 'center',
   },
+  freeMediaRecrop: {
+    position: 'absolute', bottom: 8, right: 8,
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    backgroundColor: 'rgba(0,0,0,0.7)', borderRadius: 8,
+    paddingHorizontal: 10, paddingVertical: 6,
+  },
+  freeMediaRecropText: { fontFamily: FONTS.bodyMedium, fontSize: 11.5, color: '#fff' },
   previewPlayBtn: {
     position: 'absolute',
     top: '50%' as any, left: '50%' as any,

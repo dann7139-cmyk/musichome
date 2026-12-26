@@ -1,3 +1,4 @@
+import ReservationZoneMap from '../../components/requests/ReservationZoneMap';
 import { ArrowLeft, Calendar, CheckCircle, Clock, ExternalLink, MapPin, Navigation, Shield, ShieldCheck, Star, Users, XCircle } from 'lucide-react-native';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -17,7 +18,7 @@ import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import Badge from '../../components/ui/Badge';
 import Button from '../../components/ui/Button';
 import Particles from '../../components/ui/Particles';
-import { breakTypeLabel } from '../../utils/calculations';
+import { breakTypeLabel, isPaid } from '../../utils/calculations';
 
 const STATUS_MAP: Record<string, { label: string; variant: any }> = {
   pending:                     { label: 'Pendiente',      variant: 'orange' },
@@ -77,7 +78,7 @@ export default function GroupConfirmBookingScreen({ route, navigation }: any) {
     // Se intenta unir con quotes para que el temporizador tenga la duración correcta en reservas de cotización
     const { data: freshRes } = await supabase
       .from('reservations')
-      .select('*, client:profiles(full_name), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price, event_address, event_municipio, event_estado, comments)')
+      .select('*, client:profiles(full_name), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price, event_municipio, event_estado, comments)')
       .eq('id', initialReservation.id)
       .single();
     if (freshRes) setReservation({ ...initialReservation, ...freshRes });
@@ -518,6 +519,7 @@ export default function GroupConfirmBookingScreen({ route, navigation }: any) {
           {/* EVENT INFO */}
           <View style={styles.card}>
             <Text style={styles.cardTitle}>Evento</Text>
+            <ReservationZoneMap key={reservation.id} reservation={reservation} clientPhoto={clientProfile?.avatar_url} />
             <View style={styles.infoRow}>
               <Calendar size={15} color={COLORS.muted2} />
               <Text style={styles.infoText}>{reservation.event_date}</Text>
@@ -530,9 +532,9 @@ export default function GroupConfirmBookingScreen({ route, navigation }: any) {
             )}
             <View style={styles.infoRow}>
               <MapPin size={15} color={COLORS.muted2} />
-              <Text style={[styles.infoText, { flex: 1 }]}>{reservation.address}</Text>
+              <Text style={[styles.infoText, { flex: 1 }]}>{isPaid(reservation.payment_status) ? reservation.address : 'Dirección disponible al confirmar el pago'}</Text>
             </View>
-            {reservation.address && (
+            {isPaid(reservation.payment_status) && reservation.address && (
               <Pressable
                 style={styles.mapBtn}
                 onPress={() => {

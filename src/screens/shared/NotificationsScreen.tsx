@@ -3,6 +3,8 @@ import * as WebBrowser from 'expo-web-browser';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Linking,
   Animated,
   Easing,
   Pressable,
@@ -16,6 +18,7 @@ import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import Particles from '../../components/ui/Particles';
+import { quoteDestination } from '../../utils/quoteDestinations';
 import { useAuth } from '../../context/AuthContext';
 import { reviveAllExpressDispatches } from '../../context/ExpressContext';
 import { openScheduledQuotes } from '../../components/requests/ScheduledQuotesCarousel';
@@ -241,6 +244,22 @@ export default function NotificationsScreen({ navigation }: any) {
       }
     };
 
+    if (notif.data?.party_followup && (role === 'admin' || role === 'admin_ops')) {
+      const { data, error } = await supabase.rpc('party_followup_contact', { p_quote: notif.data.quote_id });
+      const phone = typeof data === 'string' ? data.replace(/[^+0-9]/g, '') : '';
+      if (error || !phone) Alert.alert('Seguimiento', 'La solicitud ya se atendió o el teléfono no está disponible.');
+      else Alert.alert('Llamar al proveedor', phone, [
+        { text: 'Cancelar', style: 'cancel' },
+        { text: 'Llamar', onPress: () => void Linking.openURL('tel:' + phone).catch(() => Alert.alert('No se pudo iniciar la llamada')) },
+      ]);
+      return;
+    }
+    const target = quoteDestination(role, {...notif.data, type: notif.type});
+    if (target) {
+      navigation.navigate(target.screen, target.params);
+      return;
+    }
+    if (notif.data?.screen === 'PartyResult' || notif.data?.screen === 'AdminManagedQuotes') return;
     switch (notif.type) {
       // ── Legacy type ────────────────────────────────────────────────────────
       case 'reservation':
@@ -422,14 +441,6 @@ export default function NotificationsScreen({ navigation }: any) {
 
       // ── Other types ────────────────────────────────────────────────────────
       case 'payment': {
-        // Modo conserjería (sql/648) — "✅ Pagaron — confirma con X" le
-        // llega al admin/admin_ops cuando el cliente pagó un grupo en
-        // conserjería. La lógica de abajo (comprobante/reserva) es del
-        // grupo/cliente normal — para el admin, ir a la cola de cotizaciones.
-        if ((role === 'admin' || role === 'admin_ops') && notif.data?.screen === 'AdminManagedQuotes') {
-          navigation.navigate('AdminManagedQuotes' as any);
-          break;
-        }
         // Reembolso manual ENVIADO → abrir el comprobante directo (el evento
         // ya se ocultó de Mis Eventos al completarse el reembolso).
         const receiptPath = notif.data?.receipt_path as string | undefined;
@@ -478,17 +489,10 @@ export default function NotificationsScreen({ navigation }: any) {
 
       // ── Cotizaciones ───────────────────────────────────────────────────────
       case 'new_quote_request': {
-        // Modo conserjería (sql/648) — este mismo tipo ahora también le
-        // llega al admin/admin_ops cuando el grupo aún no maneja su cuenta.
-        // La lógica de abajo (carrusel/GroupQuoteDetail) es del grupo — para
-        // el admin, ir directo a la cola de "Cotizaciones que manejo".
-        if ((role === 'admin' || role === 'admin_ops') && notif.data?.screen === 'AdminManagedQuotes') {
-          navigation.navigate('AdminManagedQuotes' as any);
-          break;
-        }
         // Pendiente → carrusel 📅 sobre el dashboard. Ya respondida/expirada →
         // directo al detalle (el carrusel solo muestra pendientes y el tap
         // quedaría muerto). Sin quote_id o sin fila → lista de cotizaciones.
+        if (role !== 'group' && role !== 'talent') break;
         const qId = notif.data?.quote_id as string | undefined;
         if (qId) {
           const { data: qData } = await supabase
@@ -496,14 +500,18 @@ export default function NotificationsScreen({ navigation }: any) {
             .select('*, client:profiles!client_id(full_name, avatar_url)')
             .eq('id', qId)
             .maybeSingle();
-          if (qData && (qData.status !== 'pending' || role !== 'group')) {
+          // Pedido 2026-12-22: "me meto a la notificación y tarda en cargar el
+          // evento". Antes, una solicitud PENDIENTE no abría su detalle: pasaba
+          // por el dashboard y abría el carrusel encima, o sea cargaba una
+          // pantalla entera de más antes de enseñar lo que se tocó. La fila ya
+          // está en la mano aquí, así que se abre directo. El carrusel sigue
+          // siendo el camino desde el dashboard, que es donde sirve.
+          if (qData) {
             navigation.navigate('GroupQuoteDetail', { quote: qData });
             break;
           }
-          if (!qData) {
-            navigation.navigate('GroupQuotes');
-            break;
-          }
+          navigation.navigate('GroupQuotes');
+          break;
         }
         if (role === 'group') {
           void openScheduledQuotes(qId);
@@ -515,6 +523,7 @@ export default function NotificationsScreen({ navigation }: any) {
       }
 
       case 'quote_sent_to_client': {
+        if (role !== 'group' && role !== 'talent') break;
         // Integrante del grupo: el dueño envió el precio al cliente — ver detalle
         const qStcId = notif.data?.quote_id as string | undefined;
         if (qStcId) {
@@ -531,14 +540,6 @@ export default function NotificationsScreen({ navigation }: any) {
         } else {
           navigation.navigate('GroupQuotes');
         }
-        break;
-      }
-
-      case 'quote_received': {
-        // Cliente: la cotización llega en el carrusel tipo Uber (2026-07-11),
-        // mismo patrón que new_proposal (express).
-        void reviveClientProposals();
-        navigation.navigate('Home');
         break;
       }
 
@@ -770,7 +771,11 @@ export default function NotificationsScreen({ navigation }: any) {
           if (resPayNow) {
             navigation.navigate('EventTimer' as any, { reservation: resPayNow, readOnly: true, userRole: 'client' });
           } else {
-            navigation.navigate('Reservations' as any);
+            // "Mis Eventos" es un tab DENTRO de "Home" (ClientTabs), y esta
+            // pantalla vive en el stack raíz: `navigate('Reservations')` no
+            // existía como ruta ni de stack ni de tab, así que el toque no
+            // hacía nada. Mismo patrón ya aplicado arriba para 'Explorar'.
+            navigation.navigate('Home' as any, { screen: 'Mis Eventos' });
           }
         }
         break;
@@ -796,7 +801,11 @@ export default function NotificationsScreen({ navigation }: any) {
           if (resRejected) {
             navigation.navigate('EventTimer' as any, { reservation: resRejected, readOnly: true, userRole: 'client' });
           } else {
-            navigation.navigate('Reservations' as any);
+            // "Mis Eventos" es un tab DENTRO de "Home" (ClientTabs), y esta
+            // pantalla vive en el stack raíz: `navigate('Reservations')` no
+            // existía como ruta ni de stack ni de tab, así que el toque no
+            // hacía nada. Mismo patrón ya aplicado arriba para 'Explorar'.
+            navigation.navigate('Home' as any, { screen: 'Mis Eventos' });
           }
         }
         break;
@@ -817,7 +826,11 @@ export default function NotificationsScreen({ navigation }: any) {
               navigation.navigate('EventTimer' as any, { reservation: resExp });
             }
           } else if (role === 'client') {
-            navigation.navigate('Reservations' as any);
+            // "Mis Eventos" es un tab DENTRO de "Home" (ClientTabs), y esta
+            // pantalla vive en el stack raíz: `navigate('Reservations')` no
+            // existía como ruta ni de stack ni de tab, así que el toque no
+            // hacía nada. Mismo patrón ya aplicado arriba para 'Explorar'.
+            navigation.navigate('Home' as any, { screen: 'Mis Eventos' });
           } else {
             navigation.navigate('GroupReservations' as any);
           }

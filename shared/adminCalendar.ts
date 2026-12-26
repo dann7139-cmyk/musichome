@@ -82,6 +82,15 @@ export interface CalendarEntry {
 export const filterKeys = ['country', 'region', 'city', 'type', 'status'] as const;
 export type FilterKey = typeof filterKeys[number];
 export type Filters = Partial<Record<FilterKey, string>>;
+/**
+ * Countries Daricefy operates in. The calendar's country switch lists these
+ * ALWAYS — not only the ones that happen to have events in the month on
+ * screen, which is what the generic filter options do. Asked for 2026-12-22:
+ * the admin wants to stand on the US or Canada calendar to work those events,
+ * and an empty month there is a valid answer, not a reason to hide the switch.
+ */
+export const calendarCountries = ['MX', 'US', 'CA'] as const;
+export const countryFlag: Record<string, string> = { MX: '🇲🇽', US: '🇺🇸', CA: '🇨🇦' };
 export function dateKey(date: Date) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-');
 }
@@ -247,6 +256,7 @@ interface DetailBooking extends LegacyRow {
   msi_months: number | null;
   installment_months: number | null;
   payment_method_type: OptionalText;
+  event_started_at: OptionalText;
   receipts?: CreditedReceipt[];
 }
 export interface Provider {
@@ -258,6 +268,12 @@ export interface Provider {
   currency?: OptionalText;
   currency_code?: OptionalText;
   has_own_sound?: boolean;
+  // Solo en los proveedores que todavía son cotización (reservation_id
+  // 'quote-…'): si esa cotización pertenece a un "Arma mi fiesta" y si el grupo
+  // lo maneja Daricefy (concierge), que es cuando el precio lo pone el Admin.
+  // Pedido 2026-12-22: desde el calendario se debe ver y mover todo el evento.
+  party?: boolean;
+  concierge?: boolean;
   quote?: { status: OptionalText; needs_sound: OptionalText; needs_lighting: OptionalText; needs_stage: OptionalText; needs_led: OptionalText } | null;
   booking?: DetailBooking;
   // sql/780. Only present on bookings that are actually deposit-based; a card
@@ -285,15 +301,24 @@ export interface Provider {
   } | null;
 }
 /**
- * sql/781 — How much of the deposit is still owed to the provider. Lives here,
+ * sql/781 — How much Daricefy is still holding for this provider. Lives here,
  * not in SQL, so the arithmetic the administrator reads is covered by tests.
  * Returns null when either side is unknown, so the interface can stay quiet
  * instead of claiming a balance it cannot back.
+ *
+ * Counts the provider's share of the deposit PLUS any cash Daricefy itself
+ * collected at the event, minus whatever has already been handed over. The
+ * cash only counts when the administrator collected it: when the provider
+ * collects, that money never passes through Daricefy, so adding it would
+ * invent a debt. Before 2026-12-22 this only looked at the deposit, so once
+ * an administrator collected the remaining cash the interface showed a zero
+ * balance and offered no way to pay the provider that part.
  */
 export function owedToProvider(p: Provider) {
   const d = p.deposit;
   if (!d || d.owed_from_deposit == null) return null;
-  return Math.round((d.owed_from_deposit - (d.transferred_to_group ?? 0)) * 100) / 100;
+  const cashHeld = d.collected_by_role === 'admin' ? (d.cash_collected ?? 0) : 0;
+  return Math.round((d.owed_from_deposit + cashHeld - (d.transferred_to_group ?? 0)) * 100) / 100;
 }
 export interface CalendarDetail {
   entry: CalendarEntry;
@@ -326,7 +351,10 @@ async function attachReceipts(db: Reader, kind: CalendarEntry['kind'], id: strin
   }
 }
 export async function loadDetail(db: Reader, kind: CalendarEntry['kind'], id: string, signal: AbortSignal): Promise<CalendarDetail | null> {
-  const details = ',event_date,event_time,hours_count,address,notes,total_price,currency_code,payment_method_type,msi_months,installment_months,client:profiles!client_id(full_name),group:groups!group_id(name,genre)';
+  // event_started_at: el cobro del efectivo se puede registrar desde que el
+  // evento ARRANCA (sql/786), así que la interfaz necesita saberlo para no
+  // ofrecer un botón que el servidor vaya a rechazar.
+  const details = ',event_date,event_time,event_started_at,hours_count,address,notes,total_price,currency_code,payment_method_type,msi_months,installment_months,client:profiles!client_id(full_name),group:groups!group_id(name,genre)';
   const readBookings = (includePackage: boolean) => pages<DetailBooking>(after => {
     const quoteDetail = quoteFields + ',duration_hours,status,needs_sound,needs_lighting,needs_stage,needs_led' + (includePackage ? ',preset_package_name' : '');
     let q = select(db, 'reservations', reservationFields + ',quote:quotes!quote_id(' + quoteDetail + ')' + details);
@@ -472,6 +500,36 @@ export function canChangeCollector(p: Provider) {
     && d.remaining != null && d.remaining > 0
     && d.cash_collected == null
     && !['cancelled', 'rejected'].includes(status ?? '');
+}
+/**
+ * sql/786 — Whether the cash left over may be registered as collected now.
+ * Everything canChangeCollector requires, plus the event having STARTED: the
+ * money often changes hands on arrival or mid-event, not only once it ends,
+ * but registering a collection for an event that has not begun would record
+ * money for something that can still be cancelled. Mirrors the guards inside
+ * register_event_cash_collection so no interface offers a refused button.
+ */
+export function canRegisterCash(p: Provider) {
+  const status = p.booking ? p.booking.status : p.status;
+  return canChangeCollector(p)
+    && (!!p.booking?.event_started_at || ['in_progress', 'completed'].includes(status ?? ''));
+}
+/**
+ * Id de la cotización detrás de un proveedor que todavía no es reserva. El
+ * detalle del evento los entrega como 'quote-<uuid>' para no confundirlos con
+ * una reserva real.
+ */
+export function quoteIdOf(p: Provider): string | null {
+  return p.reservation_id.startsWith('quote-') ? p.reservation_id.slice(6) : null;
+}
+/**
+ * ¿Le toca al Admin ponerle precio a este proveedor? Solo cuando el grupo lo
+ * maneja Daricefy (concierge) y la cotización sigue sin responder: el proveedor
+ * no tiene cuenta con la que contestar, así que si el Admin no la captura, el
+ * cliente nunca ve nada — y en una fiesta además frena a todos los demás.
+ */
+export function needsAdminPrice(p: Provider) {
+  return !!quoteIdOf(p) && p.concierge === true && (p.quote?.status ?? p.status) === 'pending';
 }
 export function providerLines(p: Provider, t: Translate, locale: string) {
   const q = p.quote;

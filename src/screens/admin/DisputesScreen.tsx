@@ -35,7 +35,30 @@ interface DisputeRow {
   updated_at: string;
 }
 
-type StatusChip = 'open' | 'under_review' | 'resolved' | 'all';
+type StatusChip = 'open' | 'under_review' | 'resolved' | 'all' | 'chargebacks';
+
+// Contracargos bancarios reales (Stripe) — distinto de las disputas de
+// arriba (pleitos cliente↔proveedor). Petición real 2026-09-22, sql/678.
+// Solo lectura aquí — Stripe resuelve el contracargo, no el admin a mano;
+// el detalle completo se revisa mejor en el panel web (FinancesManager).
+interface ChargebackRow {
+  id: string;
+  reservation_id: string | null;
+  group_name: string | null;
+  folio: string | null;
+  event_date: string | null;
+  amount: number;
+  currency: string;
+  status: string;
+  wallet_reversed: number;
+  event_cancelled: boolean;
+  created_at: string;
+  // sql/680 — el cliente se bloquea solo cuando entra el contracargo; aquí se
+  // libera con un toque si resultó legítimo (tarjeta clonada, error del banco).
+  client_id: string | null;
+  client_name: string | null;
+  client_blocked: boolean;
+}
 
 const getStatusBadge = (
   t: TFunction,
@@ -54,8 +77,10 @@ export default function AdminDisputesScreen({ navigation }: any) {
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [note, setNote] = useState('');
   const [resolving, setResolving] = useState(false);
+  const [chargebacks, setChargebacks] = useState<ChargebackRow[]>([]);
+  const [blockingId, setBlockingId] = useState<string | null>(null);
 
-  useEffect(() => { fetchDisputes(); }, []);
+  useEffect(() => { fetchDisputes(); fetchChargebacks(); }, []);
 
   const fetchDisputes = async () => {
     // Trae TODAS y filtra por chip en cliente (contadores completos gratis)
@@ -69,9 +94,15 @@ export default function AdminDisputesScreen({ navigation }: any) {
     setDisputes((data ?? []) as DisputeRow[]);
   };
 
+  const fetchChargebacks = async () => {
+    const { data, error } = await supabase.rpc('admin_get_chargebacks');
+    if (error) { console.warn('[AdminDisputes] chargebacks:', error.message); return; }
+    setChargebacks((data ?? []) as ChargebackRow[]);
+  };
+
   const onRefresh = async () => {
     setRefreshing(true);
-    await fetchDisputes();
+    await Promise.all([fetchDisputes(), fetchChargebacks()]);
     setRefreshing(false);
   };
 
@@ -131,11 +162,51 @@ export default function AdminDisputesScreen({ navigation }: any) {
     }
   };
 
+  const chargebacksOpenCount = chargebacks.filter(c => c.status === 'created').length;
+
+  const doToggleBlock = async (cb: ChargebackRow) => {
+    if (!cb.client_id) return;
+    setBlockingId(cb.id);
+    const { data, error } = await supabase.rpc('admin_set_client_blocked', {
+      p_client_id: cb.client_id,
+      p_blocked: !cb.client_blocked,
+      p_reason: cb.client_blocked ? null : `Contracargo ${cb.folio ?? cb.id}`,
+    });
+    setBlockingId(null);
+    if (error || data?.ok === false) {
+      Alert.alert(
+        'No se pudo cambiar',
+        data?.error === 'not_admin' ? 'No tienes permiso.' : (data?.error ?? error?.message ?? 'Intenta de nuevo.'),
+      );
+      return;
+    }
+    fetchChargebacks();
+  };
+
+  const confirmToggleBlock = (cb: ChargebackRow) => {
+    const nombre = cb.client_name ?? 'este cliente';
+    Alert.alert(
+      cb.client_blocked ? 'Desbloquear cliente' : 'Bloquear cliente',
+      cb.client_blocked
+        ? `${nombre} volverá a poder reservar y pedir Express.`
+        : `${nombre} no podrá reservar ni pedir Express hasta que lo liberes.`,
+      [
+        { text: 'Cancelar', style: 'cancel' },
+        {
+          text: cb.client_blocked ? 'Desbloquear' : 'Bloquear',
+          style: cb.client_blocked ? 'default' : 'destructive',
+          onPress: () => doToggleBlock(cb),
+        },
+      ],
+    );
+  };
+
   const chips: { key: StatusChip; label: string }[] = [
     { key: 'open',         label: t('adminDisputesScreen.chips.open', { count: openCount }) },
     { key: 'under_review', label: t('adminDisputesScreen.chips.underReview', { count: reviewCount }) },
     { key: 'resolved',     label: t('adminDisputesScreen.chips.resolved', { count: resolvedCount }) },
     { key: 'all',          label: t('adminDisputesScreen.chips.all') },
+    { key: 'chargebacks',  label: `🚨 Contracargos${chargebacksOpenCount > 0 ? ` (${chargebacksOpenCount})` : ''}` },
   ];
 
   const statusBadge = getStatusBadge(t);
@@ -189,7 +260,61 @@ export default function AdminDisputesScreen({ navigation }: any) {
           contentContainerStyle={styles.list}
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.green} />}
         >
-          {visible.length === 0 ? (
+          {chip === 'chargebacks' ? (
+            chargebacks.length === 0 ? (
+              <View style={styles.empty}>
+                <AlertCircle size={48} color={COLORS.muted} />
+                <Text style={styles.emptyTitle}>Sin contracargos</Text>
+                <Text style={styles.emptyText}>Cuando llegue uno de Stripe aparece aquí.</Text>
+              </View>
+            ) : (
+              chargebacks.map(cb => (
+                <View key={cb.id} style={styles.card}>
+                  <View style={styles.cardHeader}>
+                    <View style={styles.cardLeft}>
+                      <Text style={styles.groupName}>{cb.group_name ?? 'Sin reserva asociada'}</Text>
+                      {!!cb.folio && <Text style={styles.clientName}>Folio {cb.folio}</Text>}
+                      <Text style={styles.reason}>
+                        {cb.event_cancelled ? '❌ Evento cancelado' : '⚠️ Evento ya había pasado — solo se ajustó el saldo'}
+                      </Text>
+                      {cb.wallet_reversed > 0 && (
+                        <Text style={styles.date}>Se ajustó al grupo: ${cb.wallet_reversed.toLocaleString('es-MX')} {cb.currency}</Text>
+                      )}
+                      <Text style={styles.date}>
+                        ${cb.amount.toLocaleString('es-MX')} {cb.currency} · {new Date(cb.created_at).toLocaleDateString('es-MX')}
+                      </Text>
+                    </View>
+                    <Badge
+                      label={cb.status === 'created' ? 'Recibido' : cb.status === 'won' ? 'Ganado' : cb.status === 'lost' ? 'Perdido' : cb.status}
+                      variant={cb.status === 'created' ? 'orange' : cb.status === 'won' ? 'green' : cb.status === 'lost' ? 'red' : 'orange'}
+                    />
+                  </View>
+
+                  {!!cb.client_id && (
+                    <View style={styles.clientBlockRow}>
+                      <View style={{ flex: 1, paddingRight: 10 }}>
+                        <Text style={styles.clientBlockName} numberOfLines={1}>
+                          {cb.client_name ?? 'Cliente'}
+                        </Text>
+                        <Text style={styles.clientBlockState}>
+                          {cb.client_blocked ? '🔒 Bloqueado — no puede reservar' : '✅ Activo — puede reservar'}
+                        </Text>
+                      </View>
+                      <Pressable
+                        style={[styles.blockBtn, cb.client_blocked ? styles.blockBtnUnlock : styles.blockBtnLock]}
+                        disabled={blockingId === cb.id}
+                        onPress={() => confirmToggleBlock(cb)}
+                      >
+                        <Text style={[styles.blockBtnTxt, cb.client_blocked && { color: '#000' }]}>
+                          {blockingId === cb.id ? '…' : cb.client_blocked ? 'Desbloquear' : 'Bloquear'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
+              ))
+            )
+          ) : visible.length === 0 ? (
             <View style={styles.empty}>
               <Scale size={48} color={COLORS.muted} />
               <Text style={styles.emptyTitle}>{t('adminDisputesScreen.empty.title')}</Text>
@@ -318,6 +443,16 @@ const styles = StyleSheet.create({
   },
   cardHeader: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'flex-start', padding: SPACING.lg, gap: 10 },
   cardLeft: { flex: 1 },
+  clientBlockRow: {
+    flexDirection: 'row', alignItems: 'center', marginTop: 12, padding: 10,
+    borderRadius: 12, backgroundColor: COLORS.card2, borderWidth: 1, borderColor: COLORS.border,
+  },
+  clientBlockName:  { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.text },
+  clientBlockState: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, marginTop: 2 },
+  blockBtn: { paddingHorizontal: 14, paddingVertical: 8, borderRadius: 10 },
+  blockBtnLock:   { borderWidth: 1, borderColor: COLORS.red },
+  blockBtnUnlock: { backgroundColor: COLORS.green },
+  blockBtnTxt: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.red },
   groupName: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text, marginBottom: 3 },
   clientName: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2, marginBottom: 2 },
   reason: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.text, marginBottom: 4, fontStyle: 'italic' },

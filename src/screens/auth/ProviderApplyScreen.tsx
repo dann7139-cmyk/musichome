@@ -9,6 +9,7 @@
  * la app), y si se aprueba, se le crea su cuenta ya en modo conserjería
  * (sql/649). No pide contraseña ni crea nada — solo inserta una solicitud.
  */
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import { ArrowLeft, Briefcase, Clock, DollarSign, MapPin, Phone, User, Users } from 'lucide-react-native';
 import React, { useState } from 'react';
 import {
@@ -149,7 +150,7 @@ export default function ProviderApplyScreen({ navigation }: any) {
               <Pressable onPress={() => navigation?.goBack?.()} style={s.backBtn}>
                 <ArrowLeft size={18} color={COLORS.text} />
               </Pressable>
-              <Text style={s.logo}>Darice<Text style={{ color: COLORS.green }}>fy</Text></Text>
+              <DaricefyWordmark width={100} color={COLORS.text} />
             </View>
 
             <Text style={s.title}>Postúlate como proveedor</Text>
@@ -296,7 +297,6 @@ const s = StyleSheet.create({
     width: 36, height: 36, borderRadius: 12, backgroundColor: COLORS.card,
     borderWidth: 1, borderColor: COLORS.border, alignItems: 'center', justifyContent: 'center',
   },
-  logo: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.text },
   title: { fontFamily: FONTS.title, fontSize: 22, color: COLORS.text, marginBottom: 6 },
   subtitle: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2, marginBottom: 20, lineHeight: 18 },
   label: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginBottom: 8 },

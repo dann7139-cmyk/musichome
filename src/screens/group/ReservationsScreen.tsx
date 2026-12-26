@@ -163,6 +163,7 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
   const PAGE_SIZE = 50;
   // GPS + foto del grupo → ruta con instrumentos en las tarjetas (como ExpressCard)
   const [userLocation,  setUserLocation]  = useState<{ latitude: number; longitude: number } | null>(null);
+  const [groupGenre, setGroupGenre] = useState<string | null>(null);
   const [groupPhotoUrl, setGroupPhotoUrl] = useState<string | null>(null);
   const [profileClientId, setProfileClientId] = useState<string | null>(null);
   // sql/775 — eventos pagados con anticipo: quién cobra el resto en efectivo y
@@ -190,8 +191,8 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
     })();
     supabase.auth.getUser().then(({ data }) => {
       if (!data.user) return;
-      supabase.from('groups').select('profile_image').eq('owner_id', data.user.id).single()
-        .then(({ data: g }) => { if (g?.profile_image) setGroupPhotoUrl(g.profile_image); });
+      supabase.from('groups').select('profile_image, genre').eq('owner_id', data.user.id).single()
+        .then(({ data: g }) => { setGroupGenre(g?.genre ?? null); if (g?.profile_image) setGroupPhotoUrl(g.profile_image); });
     });
   }, []);
 
@@ -459,7 +460,7 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
                     isHistory={hist}
                     showMap={!hist && idx < 6}
                     userLocation={userLocation}
-                    groupPhotoUrl={groupPhotoUrl}
+                    groupPhotoUrl={groupPhotoUrl} groupGenre={groupGenre}
                     onViewProfile={r.client_id ? () => setProfileClientId(r.client_id) : null}
                     cashCollector={cashPlans[r.id] ?? 'group'}
                     cashCollected={cashDone[r.id] ?? null}
@@ -486,7 +487,7 @@ export default function GroupReservationsScreen({ route, navigation }: any) {
 
 // ─── ReservationCard ──────────────────────────────────────────────────────────
 
-function ReservationCard({ reservation: r, navigation, isHistory, showMap = false, userLocation = null, groupPhotoUrl = null, onViewProfile = null, cashCollector = 'group', cashCollected = null, cashSaving = false, onRegisterCash = null }: any) {
+function ReservationCard({ reservation: r, navigation, isHistory, showMap = false, userLocation = null, groupPhotoUrl = null, groupGenre = null, onViewProfile = null, cashCollector = 'group', cashCollected = null, cashSaving = false, onRegisterCash = null }: any) {
   const chip = getPaymentChip(r, isHistory);
 
   // sql/775 — evento pagado con anticipo: falta cobrar el resto en efectivo.
@@ -526,7 +527,7 @@ function ReservationCard({ reservation: r, navigation, isHistory, showMap = fals
       }}
     >
       {mapCenter && (
-        <RequestZoneMap
+        <RequestZoneMap genre={groupGenre}
           mapId={String(r.id)} center={mapCenter} typeLabel={typeLabel}
           userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
         />
@@ -579,8 +580,13 @@ function ReservationCard({ reservation: r, navigation, isHistory, showMap = fals
       {esAnticipo && (
         <View style={styles.efvoBox}>
           {cashCollected ? (
+            /* Si el efectivo lo recogió Daricefy, decirle "cobraste" es falso:
+               ese dinero no pasó por su mano (2026-12-22). El comprobante de
+               la transferencia lo ve en Mis Eventos. */
             <Text style={styles.efvoDone}>
-              ✓ Cobraste ${Number(cashCollected.amount ?? restoEfvo).toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo} en efectivo
+              {cashCollected.collected_by_role === 'admin'
+                ? `✓ Daricefy cobró $${Number(cashCollected.amount ?? restoEfvo).toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${monedaEfvo} en efectivo`
+                : `✓ Cobraste $${Number(cashCollected.amount ?? restoEfvo).toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${monedaEfvo} en efectivo`}
             </Text>
           ) : cashCollector === 'admin' ? (
             <>
@@ -628,7 +634,7 @@ function ReservationCard({ reservation: r, navigation, isHistory, showMap = fals
       </View>
 
       {/* Fila 4: dirección */}
-      {r.address ? (
+      {isPaid(r.payment_status) && r.address ? (
         <View style={styles.metaRow}>
           <MapPin size={11} color={COLORS.muted} />
           <Text style={[styles.metaText, { flex: 1 }]} numberOfLines={1}>{r.address}</Text>

@@ -7,7 +7,13 @@ import Navbar from "@/components/Navbar";
 import { supabase, type Profile } from "@/lib/supabase";
 import type { GroupLocation } from "@/components/AdminMap";
 import AdminOpsPanel from "@/components/admin/AdminOpsPanel";
+import FieldTeam from "@/components/FieldTeam";
+import TeamDirectory from "@/components/admin/TeamDirectory";
 import AdminHomeReport from "@/components/admin/AdminHomeReport";
+import SectionIcon from "@/components/admin/SectionIcon";
+import styles from "./AdminDesk.module.css";
+import SectionFinder, { descriptions } from "./SectionFinder";
+import calendarLabels from "@/shared/adminCalendarI18n.json";
 import { useAuth } from "@/context/AuthContext";
 import { categoryForGenre, CATEGORY_LABELS, categoryKeyForGenre, parseGenres } from "@/lib/genreCategories";
 import { Modal, ActionBtn, inputCls, labelCls } from "@/components/admin/ui";
@@ -69,6 +75,9 @@ interface MediaRow {
   created_at: string;
 }
 
+const bookingLabels: Record<string, string> = calendarLabels.es.bookingStatus;
+const paymentLabels: Record<string, string> = calendarLabels.es.paymentStatus;
+const searchable = (v: string) => v.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
 const STATUS_COLOR: Record<string, string> = {
   active:               "text-brand-green bg-brand-green/10",
   pending:              "text-yellow-400 bg-yellow-400/10",
@@ -98,10 +107,14 @@ function QueryError({ errors }: { errors: Record<string, string | null> }) {
   );
 }
 
+function readSection(value: string | null): Tab {
+  return value && Object.prototype.hasOwnProperty.call(descriptions, value) ? value as Tab : "overview";
+}
+
 function AdminDashboardInner() {
   const router     = useRouter();
   const params     = useSearchParams();
-  const initialTab = (params.get("tab") as Tab | null) ?? "overview";
+  const initialTab = readSection(params.get("tab"));
   const deferOverview = useRef(initialTab === "calendar");
   const { user: currentUser, profile: activeProfile } = useAuth();
 
@@ -127,6 +140,10 @@ function AdminDashboardInner() {
   const [groups,       setGroups]       = useState<GroupRow[]>([]);
   const [users,        setUsers]        = useState<UserRow[]>([]);
   const [reservations, setReservations] = useState<ReservationRow[]>([]);
+  const [bookingQuery, setBookingQuery] = useState("");
+  const [bookingDate, setBookingDate] = useState("");
+  const [bookingState, setBookingState] = useState("");
+  const [bookingLoad, setBookingLoad] = useState<"loading" | "failed" | "ready">("loading");
   const [media,        setMedia]        = useState<MediaRow[]>([]);
   const [locations,    setLocations]    = useState<GroupLocation[]>([]);
   // Buscadores (petición real: "que sea fácil") — filtran lo que ya se
@@ -206,12 +223,25 @@ function AdminDashboardInner() {
   };
 
   // ── Sync tab → URL ────────────────────────────────────────────────────────
+  useEffect(() => {
+    if (myProfile?.role !== "admin") return;
+    const restore = () => {
+      const section = readSection(new URL(window.location.href).searchParams.get("tab"));
+      setTab(section === "calendar" && !canReadCalendar ? "overview" : section);
+      setTabMenuOpen(false);
+    };
+    window.addEventListener("popstate", restore);
+    return () => window.removeEventListener("popstate", restore);
+  }, [myProfile?.role, canReadCalendar]);
+
   const changeTab = useCallback((newTab: Tab) => {
     setTab(newTab);
     setTabMenuOpen(false);
     const url = new URL(window.location.href);
+    if (url.searchParams.get("tab") === newTab) return;
     url.searchParams.set("tab", newTab);
     window.history.pushState({}, "", url.toString());
+    window.scrollTo(0, 0);
   }, []);
 
   // ── Auth check + UPSERT profiles row (root cause fix) ────────────────────
@@ -341,12 +371,14 @@ function AdminDashboardInner() {
   }, []);
 
   const loadReservations = useCallback(async () => {
+    setBookingLoad("loading");
     const { data, error } = await supabase
       .from("reservations")
       .select("id, event_date, status, payment_status, total_price, created_at, groups(name), profiles(full_name)")
       .order("created_at", { ascending: false })
       .limit(40);
     if (error) console.error("[Admin reservations]", error.message);
+    setBookingLoad(error ? "failed" : "ready");
     setReservations((data as unknown as ReservationRow[]) ?? []);
   }, []);
 
@@ -585,7 +617,7 @@ function AdminDashboardInner() {
     return (
       <div className="min-h-screen bg-brand-bg admin-theme-root">
         <Navbar />
-        <main className="mx-auto max-w-7xl px-4 pb-20 pt-24 sm:px-6 lg:px-8">
+        <main className={`${styles.desk} mx-auto max-w-7xl px-4 pb-20 pt-24 sm:px-6 lg:px-8`}>
           <div className="mb-6 flex flex-wrap items-start justify-between gap-3">
             <div>
               <h1 className="text-xl font-extrabold text-white sm:text-2xl">
@@ -622,20 +654,25 @@ function AdminDashboardInner() {
   ];
 
   const currentTab = TABS.find(t => t.key === tab) ?? TABS[0];
+  const visibleBookings = tab !== "reservations" ? [] : reservations.filter(r =>
+    (!bookingDate || r.event_date?.slice(0, 10) === bookingDate) &&
+    (!bookingState || r.status === bookingState) &&
+    searchable([r.groups?.name, r.profiles?.full_name].join(" ")).includes(searchable(bookingQuery)));
 
   return (
     <div className="min-h-screen bg-brand-bg admin-theme-root">
       <Navbar />
-      <main className="mx-auto max-w-7xl px-4 pb-20 pt-24 sm:px-6 lg:px-8">
+      <main className={`${styles.desk} mx-auto max-w-7xl px-4 pb-20 pt-24 sm:px-6 lg:px-8`} data-section={tab}>
 
         {/* ── Header ───────────────────────────────────────────────── */}
-        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+        <div className={styles.heading}>
           <div>
-            <h1 className="text-xl font-extrabold text-white sm:text-2xl">
+            <p className="mb-1 text-xs font-bold uppercase tracking-widest text-brand-green">Daricefy · Admin</p>
+            <h1 className="text-xl font-extrabold tracking-tight text-brand-text sm:text-3xl">
               Panel de administración
             </h1>
-            <p className="text-sm text-brand-muted">DARICEFY · Admin</p>
           </div>
+          <SectionFinder tabs={TABS} go={changeTab} />
           <div className="flex items-center gap-2">
             <span className="rounded-full bg-brand-green/15 px-3 py-1.5 text-xs font-semibold text-brand-green">
               ● Sistema activo
@@ -643,13 +680,13 @@ function AdminDashboardInner() {
             <ThemeToggle theme={theme} onToggle={toggleTheme} />
           </div>
           {canReadCalendar && tab !== "calendar" && (
-            <div className="w-full">
+            <div className="w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => changeTab("calendar")}
                 className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl bg-brand-green px-4 py-2 text-sm font-semibold text-black focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-green sm:w-auto"
               >
-                <span aria-hidden="true">🗓️</span> Ver calendario de eventos
+                <SectionIcon name="calendar" /> Ver calendario de eventos
               </button>
             </div>
           )}
@@ -675,10 +712,11 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
         <div className="relative mb-6 sm:hidden">
           <button
             onClick={() => setTabMenuOpen(!tabMenuOpen)}
+            aria-expanded={tabMenuOpen}
             className="flex h-12 w-full items-center justify-between rounded-xl border border-brand-border bg-brand-card px-4 text-sm font-medium text-white"
           >
             <span className="flex items-center gap-2.5">
-              <span className="text-base">{currentTab.icon}</span>
+              <SectionIcon name={currentTab.key} />
               <span>{currentTab.label}</span>
               {currentTab.badge ? (
                 <span className="rounded-full bg-yellow-400/20 px-2 py-0.5 text-xs font-bold text-yellow-400">
@@ -692,7 +730,7 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
           {tabMenuOpen && (
             <>
               <div className="fixed inset-0 z-10" onClick={() => setTabMenuOpen(false)} />
-              <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-20 overflow-hidden rounded-xl border border-brand-border bg-brand-card shadow-2xl shadow-black/60">
+              <div className="absolute left-0 right-0 top-[calc(100%+6px)] z-20 max-h-[60vh] overflow-y-auto rounded-xl border border-brand-border bg-brand-card shadow-2xl shadow-black/60">
                 {TABS.map((t, i) => (
                   <button
                     key={t.key}
@@ -701,7 +739,7 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
                       i < TABS.length - 1 ? "border-b border-brand-border" : ""
                     } ${tab === t.key ? "bg-brand-green/10 text-brand-green" : "text-brand-muted active:bg-brand-card2"}`}
                   >
-                    <span className="text-base">{t.icon}</span>
+                    <SectionIcon name={t.key} />
                     <span>{t.label}</span>
                     {t.badge ? (
                       <span className="ml-auto rounded-full bg-yellow-400/20 px-2.5 py-0.5 text-xs font-bold text-yellow-400">
@@ -717,16 +755,17 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
         </div>
 
         {/* ── NAVEGACIÓN DESKTOP: pills ─────────────────────────────── */}
-        <div className="mb-6 hidden sm:flex gap-1 overflow-x-auto rounded-xl border border-brand-border bg-brand-card p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        <nav aria-label="Secciones administrativas" className={styles.sections}>
           {TABS.map((t) => (
             <button
               key={t.key}
+              aria-current={tab === t.key ? "page" : undefined}
               onClick={() => changeTab(t.key)}
               className={`flex shrink-0 items-center gap-1.5 rounded-lg px-4 py-2.5 text-sm font-medium transition-all ${
                 tab === t.key ? "bg-brand-green text-black" : "text-brand-muted hover:text-white"
               }`}
             >
-              <span className="text-sm">{t.icon}</span>
+              <SectionIcon name={t.key} />
               {t.label}
               {t.badge ? (
                 <span className={`rounded-full px-1.5 py-0.5 text-[11px] font-bold ${
@@ -737,7 +776,14 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
               ) : null}
             </button>
           ))}
-        </div>
+        </nav>
+        {tab !== "calendar" && <div className={styles.intro}>
+          <div>
+            <h2>{currentTab.label}</h2>
+            <p>{descriptions[currentTab.key]}</p>
+          </div>
+          {tab !== "overview" && <button type="button" onClick={() => changeTab("overview")}>‹ Resumen</button>}
+        </div>}
 
         {/* ═══ RESUMEN (sql/660 — reporte + acciones rápidas, paridad con
              DashboardScreen.tsx de la app móvil) ══════════════════════ */}
@@ -1128,6 +1174,8 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
         {/* ═══ USUARIOS ════════════════════════════════════════════════ */}
         {tab === "users" && (
           <div className="space-y-5">
+            {myProfile?.role === "admin" && <FieldTeam key={myProfile.id} mode="owner" />}
+            {myProfile?.role === "admin" && <TeamDirectory />}
             <div className="flex items-center justify-between gap-3">
               <h3 className="text-sm font-semibold text-brand-muted">Todos los usuarios ({users.length})</h3>
               <input
@@ -1174,19 +1222,33 @@ ON CONFLICT (id) DO UPDATE SET role = 'admin';`}
         {/* ═══ RESERVAS ════════════════════════════════════════════════ */}
         {tab === "reservations" && (
           <div className="space-y-2">
-            <h3 className="mb-3 text-sm font-semibold text-brand-muted">Últimas reservas ({reservations.length})</h3>
-            {reservations.length === 0 && <p className="py-8 text-center text-sm text-brand-muted">Sin reservas registradas.</p>}
-            {reservations.map(r => (
-              <div key={r.id} className="flex items-center gap-3 rounded-xl border border-brand-border bg-brand-card px-4 py-3">
+            <div className={styles.bookingFilters}>
+              <label>Cliente o proveedor<input type="search" placeholder="Buscar por nombre" value={bookingQuery} onChange={e => setBookingQuery(e.target.value)}/></label>
+              <label>Fecha del evento<input type="date" value={bookingDate} onChange={e => setBookingDate(e.target.value)}/></label>
+              <label>Estado de reserva<select value={bookingState} onChange={e => setBookingState(e.target.value)}>
+                <option value="">Todos</option>
+                {Array.from(new Set(reservations.map(r => r.status))).map(s => <option key={s} value={s}>{bookingLabels[s] ?? s}</option>)}
+              </select></label>
+              <button onClick={() => { setBookingQuery(""); setBookingDate(""); setBookingState(""); }}>Limpiar filtros</button>
+            </div>
+            {bookingLoad === "loading" && <p role="status">Cargando reservas…</p>}
+            {bookingLoad === "failed" && <p role="alert">No se pudieron consultar las reservas. <button className="underline" onClick={loadReservations}>Reintentar</button></p>}
+            {bookingLoad === "ready" && <p role="status" className="py-2 text-sm text-brand-muted">
+              {visibleBookings.length} de {reservations.length} · Se consultan las 40 reservas más recientes.
+            </p>}
+            {bookingLoad === "ready" && !visibleBookings.length && <p className="py-8 text-center text-sm text-brand-muted">{reservations.length ? "Sin resultados para esos filtros." : "Sin reservas registradas."}</p>}
+            {bookingLoad === "ready" && visibleBookings.map(r => (
+              <div key={r.id} className="flex flex-col gap-3 rounded-xl border border-brand-border bg-brand-card px-4 py-3 sm:flex-row sm:items-center">
                 <div className="min-w-0 flex-1">
                   <p className="truncate font-semibold text-white">{(r.groups as any)?.name ?? "—"}</p>
                   <p className="truncate text-xs text-brand-muted">
-                    {(r.profiles as any)?.full_name ?? "—"} · {new Date(r.event_date).toLocaleDateString("es-MX")}
+                    {r.profiles?.full_name ?? "—"} · {r.event_date ? new Date(r.event_date.slice(0,10) + "T12:00:00").toLocaleDateString("es-MX", { day: "numeric", month: "short", year: "numeric" }) : "—"}
                   </p>
                 </div>
-                <div className="flex shrink-0 flex-col items-end gap-1">
+                {r.payment_status && <p className="text-xs text-brand-muted">Pago · {paymentLabels[r.payment_status] ?? r.payment_status}</p>}
+                <div className="flex shrink-0 items-center justify-between gap-1 sm:flex-col sm:items-end">
                   <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${STATUS_COLOR[r.status] ?? "text-brand-muted bg-brand-card2"}`}>
-                    {r.status}
+                    {bookingLabels[r.status] ?? r.status}
                   </span>
                   <span className="text-xs font-bold text-white">${r.total_price.toLocaleString("es-MX")}</span>
                 </div>

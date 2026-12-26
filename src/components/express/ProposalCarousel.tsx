@@ -106,13 +106,6 @@ export default function ProposalCarousel() {
   const dimAnim         = useRef(new Animated.Value(0)).current;
   const prevCount       = useRef(0);
   const flatListRef     = useRef<FlatList<ClientProposal>>(null);
-  const scrollOffsetRef = useRef(0);
-
-  // Rastrear offset del scroll en el hilo JS
-  useEffect(() => {
-    const id = scrollX.addListener(({ value }) => { scrollOffsetRef.current = value; });
-    return () => scrollX.removeListener(id);
-  }, [scrollX]);
 
   // Ajustar focusedIndex cuando se eliminan tarjetas
   useEffect(() => {
@@ -135,6 +128,7 @@ export default function ProposalCarousel() {
     if (was === 0 && now > 0) {
       setVisible(true);
       setFocusedIndex(0);
+      scrollX.setValue(0);
       slideAnim.setValue(SHEET_HEIGHT);
       Animated.parallel([
         Animated.spring(slideAnim, { toValue: 0, tension: 65, friction: 11, useNativeDriver: true }),
@@ -146,24 +140,15 @@ export default function ProposalCarousel() {
         Animated.timing(slideAnim, { toValue: SHEET_HEIGHT, duration: 340, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
         Animated.timing(dimAnim,   { toValue: 0, duration: 280, useNativeDriver: true }),
       ]).start(() => setVisible(false));
-    } else if (now > was && was > 0) {
-      // Nueva cotización — scroll parcial Uber-style
-      const newIdx  = now - 1;
-      const target  = newIdx * SNAP_INTERVAL;
-      const current = scrollOffsetRef.current;
-      const partial = Math.round(current + (target - current) * 0.65);
-      setTimeout(() => {
-        flatListRef.current?.scrollToOffset({ offset: partial, animated: true });
-      }, 180);
     }
-
+    // No desplazar la tarjeta que se está leyendo al recibir otra.
     prevCount.current = now;
   }, [proposals.length]);
 
   // ── Handler: ver perfil del grupo ────────────────────────────────────────
   const handleViewProfile = useCallback((proposal: ClientProposal) => {
     if (proposal.group) {
-      navigation.navigate('GroupDetail', { group: proposal.group });
+      navigation.navigate('GroupDetail', { group: proposal.group, fromExpress: proposal.kind !== 'scheduled' });
     }
   }, [navigation]);
 
@@ -405,7 +390,8 @@ export default function ProposalCarousel() {
           snapToAlignment="start"
           decelerationRate="fast"
           windowSize={3}
-          removeClippedSubviews={Platform.OS === 'android'}
+          removeClippedSubviews={false}
+          initialNumToRender={3}
           onScroll={Animated.event(
             [{ nativeEvent: { contentOffset: { x: scrollX } } }],
             { useNativeDriver: true }

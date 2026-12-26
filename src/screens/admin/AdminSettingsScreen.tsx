@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
-import { ActivityIndicator, Alert, Pressable, StyleSheet, Switch, Text, View } from 'react-native';
+import { ActivityIndicator, Alert, Image, Pressable, ScrollView, StyleSheet, Switch, Text, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
+import FieldTeam from '../../components/FieldTeam';
 import { useAuth } from '../../context/AuthContext';
 
 // sql/632 (2026-09-08) — interruptor para que la cuenta admin completa
@@ -34,7 +35,9 @@ export default function AdminSettingsScreen() {
         <Text style={s.headerTitle}>⚙️ Ajustes</Text>
       </SafeAreaView>
 
-      <View style={s.body}>
+      <ScrollView contentContainerStyle={s.body} keyboardShouldPersistTaps="handled">
+        {profile?.role === 'admin' && <FieldTeam key={profile.id} mode="owner" />}
+        {profile?.role === 'admin' && <TeamDirectory />}
         <Text style={s.sectionTitle}>Alertas por país</Text>
         <Text style={s.sectionHint}>
           Apaga un país cuando ya tengas a alguien contratado ahí (cuenta de admin con alcance) — dejarás
@@ -74,12 +77,84 @@ export default function AdminSettingsScreen() {
             />
           )}
         </View>
+      </ScrollView>
+    </View>
+  );
+}
+
+interface TeamMember {
+  id: string;
+  full_name: string | null;
+  city: string | null;
+  avatar_url: string | null;
+  admin_country_scope: string | null;
+  admin_can_manage_payouts: boolean | null;
+}
+
+function TeamDirectory() {
+  const [scope, setScope] = useState('');
+  const [members, setMembers] = useState<TeamMember[]>([]);
+  const [status, setStatus] = useState<'idle' | 'loading' | 'ready' | 'error'>('idle');
+  const countries: Record<string, string> = { MX: 'México', US: 'Estados Unidos', CA: 'Canadá' };
+  const load = async () => {
+    setStatus('loading');
+    try {
+      const { data, error } = await supabase.from('profiles')
+        .select('id,full_name,city,avatar_url,admin_country_scope,admin_can_manage_payouts')
+        .eq('role', 'admin_ops').order('full_name');
+      if (error) throw error;
+      setMembers(data ?? []);
+      setStatus('ready');
+    } catch {
+      setStatus('error');
+    }
+  };
+  const visible = members.filter(m => !scope || m.admin_country_scope === scope);
+  return (
+    <View style={{ gap: 12, marginBottom: 12 }}>
+      <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+        <Text style={[s.sectionTitle, { flex: 1 }]}>Mi equipo</Text>
+        <Pressable accessibilityRole="button" disabled={status === 'loading'} onPress={load}>
+          <Text style={s.action}>{status === 'idle' ? 'Ver cuentas' : 'Actualizar'}</Text>
+        </Pressable>
       </View>
+      <Text style={s.sectionHint}>Cuentas operativas por país. La ciudad del perfil no limita el acceso.</Text>
+      {status === 'loading' && <ActivityIndicator color={COLORS.green} />}
+      {status === 'error' && <Text style={s.rowSub}>No se pudo consultar el equipo. Pulsa Actualizar.</Text>}
+      {status === 'ready' && (
+        <>
+          <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+            {['', ...Object.keys(countries)].map(code => (
+              <Pressable key={code} accessibilityRole="button" accessibilityState={{ selected: scope === code }}
+                onPress={() => setScope(code)} style={[s.country, scope === code && { backgroundColor: COLORS.greenMuted }]}>
+                <Text style={[s.rowTitle, scope === code && { color: COLORS.green }]}>{countries[code] ?? 'Todos'}</Text>
+              </Pressable>
+            ))}
+          </View>
+          {!visible.length && <Text style={s.rowSub}>Sin cuentas visibles para este filtro.</Text>}
+          {visible.map(member => (
+            <View key={member.id} style={s.row}>
+              {member.avatar_url ? <Image style={s.avatar} source={{ uri: member.avatar_url }} /> :
+                <View style={s.avatar}><Text style={s.rowTitle}>{member.full_name?.trim().charAt(0).toUpperCase() || '?'}</Text></View>}
+              <View style={{ flex: 1 }}>
+                <Text style={s.rowTitle}>{member.full_name || 'Sin nombre'}</Text>
+                <Text style={s.rowSub}>{countries[member.admin_country_scope ?? ''] ?? 'Sin país asignado'}{member.city ? ' · ' + member.city : ''}</Text>
+                <Text style={[s.rowSub, { color: member.admin_can_manage_payouts ? COLORS.orange : COLORS.text }]}>
+                  {member.admin_can_manage_payouts == null ? 'Permiso de pagos desconocido' : member.admin_can_manage_payouts ? 'Gestión de pagos habilitada' : 'Gestión de pagos desactivada'}
+                </Text>
+              </View>
+            </View>
+          ))}
+        </>
+      )}
     </View>
   );
 }
 
 const s = StyleSheet.create({
+  avatar: { width: 44, height: 44, borderRadius: 22, justifyContent: 'center', alignItems: 'center', backgroundColor: COLORS.greenMuted },
+  action: { fontFamily: FONTS.bodySemiBold, color: COLORS.green, fontSize: 14, paddingVertical: 12 },
+  country: { paddingVertical: 12, paddingHorizontal: 10, borderRadius: 12, backgroundColor: COLORS.card2 },
   header: { paddingHorizontal: SPACING.xl, paddingBottom: 12 },
   headerTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 18, color: COLORS.text },
   body: { padding: SPACING.xl, gap: 16 },

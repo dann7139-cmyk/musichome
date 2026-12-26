@@ -19,7 +19,7 @@ export interface ConektaResult {
 }
 
 // Método de pago elegido en el checkout Daricefy. El backend lo traduce a los
-// allowed_payment_methods de Conekta y aplica el descuento SPEI cuando toca.
+// allowed_payment_methods de Conekta. La promoción corresponde al anticipo.
 export type ConektaMethod = 'card' | 'spei' | 'cash' | 'msi' | 'bnpl';
 
 // Datos de pago pendiente (CLABE SPEI o referencia de efectivo) de una orden.
@@ -36,15 +36,19 @@ export interface ConektaReference {
 export async function startConektaCheckout(
   reservationId: string,
   method: ConektaMethod = 'card',
+  displayedTotal?: number,
 ): Promise<ConektaResult> {
   // 1. Crear la orden Hosted
   const { data: sd } = await supabase.auth.getSession();
   const { data, error } = await supabase.functions.invoke('create-conekta-order', {
-    body:    { reservation_id: reservationId, method },
+    body:    { reservation_id: reservationId, method, ...(method === 'spei' ? { pricing: 'transfer100' } : {}) },
     headers: { Authorization: `Bearer ${sd.session?.access_token}` },
   });
   const url     = (data as any)?.checkout_url as string | undefined;
   const orderId = ((data as any)?.order_id as string | undefined) ?? null;
+  if (method === 'spei' && (displayedTotal == null || data?.amount_minor !== Math.round(displayedTotal * 100))) {
+    return { status: 'error', orderId: null };
+  }
   if (error || (data as any)?.error || !url) {
     console.warn('[conekta] create-order falló:', (data as any)?.error ?? error?.message);
     return { status: 'error', orderId: null };

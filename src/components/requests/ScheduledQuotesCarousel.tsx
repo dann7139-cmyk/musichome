@@ -1,3 +1,6 @@
+import ExpressCard from '../express/ExpressCard';
+import { useExpress } from '../../context/ExpressContext';
+import { activeDispatch, generalRequest, requestCards } from '../../utils/requestVisibility';
 /**
  * ScheduledQuotesCarousel — TODO lo programado entrante del grupo
  * (cotizaciones directas Y solicitudes abiertas con fecha futura), como
@@ -14,6 +17,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
+  AppState,
   Dimensions,
   Easing,
   FlatList,
@@ -32,7 +36,7 @@ import RequestZoneMap, { EVENT_LABELS, fmtDate } from './RequestZoneMap';
 import ClientProfileModal from './ClientProfileModal';
 import RequestDetailsModal from './RequestDetailsModal';
 import { setExpressCarouselCollapsed } from '../express/ExpressCarousel';
-import { estimateEtaMin, eventCardCenter, formatDist, formatEta, haversineKm } from '../../utils/mapUtils';
+import { estimateEtaMin, eventCardCenter, requestMapCenter, formatDist, formatEta, haversineKm } from '../../utils/mapUtils';
 import { splitGenres } from '../../constants/providerCategories';
 
 const { width: W, height: H } = Dimensions.get('window');
@@ -134,23 +138,21 @@ function normalizeRequest(r: any) {
 
 // ── Tarjeta — mismo lenguaje visual que ExpressCard ──────────────────────────
 function ScheduledQuoteCard({
-  item, userLocation, groupPhotoUrl, onCotizar, onViewProfile,
+  item, userLocation, groupPhotoUrl, groupGenre, onCotizar, onViewProfile,
 }: any) {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const center = eventCardCenter(item.raw);
-  const distKm = userLocation && center
+  const center = requestMapCenter(item.raw);
+  const distKm = userLocation && center && eventCardCenter(item.raw)
     ? haversineKm(userLocation.latitude, userLocation.longitude, center.latitude, center.longitude)
     : null;
   const time12 = fmtTime12h(item.event_time);
 
   return (
     <View style={s.card}>
-      {center && (
-        <RequestZoneMap
+      <RequestZoneMap genre={item.raw?.genre || groupGenre}
           mapId={String(item.id)} center={center} typeLabel="📅 Programada"
           userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
         />
-      )}
 
       <View style={s.body}>
         {/* Cliente — foto + Ver perfil, como ExpressCard */}
@@ -265,6 +267,8 @@ function ScheduledQuoteCard({
 export default function ScheduledQuotesCarousel({ groupId }: { groupId: string | null }) {
   const navigation = useNavigation<any>();
 
+  const {dispatches, dismiss, expire, minimize} = useExpress();
+  const listRef = useRef<FlatList<any>>(null);
   const [visible,     setVisible]     = useState(false);
   const [quotes,      setQuotes]      = useState<any[]>([]);
   const [carouselIdx, setCarouselIdx] = useState(0);   // posición visible (3/12)
@@ -345,14 +349,7 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
     ]);
 
     const proposed = new Set((myProps ?? []).map((p: any) => p.request_id));
-    // Auditoría 2026-09-27: aquí se filtraba por `r.is_express`, campo que NO existe
-    // en event_requests. Las filas llegan con select('*'), así que no había error de
-    // PostgREST: el valor era siempre undefined y el filtro nunca quitó nada. Se
-    // conserva EXACTAMENTE ese comportamiento (se muestran todas las solicitudes
-    // abiertas que este grupo no haya cotizado) pero sin referenciar una columna
-    // inexistente. Si alguna vez se quiere excluir las del canal exprés, el marcador
-    // real es `express_dispatches` / `express_window_until` — decisión de producto.
-    const openReqs = (reqs ?? []).filter((r: any) => !proposed.has(r.id));
+    const openReqs = (reqs ?? []).filter((r: any) => generalRequest(r) && !proposed.has(r.id));
 
     return [
       ...(qs ?? []).map(normalizeQuote),
@@ -364,6 +361,7 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
     // Ya visible → no reiniciar la animación (evita el parpadeo/cierre visual)
     if (visibleRef.current) return;
     visibleRef.current = true;
+    setCarouselIdx(0);
     setVisible(true);
     slideAnim.setValue(SHEET_HEIGHT);
     Animated.parallel([
@@ -397,6 +395,18 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
   }, [visible, quotes]);
 
   useEffect(() => () => setExpressCarouselCollapsed(false), []);
+
+  // Las solicitudes abiertas pueden vencer sin emitir un UPDATE.
+  useEffect(() => {
+    const deadlines = quotes.filter(q => q.kind === 'request')
+      .map(q => Date.parse(q.raw.expires_at)).filter(Number.isFinite);
+    if (!deadlines.length) return;
+    const delay = Math.max(0, Math.min(...deadlines) - Date.now()) + 50;
+    const timer = setTimeout(() => {
+      setQuotes(prev => prev.filter(q => q.kind !== 'request' || activeDispatch(q.raw)));
+    }, Math.min(delay, 2147483647));
+    return () => clearTimeout(timer);
+  }, [quotes]);
 
   // Notifica el total real (quotes + requests) al banner del dashboard.
   useEffect(() => {
@@ -441,6 +451,8 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
       console.log('[Programadas] open — items:', rows.length, 'highlight:', quoteId ?? '—');
       setQuotes(rows);
       setHighlightId(quoteId ?? null);
+      setCarouselIdx(0);
+      listRef.current?.scrollToOffset({offset: 0, animated: false});
       if (rows.length > 0) show();
     };
     // Consumir aperturas encoladas (tap antes del mount o antes de groupId)
@@ -456,13 +468,14 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
   // Realtime: cotización directa o solicitud abierta nueva → aparece sola
   // encima del dashboard. El canal de event_requests se filtra POR GÉNERO en
   // el servidor (sin eso, cada solicitud del país refetcheaba en cada
-  // dispositivo). Antes había además un "guard de is_express" en el payload, pero
-  // esa columna no existe y el guard nunca filtró nada (ver abajo). Solo un INSERT nuevo
-  // reabre el sheet — cerrar con X es persistente ante items viejos.
+  // dispositivo). Esperar al despacho y volver a consultar al asignar Express.
   useEffect(() => {
     if (!groupId) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let alive = true;
     const refresh = async () => {
       const rows = await fetchPending();
+      if (!alive) return;
       setQuotes(rows);
       if (rows.filter(q => !dismissedRef.current.has(q.id)).length > 0) show();
     };
@@ -471,6 +484,13 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
       'postgres_changes',
       { event: 'INSERT', schema: 'public', table: 'quotes', filter: `group_id=eq.${groupId}` },
       refresh
+    );
+    channel.on(
+      'postgres_changes',
+      { event: 'UPDATE', schema: 'public', table: 'quotes', filter: `group_id=eq.${groupId}` },
+      ({new: row}) => {
+        if (row.status !== 'pending') setQuotes(prev => prev.filter(q => q.kind !== 'quote' || q.id !== row.id));
+      },
     );
     if (groupGenre) {
       // Género compuesto ("Norteño/Sierreño"): el filtro de Realtime de
@@ -487,22 +507,41 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
         'postgres_changes',
         { event: 'INSERT', schema: 'public', table: 'event_requests', filter: genreFilter },
         () => {
-          // Mismo caso que arriba: el payload jamás traía `is_express` (esa columna
-          // no existe), así que este guard siempre pasaba y se refrescaba igual.
-          // Comportamiento idéntico, sin la referencia fantasma.
-          void refresh();
+          if (timer) clearTimeout(timer);
+          timer = setTimeout(refresh, 1800);
+        }
+      );
+      channel.on(
+        'postgres_changes',
+        { event: 'UPDATE', schema: 'public', table: 'event_requests', filter: genreFilter },
+        ({new: row}) => {
+          if (!generalRequest(row) || !['open', 'en_negociacion'].includes(row.status)) {
+            setQuotes(prev => prev.filter(q => q.kind !== 'request' || q.id !== row.id));
+          }
         }
       );
     }
     channel.subscribe();
-    return () => { supabase.removeChannel(channel); };
+    const sub = AppState.addEventListener('change', state => {
+      if (state === 'active') void refresh();
+    });
+    return () => { sub.remove(); alive = false; if (timer) clearTimeout(timer); supabase.removeChannel(channel); };
   }, [groupId, groupGenre, fetchPending, show]);
 
-  const visibleQuotes = quotes
-    .filter(q => !dismissedRef.current.has(q.id))
-    .sort((a, b) => (a.id === highlightId ? -1 : b.id === highlightId ? 1 : 0));
+  const visibleQuotes = quotes.filter(q => !dismissedRef.current.has(q.id));
+  const cards = requestCards(visibleQuotes, dispatches, highlightId);
+  const handleExpress = useCallback((id: string) => {
+    const d = dispatches.find(row => row.id === id);
+    if (!d?.request || d.status === 'taken') return;
+    if (!activeDispatch(d)) { expire(id); return; }
+    navigation.navigate('ProposeRequest', {dispatchId: id, request: d.request});
+  }, [dispatches, expire, navigation]);
 
   const handleCotizar = useCallback((item: any) => {
+    if (item.kind === 'request' && !activeDispatch(item.raw)) {
+      setQuotes(prev => prev.filter(q => q.id !== item.id || q.kind !== item.kind));
+      return;
+    }
     hide();
     if (item.kind === 'quote') {
       navigation.navigate('GroupQuoteDetail', { quote: item.raw });
@@ -513,7 +552,7 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
 
   if (!visible || visibleQuotes.length === 0) return null;
 
-  const count = visibleQuotes.length;
+  const count = cards.length;
   // Con muchas solicitudes, que el grupo sepa en cuál va (indicador 3/12)
   const posLabel = count > 1 ? ` · ${Math.min(carouselIdx + 1, count)}/${count}` : '';
 
@@ -528,18 +567,24 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
           <View style={st.headerLeft}>
             <View style={st.dot} />
             <Text style={st.headerTx}>
-              {count === 1 ? '1 solicitud programada' : `${count} solicitudes programadas`}{posLabel}
+              {dispatches.length ? `Solicitudes · ${dispatches.length} Express` :
+                count === 1 ? '1 solicitud programada' : `${count} solicitudes programadas`}{posLabel}
             </Text>
           </View>
-          <Pressable onPress={hide} hitSlop={10}
+          <Pressable accessibilityLabel="Minimizar solicitudes" onPress={() => { if (dispatches.length) minimize(); hide(); }} hitSlop={10}
             style={({ pressed }) => [st.headerX, pressed && { opacity: 0.6 }]}>
             <X size={16} color={COLORS.text} />
           </Pressable>
         </View>
 
         <FlatList
-          data={visibleQuotes}
-          keyExtractor={(q: any) => q.id}
+          ref={listRef}
+          data={cards}
+          keyExtractor={card => card.key}
+          initialNumToRender={3}
+          windowSize={3}
+          removeClippedSubviews={false}
+          getItemLayout={(_, index) => ({length: CARD_WIDTH, offset: index * SNAP_INTERVAL, index})}
           horizontal
           showsHorizontalScrollIndicator={false}
           // flex-start: sin esto el item se estira a la altura del sheet y el
@@ -552,11 +597,14 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
           onMomentumScrollEnd={(e) => {
             setCarouselIdx(Math.round(e.nativeEvent.contentOffset.x / SNAP_INTERVAL));
           }}
-          renderItem={({ item }) => (
+          renderItem={({ item: {item, dispatch} }) => dispatch ? (
+            <ExpressCard dispatch={dispatch} onCotizar={handleExpress} onDismiss={dismiss}
+              onExpire={expire} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} />
+          ) : (
             <ScheduledQuoteCard
               item={item}
               userLocation={userLocation}
-              groupPhotoUrl={groupPhotoUrl}
+              groupPhotoUrl={groupPhotoUrl} groupGenre={groupGenre}
               onCotizar={() => handleCotizar(item)}
               onViewProfile={() => setProfileClientId(item.client_id)}
             />

@@ -1,3 +1,5 @@
+import { PackagePhoto, usePackageGallery } from '../../components/ServicePackages';
+import { packageMinimum, packageDescription, readPackageTime, packageCurrency, offersPackages, packageError } from '../../utils/servicePackages';
 ﻿import VideoPlayer from '../../components/ui/VideoPlayer';
 import { openScheduledQuotes, subscribeScheduledPendingCount } from '../../components/requests/ScheduledQuotesCarousel';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -40,6 +42,8 @@ import {
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
+import { groupMoney, groupRevenue } from '../../utils/groupStats';
+import { loadGroupBookings } from '../../utils/loadGroupBookings';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import LevelBadge from '../../components/ui/LevelBadge';
@@ -47,6 +51,10 @@ import type { GroupLevel } from '../../types/models';
 import Particles from '../../components/ui/Particles';
 import VerifiedBadge from '../../components/ui/VerifiedBadge';
 import PlusDashboardCard from '../../components/ui/PlusDashboardCard';
+// Modalidad habitual de descansos. Hoy se monta en modo informativo: la
+// columna `groups.default_break_type` todavía no existe (ver el encabezado
+// del componente y el SQL propuesto de la Etapa A).
+import BreakPreferenceSelector from '../../components/ui/BreakPreferenceSelector';
 import { pickAndUploadGroupImage } from '../../utils/uploadGroupImage';
 import { pickAndUploadGroupVideo, pickAndUploadGroupVideoMulti } from '../../utils/uploadGroupVideo';
 import type { ImagePickerAsset } from 'expo-image-picker';
@@ -55,22 +63,18 @@ import { normalizeCity } from '../../utils/cityUtils';
 import { stateToCountry } from '../../utils/locationUtils';
 import { validatePublicText } from '../../utils/textValidation';
 import {
-  catalogErrorMessage,
-  catalogFieldHelp,
-  catalogFieldLabel,
-  catalogFieldPlaceholder,
-  catalogFieldsFor,
-  catalogWarning,
-  parseCatalogInput,
-  sanitizeCatalogInput,
-  validateCatalog,
-} from '../../constants/commercialCatalog';
-import {
-  categoryKeyForGenre,
+  categoryKeyForGenre, FLAT_RATE_CATEGORIES,
+  splitGenres,
+  hasLineup,
+  expressApplies,
+  categoryEmoji,
   EQUIPMENT_CATEGORIES,
   SOUND_ONLY_CATEGORIES,
+  BREAK_CAPABLE_CATEGORIES,
   CATEGORY_DETAIL_FIELDS,
 } from '../../constants/providerCategories';
+import { usePricingConfig } from '../../hooks/usePricingConfig';
+import { calcClientPrice } from '../../utils/calculations';
 import { useAuth } from '../../context/AuthContext';
 import { useExpress } from '../../context/ExpressContext';
 import { useGroupBadges } from '../../context/GroupBadgesContext';
@@ -115,24 +119,24 @@ interface Group {
   setup_minutes?:         number | null;
   includes_text?:         string | null;
   category_details?:      Record<string, any> | null;
-  // Catálogo comercial (sql/720 + sql/722) — referencia, NO precio final.
-  price_from?:            number | null;
-  min_hours?:             number | null;
-  included_hours?:        number | null;
-  extra_hour_price?:      number | null;
-  capacity_max?:          number | null;
+  express_enabled?:       boolean | null;
 }
 
 interface FinancialStats {
-  netEarnings: number;
-  monthNetEarnings: number;
-  pendingCount: number;
-  completedCount: number;
-  cancellationCount: number;
-  totalCount: number;
+  amounts: ReturnType<typeof groupRevenue> | null;
+  completedCount: number | null;
+  pendingCount: number | null;
 }
 
 // ─── Constants ────────────────────────────────────────────────────────────────
+
+/**
+ * Videos del perfil permitidos por grupo. Igual para todos: los videos
+ * dejaron de ser beneficio de Plus (sql/805). Hay tope —y no ilimitado—
+ * porque cada video se paga en almacenamiento para siempre y cada uno pasa
+ * por la revisión del admin. Debe coincidir con `guard_group_videos_limit`.
+ */
+const MAX_VIDEOS_PERFIL = 5;
 
 const EVENT_EMOJI: Record<string, string> = {
   fiesta_privada: '🎉', boda: '💍', cumpleanos: '🎂',
@@ -188,10 +192,10 @@ export default function GroupDashboardScreen({ navigation }: any) {
   const { dispatches: expressDispatches, hasDismissed: expressHasDismissed, reviveAll: expressReviveAll } = useExpress();
   useBackgroundLocation(); // GPS en vivo — actualiza group_locations en background
   const [group, setGroup]               = useState<Group | null>(null);
+  const pkgCurrency = packageCurrency(group?.country) ?? 'MXN';
+  const packagePricing = usePricingConfig(pkgCurrency);
   const [stats, setStats] = useState<FinancialStats>({
-    netEarnings: 0,
-    monthNetEarnings: 0, pendingCount: 0, completedCount: 0,
-    cancellationCount: 0, totalCount: 0,
+    amounts: null, completedCount: null, pendingCount: null,
   });
   const [_message, setMessage] = useState('');
 
@@ -202,6 +206,25 @@ export default function GroupDashboardScreen({ navigation }: any) {
   const [creating, setCreating]   = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [editVisible, setEditVisible] = useState(false);
+  // Paquetes opcionales de servicio: hasta 3
+  // paquetes programados + 1 exclusivo para Express, cada uno declara si
+  // incluye bebidas/alcohol o es "solo servicio" (el cliente pone las
+  // bebidas). Tabla nueva service_packages (sql/674), un slot fijo por
+  // tarjeta para poder hacer upsert sin dejar huecos si el proveedor solo
+  // maneja 1 o 2 paquetes.
+  // Pedido 2026-12-23: los paquetes que quiera, no tres. El slot deja de ser
+  // una lista cerrada — la base acepta package_1..package_99 y 'express'
+  // (sql/794) — y las tarjetas salen de lo que haya en este estado.
+  type PackageSlot = string;
+  type PackageForm = { hours?: string; active?: boolean; gallery_photo_id?: string | null; name: string; includes_text: string; price: string; includes_alcohol: boolean };
+  const emptyPackage = (): PackageForm => ({ name: '', includes_text: '', price: '', includes_alcohol: true });
+  const [servicePackages, setServicePackages] = useState<Record<PackageSlot, PackageForm>>({
+    package_1: emptyPackage(), package_2: emptyPackage(), package_3: emptyPackage(), express: emptyPackage(),
+  });
+  const [savingPackages, setSavingPackages] = useState(false);
+  const canChoosePackagePhoto = usePackageGallery(editVisible);
+  const [expandedPackage, setExpandedPackage] = useState<PackageSlot | null>(null);
+  const [packageErrors, setPackageErrors] = useState<Record<string, string>>({});
   const [editForm, setEditForm] = useState({
     name: '', description: '', genre: '', state: '',
     has_sound: false,      sound_capacity_max: '',
@@ -210,9 +233,6 @@ export default function GroupDashboardScreen({ navigation }: any) {
     has_led_screen: false, led_sizes_available: [] as string[],
     power_amps: '', needs_parking: false, setup_minutes: '', includes_text: '',
     category_details: {} as Record<string, any>,
-    // Catálogo comercial (sql/720 + sql/722). Se guarda por RPC aparte, no en el
-    // UPDATE directo, porque esa RPC es la que valida y la que también usa Admin.
-    price_from: '', min_hours: '', included_hours: '', extra_hour_price: '', capacity_max: '',
   });
   // 2026-09-05 — valores que otros proveedores de la MISMA categoría ya
   // usaron en sus propios perfiles (sql/624 get_category_field_values,
@@ -237,7 +257,6 @@ export default function GroupDashboardScreen({ navigation }: any) {
   }, [editVisible, editForm.genre]);
   const [editSaving, setEditSaving] = useState(false);
   const [photoLoading, setPhotoLoading] = useState(false);
-  const [videoLoading, setVideoLoading] = useState(false);
   const [multiVideoLoading, setMultiVideoLoading] = useState(false);
   const [myVideos, setMyVideos] = useState<any[]>([]);
   const [myEventPosts, setMyEventPosts] = useState<any[]>([]);
@@ -245,7 +264,6 @@ export default function GroupDashboardScreen({ navigation }: any) {
   const [newPhotoCaption, setNewPhotoCaption] = useState('');
   // Fotos ya elegidas pero AÚN sin publicar — vista previa (2026-09-05)
   const [pendingEventPhotos, setPendingEventPhotos] = useState<ImagePickerAsset[] | null>(null);
-  const [videoSuccessMsg, setVideoSuccessMsg] = useState(false);
   const [unreadNotifications, setUnreadNotifications] = useState(0);
   const [ownerArtist, setOwnerArtist] = useState<any | null>(null);
   const [members, setMembers] = useState<any[]>([]);
@@ -307,7 +325,11 @@ export default function GroupDashboardScreen({ navigation }: any) {
   const [openExpressCount,   setOpenExpressCount]   = useState(0);
 
   const groupIdRef  = useRef<string | null>(null);
-  const appStateRef = useRef(AppState.currentState);
+  // AppState.currentState arranca en null si el modulo nativo no esta
+  // disponible (RN 0.88). 'active' es el valor correcto por defecto: la
+  // pantalla acaba de montarse, asi que esta en primer plano, y con el el
+  // primer evento no dispara el refresco de "regreso" que no corresponde.
+  const appStateRef = useRef(AppState.currentState ?? 'active');
 
   useEffect(() => { fetchData(); fetchMessage(); fetchWallet(); }, []);
 
@@ -695,13 +717,13 @@ export default function GroupDashboardScreen({ navigation }: any) {
       fetchStripeInfo(grp.id);
 
       // 🎬 Mis videos del perfil (carrusel, sql/492)
-      supabase.from('group_videos').select('id, url, status, created_at')
+      supabase.from('group_videos').select('id, url, status, created_at, pinned_at')
         .eq('group_id', grp.id).order('created_at', { ascending: true })
         .then(({ data: vids }) => setMyVideos(vids ?? []));
 
       // 📸 Publicaciones de eventos del perfil (sql/561, varias fotos por post)
       supabase.from('group_event_posts')
-        .select('id, caption, status, review_note, created_at, photos:group_event_photos(id, url, position)')
+        .select('id, caption, status, review_note, created_at, pinned_at, photos:group_event_photos(id, url, position)')
         .eq('group_id', grp.id).order('created_at', { ascending: false })
         .then(({ data: posts }) => setMyEventPosts(posts ?? []));
 
@@ -721,39 +743,12 @@ export default function GroupDashboardScreen({ navigation }: any) {
       setPendingQuotes(quotesData ?? []);
       setPendingQuotesCount((quotesData ?? []).length);
 
-      const now   = new Date();
-      const monthStart = new Date(now.getFullYear(), now.getMonth(), 1).toISOString();
-
-      // Todas las reservas para stats — 🔒 solo group_earnings: el grupo no
-      // recibe total_price ni comisiones de plataforma
-      const allRes = await supabase
-        .from('reservations')
-        .select('group_earnings, status, created_at')
-        .eq('group_id', grp.id);
-
-      if (allRes.data) {
-        const all = allRes.data as any[];
-
-        // ── Solo contar reservas completed o paid ──────────────────────────────
-        const paid = all.filter(r => r.status === 'completed' || r.status === 'paid');
-
-        const netEarnings    = paid.reduce((s, r) => s + (r.group_earnings ?? 0), 0);
-
-        const monthNetEarnings = paid
-          .filter(r => r.created_at >= monthStart)
-          .reduce((s, r) => s + (r.group_earnings ?? 0), 0);
-
-        const pendingCount       = all.filter(r => r.status === 'pending').length;
-        const completedCount     = paid.length;
-        const cancellationCount  = all.filter(r => r.status === 'cancelled').length;
-        const totalCount         = all.filter(r => r.status !== 'pending').length;
-
-        setStats({
-          netEarnings,
-          monthNetEarnings, pendingCount, completedCount,
-          cancellationCount, totalCount,
-        });
-      }
+      const bookings = await loadGroupBookings(grp.id).catch(() => null);
+      setStats({
+        amounts: bookings ? groupRevenue(bookings, new Date()) : null,
+        completedCount: bookings?.filter(r => r.status === 'completed').length ?? null,
+        pendingCount: bookings?.filter(r => r.status === 'pending').length ?? null,
+      });
 
       // ── Perfil artístico del dueño ───────────────────────────────────────────
       const { data: artistData } = await supabase
@@ -915,8 +910,31 @@ export default function GroupDashboardScreen({ navigation }: any) {
 
   // ── Edit ────────────────────────────────────────────────────────────────────
 
-  const openEdit = () => {
+  const openEdit = async () => {
     if (!group) return;
+    if (offersPackages(group.genre, group.country)) {
+      const { data: pkgs, error: packagesError } = await supabase
+        .from('service_packages')
+        .select('*')
+        .eq('group_id', group.id);
+      if (packagesError) { Alert.alert('No se pudieron cargar los paquetes. Intenta de nuevo.'); return; }
+      const next: Record<PackageSlot, PackageForm> = {
+        package_1: emptyPackage(), package_2: emptyPackage(), package_3: emptyPackage(), express: emptyPackage(),
+      };
+      (pkgs ?? []).forEach(p => {
+        const slot = p.slot as PackageSlot;
+        // Antes solo entraban los 3 slots conocidos; ahora entra el que sea,
+        // para que un cuarto o quinto paquete no desaparezca al abrir el perfil.
+        next[slot] = {
+          name: p.name ?? '',
+          ...readPackageTime(p.includes_text),
+          price: p.price != null ? String(p.price) : '',
+          includes_alcohol: p.includes_alcohol ?? true, active: p.is_active, gallery_photo_id: p.gallery_photo_id,
+        };
+      });
+      setServicePackages(next);
+      setPackageErrors({});
+    }
     setEditForm({
       name:                  group.name ?? '',
       description:           group.description ?? '',
@@ -935,11 +953,6 @@ export default function GroupDashboardScreen({ navigation }: any) {
       setup_minutes:         String(group.setup_minutes ?? ''),
       includes_text:         group.includes_text ?? '',
       category_details:      group.category_details ?? {},
-      price_from:            group.price_from       != null ? String(group.price_from)       : '',
-      min_hours:             group.min_hours        != null ? String(group.min_hours)        : '',
-      included_hours:        group.included_hours   != null ? String(group.included_hours)   : '',
-      extra_hour_price:      group.extra_hour_price != null ? String(group.extra_hour_price) : '',
-      capacity_max:          group.capacity_max     != null ? String(group.capacity_max)     : '',
     });
     setEditVisible(true);
   };
@@ -964,9 +977,6 @@ export default function GroupDashboardScreen({ navigation }: any) {
       const v = validatePublicText(editForm.category_details[field.key]);
       if (!v.valid) { Alert.alert('Texto no permitido', v.error); return; }
     }
-
-    const catalogInvalido = validateCatalog(catalogValues);
-    if (catalogInvalido) { Alert.alert('Revisa tu servicio', catalogInvalido); return; }
 
     // País se deriva del estado automáticamente; conservar country existente como fallback
     const country = stateToCountry(state) || group.country || 'México';
@@ -1006,27 +1016,66 @@ export default function GroupDashboardScreen({ navigation }: any) {
     if (!ue) {
       await supabase.rpc('update_my_location', { p_state: state, p_country: country });
     }
-    // El catálogo comercial va por su propia RPC (sql/720): valida, avisa y es
-    // la MISMA que usa Admin, así proveedor y Admin escriben la misma fuente.
-    let catalogErr: string | null = null;
-    if (!ue && catalogFields.length > 0) {
-      const { data: cat, error: ce } = await supabase.rpc('set_group_commercial_catalog', {
-        p_group_id:         group.id,
-        p_min_hours:        catalogValues.min_hours,
-        p_included_hours:   catalogValues.included_hours,
-        p_extra_hour_price: catalogValues.extra_hour_price,
-        p_capacity_max:     catalogValues.capacity_max,
-        p_price_from:       catalogValues.price_from,
-      });
-      if (ce || !cat?.ok) catalogErr = ce?.message ?? catalogErrorMessage(cat?.error);
-    }
-
     setEditSaving(false);
     if (ue) { Alert.alert('Error', 'No se pudieron guardar los cambios.'); return; }
-    setGroup(p => p ? { ...p, ...updatePayload, ...catalogValues, state, country } : p);
+    setGroup(p => p ? { ...p, ...updatePayload, state, country } : p);
     setEditVisible(false);
-    // El resto del perfil sí se guardó: se avisa sin perder los otros cambios.
-    if (catalogErr) Alert.alert('Tu servicio no se guardó', catalogErr);
+  };
+
+  const savePackages = async () => {
+    if (!group) return;
+    const slots = (Object.keys(servicePackages) as PackageSlot[]).filter(slot => slot !== 'express' || splitGenres(group?.genre).includes('Barra de mixología'));
+    const errors: Record<string, string> = {};
+    for (const slot of slots) {
+      const pkg = servicePackages[slot];
+      const problem = packageError(pkg);
+      if (problem && slot !== 'express') errors[slot + '_name'] = problem;
+      if (slot !== 'express' && pkg.name.trim() && !pkg.price && !splitGenres(group?.genre).includes('Barra de mixología')) errors[slot + '_name'] = 'Agrega el precio neto.';
+      if (pkg.name.trim() && slots.some(other => other !== slot && other !== 'express' && slot !== 'express' &&
+        servicePackages[other].name.trim().toLowerCase() === pkg.name.trim().toLowerCase())) errors[slot + '_name'] = 'Usa un nombre distinto para cada paquete.';
+      const nameVal = validatePublicText(pkg.name);
+      if (pkg.name.trim() && !nameVal.valid) errors[`${slot}_name`] = nameVal.error!;
+      const inclVal = validatePublicText(pkg.includes_text);
+      if (pkg.includes_text.trim() && !inclVal.valid) errors[`${slot}_includes`] = inclVal.error!;
+    }
+    setPackageErrors(errors);
+    if (Object.keys(errors).length) setExpandedPackage(slots.find(key => errors[key + '_name'] || errors[key + '_includes']) ?? null);
+    if (Object.keys(errors).length > 0) {
+      Alert.alert('Revisa tus paquetes', Object.values(errors)[0]);
+      return;
+    }
+
+    // Solo se guardan (upsert) los slots con al menos nombre o precio — un
+    // proveedor que no maneja los 3 paquetes simplemente deja el resto vacío.
+    const rows = slots
+      .filter(slot => servicePackages[slot].name.trim() || servicePackages[slot].price.trim())
+      .map(slot => {
+        const pkg = servicePackages[slot];
+        const price = pkg.price.trim() ? parseFloat(pkg.price) : null;
+        return {
+          group_id: group.id,
+          slot,
+          name: pkg.name.trim() || null,
+          includes_text: packageDescription(pkg) || null,
+          price,
+          includes_alcohol: pkg.includes_alcohol,
+          is_active: pkg.active !== false,
+          ...(pkg.gallery_photo_id !== undefined ? { gallery_photo_id: pkg.gallery_photo_id } : {}),
+        };
+      });
+
+    if (rows.length === 0) {
+      Alert.alert('Nada que guardar', 'Escribe al menos el nombre o el precio de un paquete.');
+      return;
+    }
+
+    setSavingPackages(true);
+    const { error } = await supabase
+      .from('service_packages')
+      .upsert(rows, { onConflict: 'group_id,slot' });
+    setSavingPackages(false);
+    if (error) { Alert.alert('Error', 'No se pudieron guardar los paquetes.'); return; }
+    Alert.alert('Listo', 'Tus paquetes se guardaron correctamente.');
   };
 
   // ── Photo ────────────────────────────────────────────────────────────────────
@@ -1045,40 +1094,27 @@ export default function GroupDashboardScreen({ navigation }: any) {
     }
   };
 
-  const handleVideo = async () => {
-    const gid = groupIdRef.current;
-    if (!gid) return;
-    // 🎵 Declaración de derechos ANTES de subir (protege a la plataforma:
-    // la responsabilidad del contenido es de quien lo sube — Términos §6)
-    const accepted = await new Promise<boolean>(resolve => {
-      Alert.alert(
-        '🎵 Antes de subir tu video',
-        'Al subir declaras BAJO TU RESPONSABILIDAD que:\n\n' +
-        '• Es TU GRUPO tocando (interpretación propia, en vivo).\n' +
-        '• Si es un cover, reconoces al autor original de la canción.\n' +
-        '• NO es música grabada de otros artistas (pistas o canciones ajenas están prohibidas).\n' +
-        '• Cualquier reclamo de derechos de autor es responsabilidad tuya; Daricefy puede retirar el contenido si hay un reclamo.\n\n' +
-        'Detalles en Perfil → Términos y condiciones.',
-        [
-          { text: 'Cancelar', style: 'cancel', onPress: () => resolve(false) },
-          { text: 'Acepto, subir video', onPress: () => resolve(true) },
-        ],
-      );
-    });
-    if (!accepted) return;
-    try {
-      setVideoLoading(true);
-      const url = await pickAndUploadGroupVideo(gid);
-      if (url) {
-        setGroup(p => p ? { ...p, promo_video: url, video_status: 'pending' } : p);
-        setVideoSuccessMsg(true);
-        setTimeout(() => setVideoSuccessMsg(false), 4000);
-      }
-    } catch (e: any) {
-      Alert.alert('Error al subir video', e.message ?? 'No se pudo subir el video.');
-    } finally {
-      setVideoLoading(false);
+  // handleVideo (subir "Video promocional") se eliminó con sql/807: ya no
+  // hay dónde llamarlo. Los videos se suben en "Mis videos del perfil".
+
+  /**
+   * 📌 Anclar o desanclar una pieza del muro (sql/806). Máximo 3 entre videos
+   * y publicaciones, y el tope lo cuenta el servidor: aquí no se adivina.
+   *
+   * Va por RPC y no por UPDATE directo porque el dueño NO tiene permiso de
+   * UPDATE en esas tablas — y dárselo le dejaría marcar sus propios videos
+   * como aprobados, saltándose la revisión del admin.
+   */
+  const anclarEnMuro = async (kind: 'video' | 'post', id: string) => {
+    const { data, error } = await supabase.rpc('toggle_wall_pin', { p_kind: kind, p_id: id });
+    const res = data as any;
+    if (error || !res?.ok) {
+      Alert.alert('📌 Anclar', res?.error ?? error?.message ?? 'No se pudo. Intenta de nuevo.');
+      return;
     }
+    const sello = res.pinned ? new Date().toISOString() : null;
+    if (kind === 'video') setMyVideos(prev => prev.map(v => v.id === id ? { ...v, pinned_at: sello } : v));
+    else setMyEventPosts(prev => prev.map(x => x.id === id ? { ...x, pinned_at: sello } : x));
   };
 
   const firstName = authProfile?.full_name?.split(' ')[0] ?? 'Músico';
@@ -1153,7 +1189,7 @@ export default function GroupDashboardScreen({ navigation }: any) {
             />
             <TextInput
               style={[s.input, { width: '100%' }]}
-              placeholder="Género musical (Norteño, Pop, Rock...)"
+              placeholder='Género musical (2 estilos: "Norteño/Sierreño")'
               placeholderTextColor={COLORS.muted}
               value={createForm.genre}
               onChangeText={v => setCreateForm(f => ({ ...f, genre: v }))}
@@ -1206,17 +1242,49 @@ export default function GroupDashboardScreen({ navigation }: any) {
   const editCategoryKey       = categoryKeyForGenre(editForm.genre);
   const showEquipmentSection  = editCategoryKey != null && EQUIPMENT_CATEGORIES.has(editCategoryKey);
   const showSoundOnlySection  = editCategoryKey != null && SOUND_ONLY_CATEGORIES.has(editCategoryKey);
-  const editCategoryFields    = editCategoryKey != null ? (CATEGORY_DETAIL_FIELDS[editCategoryKey] ?? null) : null;
-  // Catálogo comercial: solo los campos que su categoría usa de verdad.
-  const catalogFields  = catalogFieldsFor(editCategoryKey);
-  const catalogValues  = {
-    price_from:       catalogFields.includes('price_from')       ? parseCatalogInput('price_from', editForm.price_from)             : null,
-    min_hours:        catalogFields.includes('min_hours')        ? parseCatalogInput('min_hours', editForm.min_hours)               : null,
-    included_hours:   catalogFields.includes('included_hours')   ? parseCatalogInput('included_hours', editForm.included_hours)     : null,
-    extra_hour_price: catalogFields.includes('extra_hour_price') ? parseCatalogInput('extra_hour_price', editForm.extra_hour_price) : null,
-    capacity_max:     catalogFields.includes('capacity_max')     ? parseCatalogInput('capacity_max', editForm.capacity_max)         : null,
+  // Descansos: NO es el mismo conjunto que el equipo. `luzSonido` sí tiene
+  // tarima y pantallas, pero un equipo de sonido no descansa por tandas; y
+  // comediante/MC trabajan corrido (NON_MUSICIAN_GENRES, sql/622). Por eso va
+  // con BREAK_CAPABLE_CATEGORIES y no con EQUIPMENT_CATEGORIES.
+  const showBreakSection      = editCategoryKey != null && BREAK_CAPABLE_CATEGORIES.has(editCategoryKey);
+  // Se filtran las preguntas que son PARA EL CLIENTE (askProvider:false): al
+  // proveedor no se le pregunta por las alergias de los invitados ni por qué
+  // cobertura "necesita" (reportado 2026-12-22 con el perfil de la taquería).
+  // Si al quitarlas no queda ninguna, la sección completa desaparece.
+  const editCategoryFieldsAll = editCategoryKey != null ? (CATEGORY_DETAIL_FIELDS[editCategoryKey] ?? null) : null;
+  const editCategoryFields    = editCategoryFieldsAll
+    ? editCategoryFieldsAll.filter(f => f.askProvider !== false)
+    : null;
+  // Estas dos SÍ se leen del género GUARDADO (group.genre), no del borrador del
+  // modal: mandan sobre el tablero completo, no sobre una sección del formulario
+  // que se está editando (pedido 2026-12-22).
+  const muestraFormacion      = hasLineup(group?.genre);
+  const aplicaExpress         = expressApplies(group?.genre, group?.express_enabled);
+  // Mismo criterio que la sección "Mis paquetes": quien cobra por paquete no
+  // tiene un "precio base" que describir — cada paquete trae el suyo.
+  const ofrecePaquetes        = offersPackages(group?.genre, group?.country)
+                                && offersPackages(editForm.genre, group?.country);
+  // Las tarjetas salen del estado, ordenadas por su numero, y 'express' al
+  // final. Asi un cuarto o quinto paquete aparece solo (pedido 2026-12-23).
+  const numeroDeSlot = (slot: string) =>
+    slot === 'express' ? 999 : parseInt(slot.replace('package_', ''), 10) || 0;
+  const listaDePaquetes = Object.keys(servicePackages)
+    .sort((a1, b1) => numeroDeSlot(a1) - numeroDeSlot(b1))
+    .map(slot => ({
+      slot,
+      title: slot === 'express' ? '⚡ Paquete Express' : 'Paquete ' + numeroDeSlot(slot),
+    }));
+  const agregarPaquete = () => {
+    const usados = Object.keys(servicePackages).map(numeroDeSlot).filter(n => n < 999);
+    const siguiente = Math.max(0, ...usados) + 1;
+    if (siguiente > 99) {
+      Alert.alert('Son muchos', 'Llegaste al limite de 99 paquetes.');
+      return;
+    }
+    const slot = 'package_' + siguiente;
+    setServicePackages(prev => ({ ...prev, [slot]: emptyPackage() }));
+    setExpandedPackage(slot);
   };
-  const catalogAviso   = catalogWarning(catalogValues);
 
   return (
     <View style={s.container}>
@@ -1233,7 +1301,7 @@ export default function GroupDashboardScreen({ navigation }: any) {
               <Image source={{ uri: group.profile_image }} style={s.heroImage} resizeMode="cover" />
             ) : (
               <View style={[s.heroImage, s.heroImagePlaceholder]}>
-                <Text style={{ fontSize: 72 }}>🎸</Text>
+                <Text style={{ fontSize: 72 }}>{categoryEmoji(group?.genre)}</Text>
               </View>
             )}
 
@@ -1269,7 +1337,7 @@ export default function GroupDashboardScreen({ navigation }: any) {
             {/* Barra de botones en la parte superior */}
             <View style={s.heroTopBar}>
               <View style={{ flexDirection: 'row', gap: 8 }}>
-                <Pressable style={s.heroIconBtn} onPress={() => navigation.navigate('GroupStats')}>
+                <Pressable accessibilityLabel="Estadísticas del grupo" style={s.heroIconBtn} onPress={() => navigation.navigate('GroupStats')}>
                   <TrendingUp size={17} color={COLORS.text} />
                 </Pressable>
                 {/* 2026-09-18 — petición real: "que cada grupo pueda
@@ -1304,12 +1372,12 @@ export default function GroupDashboardScreen({ navigation }: any) {
               <View style={s.moneyDivider} />
               <View style={s.moneyItem}>
                 <Text style={s.moneyLabel}>Este mes</Text>
-                <Text style={[s.moneyValue, { color: COLORS.green }]}>${fmt(stats.monthNetEarnings)} MXN</Text>
+                <Text style={[s.moneyValue, { color: COLORS.green }]}>{stats.amounts && !stats.amounts.omitted && stats.amounts.currencies.length ? stats.amounts.currencies.map(item => groupMoney(item.current, item.code)).join('\n') : '—'}</Text>
               </View>
               <View style={s.moneyDivider} />
               <View style={s.moneyItem}>
-                <Text style={s.moneyLabel}>Total ganado</Text>
-                <Text style={s.moneyValue}>${fmt(stats.netEarnings)} MXN</Text>
+                <Text style={s.moneyLabel}>Pago completo</Text>
+                <Text style={s.moneyValue}>{stats.amounts && !stats.amounts.omitted && stats.amounts.currencies.length ? stats.amounts.currencies.map(item => groupMoney(item.amount, item.code)).join('\n') : '—'}</Text>
               </View>
             </View>
 
@@ -1319,27 +1387,47 @@ export default function GroupDashboardScreen({ navigation }: any) {
               <Text style={s.perfBtnSub}>Calificación, eventos, ganancias, tendencia y comentarios →</Text>
             </Pressable>
 
-            {/* Fila de disponibilidad + calendario */}
+            {/* Fila de disponibilidad + calendario.
+                Pedido 2026-12-22, tras preguntarse para qué servía: esta
+                palanca SOLO hace dos cosas — cortar los repartos Express y
+                sacarte de las sugerencias de "Arma mi fiesta". NO te saca del
+                Explorador ni impide que el cliente te cotice directo (las
+                funciones del buscador devuelven la disponibilidad para pintar
+                la etiqueta, no filtran por ella). Así que a quien no tiene
+                Express le prometía una "pausa" que no existe: se le quita y se
+                queda con el calendario, que sí es exacto — tachar el día lo
+                saca de las sugerencias DE ESE DÍA y bloquea cotizaciones para
+                esa fecha. El calendario se queda para todos. */}
             <View style={s.controlRow}>
-              <View style={[s.controlToggle, groupAvailability === 'available' && s.controlToggleActive]}>
-                <View style={{ flex: 1 }}>
-                  <Text style={[s.controlToggleTitle, groupAvailability === 'available' && { color: COLORS.green }]}>
-                    {availabilityLoading ? 'Actualizando...' : groupAvailability === 'available' ? 'Express ON' : 'Express OFF'}
-                  </Text>
-                  <Text style={s.controlToggleSub}>
-                    {groupAvailability === 'available' ? 'Recibes solicitudes' : 'Toca para activar'}
-                  </Text>
+              {/* Se muestra tambien cuando NO esta en 'available' aunque no
+                  tenga Express: esa bandera lo saca de las sugerencias de
+                  fiesta, y si se le esconde el interruptor estando apagado se
+                  queda fuera sin forma de volver. Es la salida de emergencia. */}
+              {(aplicaExpress || groupAvailability !== 'available') && (
+                <View style={[s.controlToggle, groupAvailability === 'available' && s.controlToggleActive]}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={[s.controlToggleTitle, groupAvailability === 'available' && { color: COLORS.green }]}>
+                      {availabilityLoading ? 'Actualizando...'
+                        : aplicaExpress ? (groupAvailability === 'available' ? 'Express ON' : 'Express OFF')
+                        : 'Tu perfil está en pausa'}
+                    </Text>
+                    <Text style={s.controlToggleSub}>
+                      {groupAvailability === 'available' ? 'Recibes solicitudes de última hora'
+                        : aplicaExpress ? 'Toca para activar'
+                        : 'Actívalo para volver a salir en Arma mi fiesta'}
+                    </Text>
+                  </View>
+                  <Switch
+                    value={groupAvailability === 'available'}
+                    onValueChange={toggleAvailability}
+                    disabled={availabilityLoading}
+                    trackColor={{ false: COLORS.border, true: COLORS.green }}
+                    thumbColor="#fff"
+                  />
                 </View>
-                <Switch
-                  value={groupAvailability === 'available'}
-                  onValueChange={toggleAvailability}
-                  disabled={availabilityLoading}
-                  trackColor={{ false: COLORS.border, true: COLORS.green }}
-                  thumbColor="#fff"
-                />
-              </View>
+              )}
 
-              <Pressable style={s.controlCalBtn} onPress={() => navigation.navigate('GroupCalendar')}>
+              <Pressable style={[s.controlCalBtn, !aplicaExpress && { flex: 1 }]} onPress={() => navigation.navigate('GroupCalendar')}>
                 <CalendarDays size={17} color={COLORS.text} />
                 <Text style={s.controlCalText}>Mi Disponibilidad</Text>
               </Pressable>
@@ -1349,7 +1437,8 @@ export default function GroupDashboardScreen({ navigation }: any) {
             {(() => {
               const demandLevel = cityDemand?.demand_level as string | undefined;
               const isHigh = demandLevel === 'high' || demandLevel === 'very_high';
-              if (!isHigh || groupAvailability === 'available') return null;
+              // Sin Express no hay nada que activar: el empujón mentiría.
+              if (!aplicaExpress || !isHigh || groupAvailability === 'available') return null;
               return (
                 <Pressable style={s.demandNudge} onPress={toggleAvailability}>
                   <Text style={s.demandNudgeTx}>
@@ -1408,7 +1497,12 @@ export default function GroupDashboardScreen({ navigation }: any) {
 
           {/* ══ BLOQUE 3: RENDIMIENTO Y MERCADO ══════════════════════ */}
           <View style={s.sectionBlock}>
-            <Text style={s.sectionTitle}>Rendimiento</Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', flexWrap: 'wrap', justifyContent: 'space-between' }}>
+              <Text style={s.sectionTitle}>Rendimiento</Text>
+              <Pressable accessibilityRole="button" style={{ minHeight: 44, justifyContent: 'center' }} onPress={() => navigation.navigate('GroupStats')}>
+                <Text style={{ color: COLORS.green, fontFamily: FONTS.bodySemiBold }}>Ver estadísticas ›</Text>
+              </Pressable>
+            </View>
 
             {/* Ranking card */}
             {rankingPos?.ok && (
@@ -1437,11 +1531,11 @@ export default function GroupDashboardScreen({ navigation }: any) {
             {/* Stats row */}
             <View style={s.statsRow}>
               <View style={s.statPill}>
-                <Text style={s.statPillNum}>{stats.completedCount}</Text>
+                <Text style={s.statPillNum}>{stats.completedCount ?? '—'}</Text>
                 <Text style={s.statPillLabel}>Completados</Text>
               </View>
               <View style={s.statPill}>
-                <Text style={s.statPillNum}>{stats.pendingCount}</Text>
+                <Text style={s.statPillNum}>{stats.pendingCount ?? '—'}</Text>
                 <Text style={s.statPillLabel}>Pendientes</Text>
               </View>
             </View>
@@ -1454,8 +1548,15 @@ export default function GroupDashboardScreen({ navigation }: any) {
           <View style={s.sectionBlock}>
             <Text style={s.sectionTitle}>Operaciones</Text>
 
-            {/* Team card: lineup + clientes frecuentes */}
+            {/* Team card: lineup + clientes frecuentes.
+                Pedido 2026-12-22: la FORMACIÓN solo la ve quien tiene
+                integrantes de verdad (bandas). Una taquería tiene empleados,
+                no integrantes: ni reparte la taquiza entre los taqueros desde
+                la app ni invita a nadie como miembro. Los clientes frecuentes
+                sí los conserva todo el mundo, por eso van aparte. */}
+            {(muestraFormacion || loyalClients.length > 0) && (
             <View style={s.teamCard}>
+              {muestraFormacion && (<>
               <View style={s.teamCardHead}>
                 <Text style={[s.teamCardTitle, { marginBottom: 0, flex: 1 }]}>🎸 Formación</Text>
                 {/* 💬 Chat grupal: dueño + integrantes fijos (fotos/videos/números OK) */}
@@ -1545,10 +1646,11 @@ export default function GroupDashboardScreen({ navigation }: any) {
                   </View>
                 )}
               </Pressable>
+              </>)}
 
               {loyalClients.length > 0 && (
                 <>
-                  <View style={s.teamDivider} />
+                  {muestraFormacion && <View style={s.teamDivider} />}
                   <Text style={s.teamCardTitle}>❤️ Clientes frecuentes</Text>
                   <ScrollView horizontal showsHorizontalScrollIndicator={false}>
                     {loyalClients.map((c: any, i: number) => (
@@ -1567,6 +1669,7 @@ export default function GroupDashboardScreen({ navigation }: any) {
                 </>
               )}
             </View>
+            )}
           </View>
 
           <View style={{ height: 40 }} />
@@ -1601,7 +1704,7 @@ export default function GroupDashboardScreen({ navigation }: any) {
                   <Image source={{ uri: group.profile_image }} style={s.editPhotoPreview} resizeMode="cover" />
                 ) : (
                   <View style={[s.editPhotoPreview, s.editPhotoPlaceholder]}>
-                    <Text style={{ fontSize: 32 }}>🎸</Text>
+                    <Text style={{ fontSize: 32 }}>{categoryEmoji(editForm.genre || group?.genre)}</Text>
                   </View>
                 )}
                 <View style={s.editPhotoBadge}>
@@ -1624,79 +1727,34 @@ export default function GroupDashboardScreen({ navigation }: any) {
                 placeholderTextColor={COLORS.muted} autoCapitalize="words" maxLength={60} />
 
 
-              <Text style={s.label}>Género musical</Text>
+              <Text style={s.label}>Género musical <Text style={{ fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted }}>(si tocas 2 estilos, sepáralos con "/", ej. "Norteño/Sierreño")</Text></Text>
               <TextInput style={s.input} value={editForm.genre}
                 onChangeText={v => setEditForm(f => ({ ...f, genre: v }))}
-                placeholder="Norteño, Pop, Rock, Banda..."
+                placeholder="Norteño"
                 placeholderTextColor={COLORS.muted} autoCapitalize="words" maxLength={60} />
 
-              {/* ── Video promocional ─────────────────────────────────────────── */}
-              <Text style={s.label}>Video promocional</Text>
+              {/* ── "Video promocional" se quitó de aquí (sql/807) ───────────
+                    Era un SEGUNDO sistema de videos, aparte de group_videos:
+                    lo que se subía aquí nunca salía en "Mis videos del
+                    perfil" ni se podía anclar. El grupo "Daniel Rivera" tenía
+                    su único video atrapado en este campo y creía haberlo
+                    perdido. Los que ya existían se copiaron a la tabla buena;
+                    ahora todo se sube desde "Mis videos del perfil", más
+                    abajo en esta misma pantalla. */}
 
-              {group?.promo_video ? (
-                <View style={s.videoPreviewBox}>
-                  <VideoPlayer
-                    uri={group.promo_video}
-                    style={s.videoPreview}
-                    contentFit="contain"
-                    nativeControls
-                  />
-                  <Pressable
-                    style={[s.videoBtnOutline, videoLoading && { opacity: 0.5 }]}
-                    onPress={handleVideo}
-                    disabled={videoLoading}
-                  >
-                    {videoLoading
-                      ? <ActivityIndicator size="small" color={COLORS.green} />
-                      : <Film size={15} color={COLORS.green} />}
-                    <Text style={s.videoBtnOutlineText}>
-                      {videoLoading ? 'Subiendo...' : 'Cambiar video'}
-                    </Text>
-                  </Pressable>
-                </View>
-              ) : (
-                <Pressable
-                  style={[s.videoBtnSolid, videoLoading && { opacity: 0.5 }]}
-                  onPress={handleVideo}
-                  disabled={videoLoading}
-                >
-                  {videoLoading
-                    ? <ActivityIndicator size="small" color={COLORS.bg} />
-                    : <Film size={17} color={COLORS.bg} />}
-                  <Text style={s.videoBtnSolidText}>
-                    {videoLoading ? 'Subiendo video...' : 'Subir video promocional'}
-                  </Text>
-                </Pressable>
-              )}
-              {videoSuccessMsg && (
-                <View style={s.videoSuccessBanner}>
-                  <Text style={s.videoSuccessText}>✅ ¡Listo! Video guardado y enviado a revisión. No necesitas presionar "Guardar perfil".</Text>
-                </View>
-              )}
-              {!videoSuccessMsg && group?.video_status === 'pending' && (
-                <View style={[s.mediaStatusBadge, { position: 'relative', marginBottom: 6, marginTop: -4 }]}>
-                  <Text style={s.mediaStatusText}>🎬 Video en revisión por el equipo</Text>
-                </View>
-              )}
-              {group?.video_status === 'rejected' && (
-                <View style={[s.mediaStatusBadge, { position: 'relative', marginBottom: 6, marginTop: -4, backgroundColor: 'rgba(255,82,82,0.85)' }]}>
-                  <Text style={s.mediaStatusText}>❌ Video rechazado · {group.video_reject_reason ?? 'Sube un nuevo video'}</Text>
-                </View>
-              )}
-              <Text style={s.videoHint}>MP4, MOV o WebM · máx. 50 MB{'\n'}⚠️ Sin redes sociales, teléfonos ni logos externos</Text>
-
-              {/* ── 🎬 MIS VIDEOS DEL PERFIL (carrusel del cliente) ──────────
-                    1 video gratis; con Plus vigente 2 más (3 en total).
-                    Cada uno pasa por revisión del admin (sql/492-494). */}
+              {/* ── 🎬 MIS VIDEOS DEL PERFIL ─────────────────────────────────
+                    Hasta 5, GRATIS para todos: los videos dejaron de ser un
+                    beneficio de Plus (sql/805, 2026-12-26). Antes era 1 gratis
+                    y 3 con Plus, y los 18 grupos activos tenían exactamente 1
+                    — el tope frenaba a todos y dejaba los perfiles flacos.
+                    Cada video sigue pasando por revisión del admin. */}
               <Text style={s.equipSectionTitle}>
-                🎬 Mis videos del perfil · {myVideos.filter(v => v.status !== 'rejected').length}/{plusOn ? 3 : 1}
+                🎬 Mis videos del perfil · {myVideos.filter(v => v.status !== 'rejected').length}/{MAX_VIDEOS_PERFIL}
               </Text>
-              {plusOn && (group as any)?.plus_expires_at && (
-                <Text style={s.plusActiveTx}>
-                  🏆 Plus activo · <Text style={{ color: COLORS.gold }}>2 videos más</Text> desbloqueados (3 en total) hasta el{' '}
-                  {new Date((group as any).plus_expires_at).toLocaleDateString('es-MX', { day: 'numeric', month: 'long', year: 'numeric' })}
-                </Text>
-              )}
+              <Text style={s.plusActiveTx}>
+                Tus videos salen en tu muro, junto a tus publicaciones. Entre más subas, más fácil que te contraten.
+                {'\n'}📌 Toca el clip para anclar hasta 3 arriba del muro.
+              </Text>
               {/* Vista previa reducida — como el carrusel que ve el cliente */}
               {myVideos.filter(v => v.url && v.status !== 'rejected').length > 0 && (
                 <ScrollView horizontal showsHorizontalScrollIndicator={false} style={{ marginBottom: 10 }}>
@@ -1718,6 +1776,19 @@ export default function GroupDashboardScreen({ navigation }: any) {
                   ]}>
                     {v.status === 'approved' ? '✅ Publicado' : v.status === 'pending' ? '⏳ En revisión' : '❌ Rechazado'}
                   </Text>
+                  {/* 📌 Solo lo publicado se puede anclar: lo que está en
+                      revisión todavía no sale en el muro. */}
+                  {v.status === 'approved' && (
+                    <Pressable
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel={v.pinned_at ? 'Desanclar video' : 'Anclar video arriba'}
+                      onPress={() => anclarEnMuro('video', v.id)}
+                      style={{ opacity: v.pinned_at ? 1 : 0.35, marginRight: 6 }}
+                    >
+                      <Text style={{ fontSize: 14 }}>📌</Text>
+                    </Pressable>
+                  )}
                   <Pressable
                     hitSlop={8}
                     onPress={() => Alert.alert('Eliminar video', `¿Quitar el Video ${i + 1} de tu perfil?`, [
@@ -1741,22 +1812,14 @@ export default function GroupDashboardScreen({ navigation }: any) {
                 onPress={async () => {
                   const gid = groupIdRef.current;
                   if (!gid) return;
-                  // 🔒 Límite en la app (el trigger SQL es el candado final):
-                  // 1 video gratis · 3 con Plus VIGENTE (no basta la bandera)
+                  // 🔒 Límite en la app (el trigger SQL es el candado final,
+                  // sql/805): 5 para todos, sin importar Plus.
                   const activos = myVideos.filter(v => v.status !== 'rejected').length;
-                  if (activos >= (plusOn ? 3 : 1)) {
-                    if (plusOn) {
-                      Alert.alert('🎬 Límite alcanzado', 'Ya tienes 3 videos (el máximo con Plus). Elimina uno para subir otro.');
-                    } else {
-                      Alert.alert(
-                        '🏆 Desbloquea 2 videos más',
-                        'Tu plan incluye 1 video en el perfil. Con la insignia Plus desbloqueas 2 más (3 en total) y tu badge verde en el explorador.',
-                        [
-                          { text: 'Ahora no', style: 'cancel' },
-                          { text: 'Ver Plus', onPress: () => navigation.navigate('Plus') },
-                        ],
-                      );
-                    }
+                  if (activos >= MAX_VIDEOS_PERFIL) {
+                    Alert.alert(
+                      '🎬 Límite alcanzado',
+                      `Ya tienes ${MAX_VIDEOS_PERFIL} videos (el máximo). Elimina uno para subir otro.`,
+                    );
                     return;
                   }
                   // Declaración de derechos (Términos §6) — igual que el video legacy
@@ -1843,6 +1906,17 @@ export default function GroupDashboardScreen({ navigation }: any) {
                   ]}>
                     {p.status === 'approved' ? '✅ Publicada' : p.status === 'pending' ? '⏳ En revisión' : '❌ Rechazada'}
                   </Text>
+                  {p.status === 'approved' && (
+                    <Pressable
+                      hitSlop={8}
+                      accessibilityRole="button"
+                      accessibilityLabel={p.pinned_at ? 'Desanclar publicación' : 'Anclar publicación arriba'}
+                      onPress={() => anclarEnMuro('post', p.id)}
+                      style={{ opacity: p.pinned_at ? 1 : 0.35, marginRight: 6 }}
+                    >
+                      <Text style={{ fontSize: 14 }}>📌</Text>
+                    </Pressable>
+                  )}
                   <Pressable
                     hitSlop={8}
                     onPress={() => Alert.alert('Eliminar publicación', '¿Quitar esta publicación de tu perfil?', [
@@ -2052,6 +2126,23 @@ export default function GroupDashboardScreen({ navigation }: any) {
               )}
               </>)}
 
+              {/* ── MIS DESCANSOS HABITUALES (Etapa A) ─────────────────────
+                  SOLO INFORMATIVO POR AHORA: `groups.default_break_type` no
+                  existe todavía en la base, así que va con `disabled` y NO
+                  entra en `updatePayload` de `saveEdit`. Un selector que
+                  acepta un toque y luego no persiste sería mentirle al
+                  proveedor.
+                  Cuando la columna y la RPC del catálogo comercial estén
+                  aplicadas, se quita `disabled`, se añade `value`/`onChange`
+                  contra el estado y se guarda por la RPC — NO por el
+                  `.update()` directo, que no tiene permiso sobre las columnas
+                  del catálogo comercial (sql/726 dejó 40 columnas y esas no
+                  están). */}
+              {showBreakSection && (<>
+              <Text style={s.equipSectionTitle}>Cómo trabajo</Text>
+              <BreakPreferenceSelector value={null} disabled conTitulo={false} />
+              </>)}
+
               {/* Comediante/MC — solo declaran si cargan sonido/micrófono
                   propio, no cargan tarima ni pantallas (2026-09-05). */}
               {showSoundOnlySection && (<>
@@ -2079,38 +2170,18 @@ export default function GroupDashboardScreen({ navigation }: any) {
               )}
               </>)}
 
-              {/* Catálogo comercial (sql/720) — lo que decide si el cliente
-                  te encuentra al filtrar y qué estimación inicial ve. NO es un
-                  precio final: cada evento se cotiza aparte. Cada categoría ve
-                  solo lo que le aplica (una taquiza no se vende por hora). */}
-              {catalogFields.length > 0 && (<>
-              <Text style={s.equipSectionTitle}>Mi servicio</Text>
-              {catalogFields.map(field => (
-                <View key={field}>
-                  <Text style={s.label}>{catalogFieldLabel(field, editCategoryKey)}</Text>
-                  <TextInput
-                    style={s.input}
-                    placeholder={catalogFieldPlaceholder(field, editCategoryKey)}
-                    placeholderTextColor={COLORS.muted}
-                    value={editForm[field]}
-                    onChangeText={v => setEditForm(f => ({ ...f, [field]: sanitizeCatalogInput(field, v) }))}
-                    keyboardType="numeric"
-                  />
-                  {!!catalogFieldHelp(field, editCategoryKey) && (
-                    <Text style={s.catalogHelp}>{catalogFieldHelp(field, editCategoryKey)}</Text>
-                  )}
-                </View>
-              ))}
-              {!!catalogAviso && <Text style={s.catalogAviso}>⚠️ {catalogAviso}</Text>}
-              </>)}
-
               {/* Preguntas propias de la categoría — Comida/Renta/Payasos/
                   Fotógrafos (2026-09-05, sql/623 category_details). Mismo
                   esquema que consume QuoteFormScreen, así lo que el
                   proveedor declara aquí siempre coincide con lo que se le
                   pregunta al cliente. */}
-              {!!editCategoryFields && (<>
+              {!!editCategoryFields?.length && (<>
               <Text style={s.equipSectionTitle}>Mi {group?.genre || 'Categoría'}</Text>
+              {/* Deja claro para qué sirve: no es una cotización, es lo que hace
+                  que los clientes te encuentren al filtrar (2026-12-22). */}
+              <Text style={s.packageHint}>
+                Esto no es una cotización: así te encuentran los clientes cuando filtran.
+              </Text>
               {editCategoryFields.map(field => {
                 const value = editForm.category_details[field.key];
                 return (
@@ -2346,7 +2417,12 @@ export default function GroupDashboardScreen({ navigation }: any) {
                 onChangeText={v => setEditForm(f => ({ ...f, setup_minutes: v.replace(/[^0-9]/g, '') }))}
               />
 
-              {/* ¿Qué incluye? */}
+              {/* ¿Qué incluye? — solo para quien cobra por un precio base.
+                  Comida, renta y terraza cobran por PAQUETE y cada paquete ya
+                  trae su propio "qué incluye": volver a preguntarlo aquí, encima
+                  hablando de un "precio base" que no tienen, nomás confunde
+                  (reportado 2026-12-22 con el perfil de la taquería). */}
+              {(!ofrecePaquetes || !FLAT_RATE_CATEGORIES.has(editCategoryKey ?? '')) && (<>
               <Text style={s.label}>📋 ¿Qué incluye tu precio base?</Text>
               <TextInput
                 style={[s.input, s.inputMulti, !!includesError && s.inputError]}
@@ -2362,6 +2438,120 @@ export default function GroupDashboardScreen({ navigation }: any) {
               />
               {includesError && (
                 <Text style={s.errorText}>⚠️ {includesError}</Text>
+              )}
+              </>)}
+
+              {ofrecePaquetes && (
+                <>
+                  <Text style={s.equipSectionTitle}>Mis paquetes</Text>
+                  <Text style={s.packageHint}>
+                    Describe qué incluye cada opción y cuánto dura. Escribe el precio total que quieres recibir por paquete y revisa el precio para el cliente. Sin teléfonos ni enlaces.
+                  </Text>
+                  {listaDePaquetes.filter(item => item.slot !== 'express' || splitGenres(group?.genre).includes('Barra de mixología')).map(({ slot, title }) => {
+                    const pkg = servicePackages[slot];
+                    const priceNum = parseFloat(pkg.price);
+                    return (
+                      <View key={slot} style={s.packageCardBox}>
+                        <Pressable accessibilityRole="button" accessibilityState={{expanded: expandedPackage === slot}}
+                      style={{minHeight: 44, flexDirection: 'row', alignItems: 'center', gap: 10}}
+                      onPress={() => setExpandedPackage(current => current === slot ? null : slot)}>
+                      <Text numberOfLines={1} style={[s.packageCardTitle, {flex: 1, marginBottom: 0}]}>{pkg.name || title}</Text>
+                      <Text style={{color: COLORS.green}}>{pkg.active === false ? 'Oculto' : pkg.price ? '$' + pkg.price : 'Agregar'}  {expandedPackage === slot ? '−' : '+'}</Text>
+                    </Pressable>
+                    {expandedPackage === slot && <>
+                    {slot !== 'express' && <>
+                      <Pressable style={{paddingVertical: 10}} onPress={() => setServicePackages(prev => ({...prev, [slot]: {...prev[slot], active: pkg.active === false}}))}>
+                        <Text style={{color: pkg.active === false ? COLORS.muted : COLORS.green}}>
+                          {pkg.active === false ? 'Oculto · Mostrar al guardar' : 'Visible · Ocultar al guardar'}
+                        </Text>
+                      </Pressable>
+                      {group?.id && canChoosePackagePhoto && <PackagePhoto group={group.id} value={pkg.gallery_photo_id}
+                        change={id => setServicePackages(prev => ({...prev, [slot]: {...prev[slot], gallery_photo_id: id}}))} />}
+                    </>}
+                        {slot === 'express' && (
+                          <Text style={s.packageHint}>
+                            {group?.express_enabled
+                              ? '✅ Express activado por Daricefy — puedes recibir solicitudes de última hora.'
+                              : '⏳ Express aún no activado para ti — pídele a soporte que lo active.'}
+                          </Text>
+                        )}
+                        <TextInput
+                          style={[s.input, !!packageErrors[`${slot}_name`] && s.inputError]}
+                          placeholder="Nombre del paquete"
+                          placeholderTextColor={COLORS.muted}
+                          value={pkg.name}
+                          onChangeText={v => setServicePackages(p => ({ ...p, [slot]: { ...p[slot], name: v } }))}
+                          maxLength={60}
+                        />
+                        {!!packageErrors[`${slot}_name`] && (
+                          <Text style={s.errorText}>⚠️ {packageErrors[`${slot}_name`]}</Text>
+                        )}
+                        <TextInput
+                          style={[s.input, s.inputMulti, !!packageErrors[`${slot}_includes`] && s.inputError]}
+                          placeholder={'Describe qué incluye, para cuántas personas y por cuánto tiempo'}
+                          placeholderTextColor={COLORS.muted}
+                          value={pkg.includes_text}
+                          onChangeText={v => setServicePackages(p => ({ ...p, [slot]: { ...p[slot], includes_text: v } }))}
+                          multiline maxLength={300} textAlignVertical="top"
+                        />
+                        {!!packageErrors[`${slot}_includes`] && (
+                          <Text style={s.errorText}>⚠️ {packageErrors[`${slot}_includes`]}</Text>
+                        )}
+                        {slot !== 'express' && <>
+                          <Text style={{color: COLORS.text, marginBottom: 6}}>Duración total · opcional</Text>
+                          <TextInput style={s.input} keyboardType="number-pad" maxLength={2}
+                            placeholder={'Horas completas (' + packageMinimum + ' a 12)'} placeholderTextColor={COLORS.muted}
+                            value={pkg.hours ?? ''}
+                            onChangeText={v => setServicePackages(p => ({ ...p, [slot]: { ...p[slot], hours: v } }))} />
+                        </>}
+                        <TextInput
+                          style={s.input}
+                          placeholder={'Tu precio neto (' + pkgCurrency + ')'}
+                          placeholderTextColor={COLORS.muted}
+                          keyboardType="numeric"
+                          value={pkg.price}
+                          onChangeText={v => setServicePackages(p => ({ ...p, [slot]: { ...p[slot], price: v.replace(/[^0-9.]/g, '') } }))}
+                        />
+                        {!isNaN(priceNum) && priceNum > 0 && (
+                          <Text style={s.packagePreviewText}>
+                            El cliente vería: ${calcClientPrice(priceNum, packagePricing.markupRate).toLocaleString('es-MX')} {pkgCurrency}
+                          </Text>
+                        )}
+                        {splitGenres(group?.genre).includes('Barra de mixología') && (<View style={s.equipRow}>
+                          <Text style={s.equipLabel}>¿Incluye bebidas/alcohol?</Text>
+                          <Pressable
+                            style={[s.equipToggle, pkg.includes_alcohol && s.equipToggleOn]}
+                            onPress={() => setServicePackages(p => ({
+                              ...p, [slot]: { ...p[slot], includes_alcohol: !p[slot].includes_alcohol },
+                            }))}
+                          >
+                            <Text style={[s.equipToggleText, pkg.includes_alcohol && s.equipToggleTextOn]}>
+                              {pkg.includes_alcohol ? 'Sí, todo incluido' : 'No, solo servicio'}
+                            </Text>
+                          </Pressable>
+                        </View>)}
+                    </>}
+                      </View>
+                    );
+                  })}
+                  {/* Agregar los que haga falta: la base acepta hasta 99 y la
+                      lista de arriba se arma sola (pedido 2026-12-23). */}
+                  <Pressable
+                    accessibilityRole="button"
+                    style={s.addPackageBtn}
+                    onPress={agregarPaquete}
+                    disabled={savingPackages}
+                  >
+                    <Text style={s.addPackageBtnText}>+ Agregar otro paquete</Text>
+                  </Pressable>
+                  <Pressable
+                    style={[s.saveBtn, savingPackages && { opacity: 0.5 }]}
+                    onPress={savePackages}
+                    disabled={savingPackages}
+                  >
+                    <Text style={s.saveBtnText}>{savingPackages ? 'Guardando...' : 'Guardar paquetes'}</Text>
+                  </Pressable>
+                </>
               )}
 
               <Pressable
@@ -2927,12 +3117,6 @@ const s = StyleSheet.create({
   removeMemberBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.red },
 
   // Video promocional
-  videoPreviewBox: { marginBottom: 4 },
-  videoPreview: {
-    width: '100%', height: 180,
-    borderRadius: RADIUS.lg, backgroundColor: '#000',
-    marginBottom: 10,
-  },
   videoBtnOutline: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
     borderWidth: 1, borderColor: COLORS.green,
@@ -2945,11 +3129,6 @@ const s = StyleSheet.create({
     backgroundColor: COLORS.card2,
   },
   eventPhotoCancelTx: { fontFamily: FONTS.bodyMedium, fontSize: 12.5, color: COLORS.muted2 },
-  videoBtnSolid: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8,
-    backgroundColor: COLORS.green, borderRadius: RADIUS.lg, paddingVertical: 14, marginBottom: 4,
-  },
-  videoBtnSolidText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.bg },
   videoHint: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, textAlign: 'center', marginBottom: 20 },
   // 🎬 Gestor de videos del carrusel
   myVideoRow: {
@@ -3795,8 +3974,6 @@ const s = StyleSheet.create({
   errorText:  { fontFamily: FONTS.body, fontSize: 12, color: '#EF5350', marginTop: -10, marginBottom: 12 },
 
   // ── Mi Equipo (modal edit) ────────────────────────────────────────────────────
-  catalogAviso: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.gold, marginBottom: 10, lineHeight: 16 },
-  catalogHelp:  { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, marginTop: 4, marginBottom: 6, lineHeight: 15 },
   equipSectionTitle: {
     fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.muted2,
     textTransform: 'uppercase', letterSpacing: 0.6,
@@ -3809,6 +3986,19 @@ const s = StyleSheet.create({
   equipToggleOn:     { backgroundColor: 'rgba(0,230,118,0.12)', borderColor: COLORS.green },
   equipToggleText:   { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.muted2 },
   equipToggleTextOn: { color: COLORS.green },
+  packageHint: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted, lineHeight: 17, marginBottom: 12 },
+  addPackageBtn: {
+    marginTop: 4, marginBottom: 10, paddingVertical: 12, borderRadius: RADIUS.md,
+    borderWidth: 1, borderStyle: 'dashed', borderColor: `${COLORS.green}66`,
+    alignItems: 'center', justifyContent: 'center', minHeight: 46,
+  },
+  addPackageBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
+  packageCardBox: {
+    backgroundColor: COLORS.bg, borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border,
+    padding: 12, marginBottom: 14,
+  },
+  packageCardTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.text, marginBottom: 8 },
+  packagePreviewText: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.green, marginTop: -4, marginBottom: 10 },
   equipChipRow:      { flexDirection: 'row', flexWrap: 'wrap', gap: 8, marginBottom: 14 },
   equipChip:         { paddingHorizontal: 12, paddingVertical: 8, borderRadius: RADIUS.full, backgroundColor: COLORS.bg, borderWidth: 1, borderColor: COLORS.border },
   equipChipActive:   { backgroundColor: 'rgba(0,230,118,0.12)', borderColor: COLORS.green },

@@ -33,7 +33,7 @@ const banner = (source) =>
   `// El porque de la copia esta en web/scripts/sync-shared.mjs\n\n`;
 
 /** Los modulos TypeScript se copian tal cual, con una cabecera delante. */
-const tsCopies = ['adminCalendar.ts', 'useAdminCalendar.ts'].map((file) => ({
+const tsCopies = ['adminCalendar.ts', 'useAdminCalendar.ts', 'adminDeposits.ts', 'TeamPanel.tsx'].map((file) => ({
   target: join(outDir, file),
   build: () =>
     banner(`shared/${file}`) +
@@ -86,7 +86,9 @@ const i18nCopy = {
   },
 };
 
-const files = [...tsCopies, i18nCopy];
+const files = process.argv.includes('--team-only')
+  ? tsCopies.filter(file => file.target.endsWith('TeamPanel.tsx'))
+  : [...tsCopies, i18nCopy];
 const check = process.argv.includes('--check');
 
 mkdirSync(outDir, { recursive: true });

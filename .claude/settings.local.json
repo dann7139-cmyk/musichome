@@ -6,7 +6,12 @@
       "Bash(npx expo install:*)",
       "Bash(python3 -c \":*)",
       "Bash(python -c \":*)",
-      "Bash(node -e \"const es=require\\('./src/i18n/locales/es.json'\\); console.log\\(Object.keys\\(es.booking\\).sort\\(\\).join\\('\\\\n'\\)\\)\")"
+      "Bash(node -e \"const es=require\\('./src/i18n/locales/es.json'\\); console.log\\(Object.keys\\(es.booking\\).sort\\(\\).join\\('\\\\n'\\)\\)\")",
+      "Read(//c/Users/dann3/Downloads/s1-aislado/**)",
+      "Bash(grep -nE 'AS \\\\$g\\\\$|AS \\\\$s\\\\$|^END \\\\$g\\\\$;|^END \\\\$s\\\\$;' N42_integral_A_D_Wa_laboratorio.sql)",
+      "Read(//c/Users/dann3/AppData/Local/Temp/claude/c--Users-dann3-Downloads-Miapp/72607e33-84b8-4141-ac03-161289d1223f/scratchpad/**)",
+      "Bash(python revchain.py \"_trg_reliability_from_review,_trg_reputation_from_review,recalculate_group_reputation\")",
+      "Bash(npx eslint *)"
     ]
   }
 }

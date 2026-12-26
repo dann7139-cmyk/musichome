@@ -7,8 +7,10 @@
  *   4. Resumen + Pago (Stripe / Conekta)
  */
 import VideoPlayer from '../../components/ui/VideoPlayer';
+import ImageCropperModal, { CroppedImage, BANNER_HEIGHT_PX, PROFILE_AD_HEIGHT_PX } from '../../components/ui/ImageCropperModal';
 import * as ImagePicker from 'expo-image-picker';
-import { ArrowLeft, CheckCircle, ChevronRight, Image as ImageIcon, Megaphone, Play, ShieldCheck, Video, X } from 'lucide-react-native';
+import * as ImageManipulator from 'expo-image-manipulator';
+import { ArrowLeft, CheckCircle, ChevronRight, Crop, Image as ImageIcon, Megaphone, Play, ShieldCheck, Video, X } from 'lucide-react-native';
 import React, { useEffect, useState } from 'react';
 import { useAuth } from '../../context/AuthContext';
 import { useStripe } from '@stripe/stripe-react-native';
@@ -23,6 +25,7 @@ import {
   StyleSheet,
   Text,
   TextInput,
+  useWindowDimensions,
   View,
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -33,6 +36,11 @@ import { normalizeCity } from '../../utils/cityUtils';
 import { startPromoConektaCheckout } from '../../utils/conektaCheckout';
 import { looksLikeHevc } from '../../utils/videoCodecCheck';
 import { LOCATION_MULT, calcAdPrice } from '../../constants/adPricing';
+
+// BANNER_HEIGHT_PX / PROFILE_AD_HEIGHT_PX ahora viven en ImageCropperModal.tsx
+// (fuente única — AdApprovalScreen.tsx los usa también para sus anuncios
+// gratis). El ancho sigue siendo el de ESTE dispositivo, via
+// useWindowDimensions() en el componente.
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 
@@ -177,6 +185,15 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
 
   // ── Paso 1: tipo ─────────────────────────────────────────────────────────
   const [adType, setAdType] = useState<AdType | null>(knownType ?? null);
+  // Segundo tipo OPCIONAL (petición 2026-09-20: "que pueda subir al mismo
+  // tiempo en banner y en perfil... elegir los dos o uno"). Solo aplica al
+  // flujo desde el selector (paso 0) — con preSelectedPackage (desde el
+  // catálogo) el tipo/paquete ya viene fijo y ese camino queda intacto.
+  // Como en esta pantalla solo hay 2 tipos elegibles (banner_home/
+  // profile_ad), "también" siempre es literalmente "el otro".
+  const [alsoType, setAlsoType] = useState<AdType | null>(null);
+  const otherOf = (t: AdType | null): AdType | null =>
+    t === 'banner_home' ? 'profile_ad' : t === 'profile_ad' ? 'banner_home' : null;
 
   // ── Paso 2: contenido ────────────────────────────────────────────────────
   const [title,      setTitle]      = useState('');
@@ -191,6 +208,29 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
   const [uploading,       setUploading]       = useState(false);
   const [mediaUrl,        setMediaUrl]        = useState<string | null>(null);
   const [durationSeconds, setDurationSeconds] = useState<number | null>(null);
+  // Imagen recortada para el segundo tipo (alsoType) — relación de aspecto
+  // distinta a la primaria, por eso es un recorte y una subida aparte.
+  const [mediaUriAlso,  setMediaUriAlso]  = useState<string | null>(null);
+  const [mediaUrlAlso,  setMediaUrlAlso]  = useState<string | null>(null);
+  const [uploadingAlso, setUploadingAlso] = useState(false);
+
+  // ── Recortador con marco real (banner/perfil) ────────────────────────────
+  const { width: winW } = useWindowDimensions();
+  const CONTENT_W    = winW - SPACING.xl * 2;
+  const bannerRatio   = CONTENT_W / BANNER_HEIGHT_PX;
+  const profileRatio  = CONTENT_W / PROFILE_AD_HEIGHT_PX;
+  const ratioFor = (t: AdType | null) => t === 'profile_ad' ? profileRatio : bannerRatio;
+  const labelFor = (t: AdType | null) => t === 'profile_ad' ? 'Así se ve en el Perfil' : 'Así se ve en tu Banner';
+  // Foto original SIN recortar (para poder volver a recortarla distinto por
+  // tipo, sin tener que reabrir el picker) + qué recorte está abierto ahora.
+  const [rawPickUri, setRawPickUri] = useState<string | null>(null);
+  const [rawPickW,   setRawPickW]   = useState<number>(0);
+  const [rawPickH,   setRawPickH]   = useState<number>(0);
+  const [cropTarget, setCropTarget] = useState<'primary' | 'also' | null>(null);
+  // Feedback mientras se reduce la foto antes de abrir el recortador — sin
+  // esto, el usuario tocaba "Imagen" y no veía nada pasar por 1-2 segundos
+  // (reporte real: "no me aparece... se traba cuando me meto").
+  const [preparingImage, setPreparingImage] = useState(false);
 
   // ── Paso 2: ubicación ────────────────────────────────────────────────────
   const [locationType,    setLocationType]    = useState<LocationType>('national');
@@ -213,6 +253,14 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
   const [packages,        setPackages]        = useState<AdPackage[]>([]);
   const [selectedPackage, setSelectedPackage] = useState<AdPackage | null>(preSelected ?? null);
   const [loadingPkgs,     setLoadingPkgs]     = useState(false);
+  // Paquetes del segundo tipo (alsoType) — se elige UNA duración (los planes
+  // activos hoy usan 3/7/15 días para ambos tipos) y se busca el paquete de
+  // alsoType con esa MISMA duración; su precio se calcula aparte porque cada
+  // tipo tiene su propia tabla de precios (calculate_ad_price).
+  const [alsoPackages, setAlsoPackages] = useState<AdPackage[]>([]);
+  const alsoPackage = alsoType
+    ? alsoPackages.find(p => p.duration_days === selectedPackage?.duration_days) ?? null
+    : null;
 
   // ── Paso 4: pago ─────────────────────────────────────────────────────────
   const [paying,  setPaying]  = useState(false);
@@ -231,6 +279,14 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
       loadPackages();
     }
   }, [step, adType]);
+
+  // Paquetes del segundo tipo, si el usuario eligió "también" en el paso 0
+  useEffect(() => {
+    if (step !== 3 || !alsoType) { setAlsoPackages([]); return; }
+    supabase.from('ad_packages').select('*').eq('type', alsoType).eq('is_active', true)
+      .order('price', { ascending: true })
+      .then(({ data }) => setAlsoPackages((data as AdPackage[]) ?? []));
+  }, [step, alsoType]);
 
   // 📍 Al llegar al resumen: consultar espacios donde aparecerá el anuncio
   // (solo banner y anuncio de perfil — Destacados van al estado del grupo)
@@ -291,17 +347,34 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
   const IMAGE_MAX_BYTES    = 5  * 1024 * 1024;
   const VIDEO_MAX_BYTES    = 20 * 1024 * 1024;
   const VIDEO_MAX_MS       = 30_000;
-  const ALLOWED_IMG_MIMES  = ['image/jpeg','image/jpg','image/png','image/webp'];
+  // 'image/heic'/'image/heif' agregados — hallazgo real: las fotos de
+  // iPhone (cámara nativa, formato default desde iOS 11) vienen en HEIC,
+  // no JPG. Antes se rechazaban aquí en silencio antes de mostrar nada
+  // ("selecciono la imagen y no aparece nada"). Se aceptan y se convierten
+  // a JPEG más abajo (ImageManipulator ya corre para HEIC aunque sea chica).
+  const ALLOWED_IMG_MIMES  = ['image/jpeg','image/jpg','image/png','image/webp','image/heic','image/heif'];
 
   const pickMedia = async (type: 'image' | 'video') => {
+    let markedPreparing = false;
     try {
+      // Hallazgo real: pedir el permiso aparte JUSTO ANTES de abrir la
+      // galería (con requestMediaLibraryPermissionsAsync) causaba que en
+      // iOS la galería se abriera y se cerrara sola sin dejar elegir nada
+      // ("subo una imagen y no aparece nada") — dos pantallas del sistema
+      // pisándose una a la otra. launchImageLibraryAsync YA pide el
+      // permiso solo, internamente, si hace falta — no hay que adelantarlo.
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes:    type === 'image' ? 'images' : 'videos',
-        allowsEditing: type === 'image',
-        aspect:        type === 'image' ? [16, 9] : undefined,
-        quality:       type === 'image' ? 0.65 : 1,
+        // Imagen: SIN cropper nativo — el recorte real ahora lo hace
+        // ImageCropperModal (marco real del banner/perfil + pellizcar).
+        allowsEditing: false,
+        quality:       type === 'image' ? 0.9 : 1,
       });
       if (result.canceled) return;
+      // El spinner se apaga en el finally de abajo sin importar por dónde
+      // salga la función después de esto — validación rechazada, video, o
+      // éxito — así nunca se queda prendido por accidente.
+      if (type === 'image') { setPreparingImage(true); markedPreparing = true; }
 
       const asset = result.assets[0];
       const mime  = (asset.mimeType ?? (type === 'image' ? 'image/jpeg' : 'video/mp4')).toLowerCase();
@@ -360,26 +433,100 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
         }
       }
 
-      setMediaUri(asset.uri);
-      setMediaType(type);
-      setMediaUrl(null);
-      setDurationSeconds(asset.duration ? Math.ceil(asset.duration / 1000) : null);
+      if (type === 'video') {
+        setMediaUri(asset.uri);
+        setMediaType('video');
+        setMediaUrl(null);
+        setDurationSeconds(asset.duration ? Math.ceil(asset.duration / 1000) : null);
+        await uploadMedia(asset.uri, mime, 'video', 'primary');
+        return;
+      }
 
-      await uploadMedia(asset.uri, mime, type);
+      // Foto de cámara moderna: fácil 3000-4000px de lado — mostrarla así de
+      // grande en el recortador en vivo (una imagen por cada movimiento del
+      // dedo) se sentía trabado en la práctica. Se reduce UNA vez a un ancho
+      // de trabajo razonable (de sobra para un banner/perfil) antes de abrir
+      // el recortador — el recorte final ya sale nítido igual.
+      //
+      // isHeic fuerza este paso AUNQUE la foto sea chica — HEIC no se puede
+      // recortar/mostrar de forma confiable en todos lados (navegador del
+      // admin en la web, ciertos Android), así que siempre se convierte a
+      // JPEG aquí de una vez, la única vez que se toca el archivo.
+      const isHeic = mime.includes('heic') || mime.includes('heif');
+      const CROPPER_WORKING_WIDTH = 1600;
+      let workUri = asset.uri;
+      let workW   = asset.width ?? 0;
+      let workH   = asset.height ?? 0;
+      if (workW > CROPPER_WORKING_WIDTH || isHeic) {
+        try {
+          // Sin acción de resize cuando solo es para convertir formato (HEIC
+          // chica) — pasarle un resize más grande que la foto real la
+          // AGRANDARÍA en vez de solo convertirla.
+          const actions = workW > CROPPER_WORKING_WIDTH
+            ? [{ resize: { width: CROPPER_WORKING_WIDTH } }]
+            : [];
+          const resized = await ImageManipulator.manipulateAsync(
+            asset.uri,
+            actions,
+            { compress: 0.9, format: ImageManipulator.SaveFormat.JPEG },
+          );
+          workUri = resized.uri;
+          workW = resized.width;
+          workH = resized.height;
+        } catch (resizeErr) {
+          console.warn('[CreateAd] No se pudo reducir/convertir la imagen, se usa el tamaño original:', (resizeErr as any)?.message);
+        }
+      }
+
+      // Hallazgo real: el picker a veces regresa width/height en 0 (típico
+      // de un content:// de Android) — el recortador entonces asumía un
+      // tamaño inventado y terminaba pidiéndole a ImageManipulator un
+      // pedazo de la imagen que no existe (recorte fallaba en silencio,
+      // "intento subir una imagen y no la carga"). Se confirma el tamaño
+      // real antes de abrir el recortador, nunca se le pasa un tamaño
+      // adivinado.
+      if (!workW || !workH) {
+        try {
+          const [realW, realH] = await new Promise<[number, number]>((resolve, reject) => {
+            Image.getSize(workUri, (w, h) => resolve([w, h]), reject);
+          });
+          workW = realW;
+          workH = realH;
+        } catch {
+          Alert.alert('No se pudo leer la imagen', 'Intenta con otra foto.');
+          return;
+        }
+      }
+
+      // Guardar la foto (ya de tamaño manejable) sin recortar y abrir el
+      // recortador con el marco real del tipo principal. Si también se
+      // eligió "también" (alsoType), el segundo recorte se encadena solo al
+      // terminar el primero (handleCropDone) — cada tipo tiene su propia
+      // relación de aspecto, así que se recorta dos veces desde la MISMA foto.
+      setRawPickUri(workUri);
+      setRawPickW(workW);
+      setRawPickH(workH);
+      setCropTarget('primary');
     } catch (e: any) {
       Alert.alert('Error', e.message ?? 'No se pudo seleccionar el archivo.');
+    } finally {
+      if (markedPreparing) setPreparingImage(false);
     }
   };
 
-  const uploadMedia = async (uri: string, mime: string, type: 'image' | 'video') => {
-    setUploading(true);
+  const uploadMedia = async (
+    uri: string, mime: string, type: 'image' | 'video', target: 'primary' | 'also' = 'primary',
+  ) => {
+    const setBusy = target === 'primary' ? setUploading : setUploadingAlso;
+    const setUrl  = target === 'primary' ? setMediaUrl   : setMediaUrlAlso;
+    setBusy(true);
     try {
       const { data: sd } = await supabase.auth.getSession();
       const uid = sd.session?.user.id;
       if (!uid) throw new Error('Sin sesión');
 
       const ext  = type === 'video' ? 'mp4' : mime.includes('png') ? 'png' : mime.includes('webp') ? 'webp' : 'jpg';
-      const path = `${uid}/ad_${Date.now()}.${ext}`;
+      const path = `${uid}/ad_${Date.now()}_${target}.${ext}`;
       const buf  = await fetch(uri).then(r => r.arrayBuffer());
 
       const { error: upErr } = await supabase.storage
@@ -389,14 +536,43 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
       if (upErr) throw upErr;
 
       const { data: urlData } = supabase.storage.from('advertisements').getPublicUrl(path);
-      setMediaUrl(urlData.publicUrl);
+      setUrl(urlData.publicUrl);
     } catch (e: any) {
       Alert.alert('Error al subir', e.message ?? 'Intenta de nuevo.');
-      setMediaUri(null);
-      setMediaType('none');
+      if (target === 'primary') { setMediaUri(null); setMediaType('none'); }
+      else { setMediaUriAlso(null); }
     } finally {
-      setUploading(false);
+      setBusy(false);
     }
+  };
+
+  // Recorte listo (marco real + pellizcar/arrastrar en ImageCropperModal)
+  const handleCropDone = async (result: CroppedImage) => {
+    if (cropTarget === 'primary') {
+      setMediaUri(result.uri);
+      setMediaType('image');
+      setMediaUrl(null);
+      setDurationSeconds(null);
+      // Encadenar el segundo recorte (mismo origen, otro marco) si aplica
+      setCropTarget(alsoType ? 'also' : null);
+      await uploadMedia(result.uri, 'image/jpeg', 'image', 'primary');
+    } else if (cropTarget === 'also') {
+      setMediaUriAlso(result.uri);
+      setMediaUrlAlso(null);
+      setCropTarget(null);
+      await uploadMedia(result.uri, 'image/jpeg', 'image', 'also');
+    }
+  };
+
+  const handleCropCancel = () => {
+    // Si cancela el recorte PRIMARIO nunca hubo imagen que guardar — se
+    // descarta toda la selección. Si cancela el SEGUNDO (banner ya listo),
+    // solo se deja sin recortar ese tipo — puede reintentarlo desde la
+    // vista previa sin volver a elegir la foto.
+    if (cropTarget === 'primary') {
+      setRawPickUri(null); setRawPickW(0); setRawPickH(0);
+    }
+    setCropTarget(null);
   };
 
   const removeMedia = () => {
@@ -404,6 +580,12 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
     setMediaType('none');
     setMediaUrl(null);
     setDurationSeconds(null);
+    setMediaUriAlso(null);
+    setMediaUrlAlso(null);
+    setRawPickUri(null);
+    setRawPickW(0);
+    setRawPickH(0);
+    setCropTarget(null);
   };
 
   // ─── Handlers con validación de contacto externo ─────────────────────────
@@ -426,6 +608,148 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
   };
 
   // ─── Crear anuncio + Pagar ────────────────────────────────────────────────
+  // Crea UN registro de anuncio (RPC create_advertisement_order) para el
+  // tipo/paquete/media dados — extraído de handlePay para poder llamarlo dos
+  // veces cuando se eligió "también" (banner + perfil), sin duplicar la
+  // lógica de cupo/errores. Comportamiento IDÉNTICO al que ya tenía esta
+  // pantalla para un solo tipo — solo se volvió reutilizable.
+  const createOrderFor = async (
+    type: AdType, mediaUrlForType: string | null, pkg: AdPackage,
+  ): Promise<{ ok: true; adId: string; price: number } | { ok: false; error: string }> => {
+    // 🚦 CUPO: preguntar ANTES de cobrar si hay lugar donde saldría el
+    // anuncio (por estado; nacional/internacional usa la bolsa global).
+    // El candado real también vive en create_advertisement_order.
+    const checkStates = locationType === 'international'
+      ? null
+      : (targetStates.length > 0 ? targetStates : null);
+    const { data: avail } = await supabase.rpc('check_ad_availability', {
+      p_type:   type,
+      p_states: checkStates,
+    });
+    if (avail && avail.ok === false && avail.error === 'no_capacity') {
+      const fullList = (avail.full_states ?? []) as string[];
+      return {
+        ok: false,
+        error: avail.scope === 'global'
+          ? 'Por ahora ya no hay lugares para publicidad nacional/internacional de este tipo. Intenta por estado, o vuelve cuando se libere un espacio.'
+          : `Ya no hay lugares de este tipo de publicidad en: ${fullList.join(', ')}.\n\nQuita esos estados o vuelve cuando se libere un espacio (se liberan al vencer las campañas activas).`,
+      };
+    }
+
+    const resolvedLinkType = type === 'sponsored_group' ? 'group' : linkType;
+    // Para sponsored_group: link_id = el grupo del usuario (sin él, approve_ad no crea
+    // el registro en sponsored_groups y el grupo nunca aparece como destacado).
+    const resolvedLinkId   = type === 'sponsored_group'
+      ? (userGroups[0]?.id ?? null)
+      : (linkType === 'group' ? linkGroupId : null);
+    const resolvedYoutube  = linkType === 'video' ? youtubeUrl.trim() || null : null;
+
+    const isVideoPay = mediaType === 'video' && !!mediaUrlForType;
+
+    // Precio final: fuente única — mismo valor que muestra la UI (y el
+    // que recalcula create_advertisement_order server-side, sql/612).
+    const finalPrice = calcFinalPrice({ pkg, locationType, isVideo: isVideoPay });
+
+    // Fallback de título para tipos simples (auto-rellenado por useEffect)
+    const effectiveTitle = title.trim() || (
+      type === 'sponsored_group' ? (userGroups[0]?.name ?? 'Grupo Destacado') : 'Anuncio en Perfil'
+    );
+
+    console.log('[PAYMENT]', {
+      type, finalPrice,
+      pkg: { id: pkg.id, days: pkg.duration_days },
+      locationType, isVideoPay,
+    });
+
+    const { data: orderData, error: orderErr } = await supabase.rpc('create_advertisement_order', {
+      p_type:             type,
+      p_title:            effectiveTitle,
+      p_subtitle:         subtitle.trim() || null,
+      p_button_text:      buttonText.trim() || 'Contratar',
+      p_media_url:        mediaUrlForType ?? null,
+      p_media_type:       mediaUrlForType ? mediaType : 'none',
+      p_package_id:       pkg.id,
+      p_link_type:        resolvedLinkType,
+      p_link_id:          resolvedLinkId,
+      p_location_type:    locationType,
+      p_locations:        (locationType === 'city' || locationType === 'multi_city') && locationCities.length > 0
+                            ? locationCities
+                            : null,
+      p_duration_seconds: durationSeconds ?? null,
+      p_youtube_url:      resolvedYoutube,
+      p_custom_days:      null,
+      p_total_price:      finalPrice,
+      p_target_states:    (type === 'banner_home' || type === 'profile_ad')
+                            && locationType !== 'international'
+                            && targetStates.length > 0
+                            ? targetStates
+                            : null,
+      p_target_country:   locationType === 'international' ? (targetCountry ?? 'global') : null,
+      p_is_video:         isVideoPay,
+    } as any);
+
+    console.log('[handlePay] order creada:', orderData, 'error:', orderErr);
+
+    if (orderErr) return { ok: false, error: orderErr.message };
+    if (!orderData?.ok) {
+      if (orderData?.error === 'no_capacity') {
+        const fl = (orderData?.full_states ?? []) as string[];
+        return { ok: false, error: fl.length > 0
+          ? `Ya no hay espacio de publicidad en: ${fl.join(', ')}. Vuelve cuando se libere un lugar.`
+          : 'Ya no hay espacios de publicidad nacional/internacional por ahora. Intenta por estado.' };
+      }
+      if (orderData?.error === 'price_below_minimum') {
+        return { ok: false, error: `El precio mínimo para esta publicidad es $${orderData?.minimum}.` };
+      }
+      if (orderData?.error === 'phone_number_not_allowed') {
+        return { ok: false, error: 'Por seguridad, no se permiten números de teléfono en el título ni en el subtítulo.' };
+      }
+      if (orderData?.error === 'clients_cannot_advertise') {
+        return { ok: false, error: 'Los clientes no pueden comprar publicidad en este momento.' };
+      }
+      return { ok: false, error: orderData?.error ?? 'No se pudo crear el anuncio' };
+    }
+
+    return { ok: true, adId: orderData.ad_id as string, price: finalPrice };
+  };
+
+  // Cobra UN anuncio ya creado vía Stripe PaymentSheet — extraído para poder
+  // llamarlo dos veces seguidas (banner + perfil) con la misma lógica.
+  const payViaStripe = async (adId: string): Promise<{ ok: true } | { ok: false; cancelled?: boolean; error?: string }> => {
+    const { data: { session: paySession } } = await supabase.auth.getSession();
+    if (!paySession) return { ok: false, error: 'Sesión expirada. Vuelve a iniciar sesión.' };
+    const { data: stripeData, error: stripeErr } = await supabase.functions.invoke('create-ad-payment', {
+      body: { ad_id: adId },
+      headers: { Authorization: `Bearer ${paySession.access_token}` },
+    });
+    // No loguear stripeData completo: contiene el client_secret de Stripe
+    console.log('[payViaStripe] ok:', !!(stripeData as any)?.client_secret, 'error:', stripeErr?.message ?? 'none');
+    if (stripeErr) return { ok: false, error: `Error de función: ${stripeErr.message ?? JSON.stringify(stripeErr)}` };
+    if (!stripeData) return { ok: false, error: 'Sin respuesta del servidor de pagos.' };
+    if ((stripeData as any).error) return { ok: false, error: `Stripe Error: ${(stripeData as any).error}` };
+
+    const clientSecret: string = (stripeData as any).client_secret;
+    if (!clientSecret) return { ok: false, error: 'No se recibió el token de pago.' };
+
+    const { error: initError } = await initPaymentSheet({
+      // Sin returnURL, Stripe esconde del Payment Sheet los metodos que
+      // salen de la app y regresan (3D Secure del banco, entre otros).
+      // El esquema es el de app.json -> expo.scheme.
+      returnURL: 'daricefy://stripe-redirect',
+      paymentIntentClientSecret: clientSecret,
+      merchantDisplayName: 'Daricefy Ads',
+      style: 'alwaysDark',
+    });
+    if (initError) return { ok: false, error: `Error al inicializar pago: ${initError.message}` };
+
+    const { error: payError } = await presentPaymentSheet();
+    if (payError) {
+      if (payError.code === 'Canceled') return { ok: false, cancelled: true };
+      return { ok: false, error: payError.message };
+    }
+    return { ok: true };
+  };
+
   const handlePay = async () => {
     if (!adType) {
       Alert.alert('Error', 'Selecciona el tipo de anuncio.');
@@ -438,6 +762,10 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
     // Para tipos simples el título se auto-rellena; para banner_home es obligatorio
     if (!title.trim() && !isSimpleAdType(adType)) {
       Alert.alert('Error', 'Escribe un título para tu anuncio.');
+      return;
+    }
+    if (alsoType && !alsoPackage) {
+      Alert.alert('Error', `No hay un paquete de ${selectedPackage.duration_days} días para ${AD_TYPES.find(t => t.type === alsoType)?.label}. Elige otra duración.`);
       return;
     }
     // 📜 Declaración de derechos ANTES de pagar (Términos §6): la
@@ -455,112 +783,35 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
     if (!rightsOk) return;
     setPaying(true);
     try {
-      // 🚦 CUPO: preguntar ANTES de cobrar si hay lugar donde saldría el
-      // anuncio (por estado; nacional/internacional usa la bolsa global).
-      // El candado real también vive en create_advertisement_order.
-      const checkStates = locationType === 'international'
-        ? null
-        : (targetStates.length > 0 ? targetStates : null);
-      const { data: avail } = await supabase.rpc('check_ad_availability', {
-        p_type:   adType,
-        p_states: checkStates,
-      });
-      if (avail && avail.ok === false && avail.error === 'no_capacity') {
-        const fullList = (avail.full_states ?? []) as string[];
-        Alert.alert(
-          '📢 Espacios llenos',
-          avail.scope === 'global'
-            ? 'Por ahora ya no hay lugares para publicidad nacional/internacional de este tipo. Intenta por estado, o vuelve cuando se libere un espacio.'
-            : `Ya no hay lugares de este tipo de publicidad en: ${fullList.join(', ')}.\n\nQuita esos estados o vuelve cuando se libere un espacio (se liberan al vencer las campañas activas).`,
-        );
-        return;
-      }
-      // Paso 1: Crear el registro del anuncio
-      const resolvedLinkType = adType === 'sponsored_group' ? 'group' : linkType;
-      // Para sponsored_group: link_id = el grupo del usuario (sin él, approve_ad no crea
-      // el registro en sponsored_groups y el grupo nunca aparece como destacado).
-      const resolvedLinkId   = adType === 'sponsored_group'
-        ? (userGroups[0]?.id ?? null)
-        : (linkType === 'group' ? linkGroupId : null);
-      const resolvedYoutube  = linkType === 'video' ? youtubeUrl.trim() || null : null;
+      // Paso 1: Crear el/los registro(s) del anuncio ANTES de pedir método
+      // de pago — así el total mostrado ya incluye ambos si eligió "también".
+      const primary = await createOrderFor(adType, mediaUrl, selectedPackage);
+      if (!primary.ok) throw new Error(primary.error);
 
-      const isVideoPay = mediaType === 'video';
-
-      // Precio final: fuente única — mismo valor que muestra la UI (y el
-      // que recalcula create_advertisement_order server-side, sql/612).
-      const finalPrice = calcFinalPrice({
-        pkg: selectedPackage,
-        locationType,
-        isVideo: isVideoPay,
-      });
-
-      // Fallback de título para tipos simples (auto-rellenado por useEffect)
-      const effectiveTitle = title.trim() || (
-        adType === 'sponsored_group' ? (userGroups[0]?.name ?? 'Grupo Destacado') : 'Anuncio en Perfil'
-      );
-
-      console.log('[PAYMENT]', {
-        type:       adType,
-        finalPrice,
-        pkg:        { id: selectedPackage.id, days: selectedPackage.duration_days },
-        locationType, isVideoPay,
-      });
-
-      const { data: orderData, error: orderErr } = await supabase.rpc('create_advertisement_order', {
-        p_type:             adType,
-        p_title:            effectiveTitle,
-        p_subtitle:         subtitle.trim() || null,
-        p_button_text:      buttonText.trim() || 'Contratar',
-        p_media_url:        mediaUrl ?? null,
-        p_media_type:       mediaType,
-        p_package_id:       selectedPackage.id,
-        p_link_type:        resolvedLinkType,
-        p_link_id:          resolvedLinkId,
-        p_location_type:    locationType,
-        p_locations:        (locationType === 'city' || locationType === 'multi_city') && locationCities.length > 0
-                              ? locationCities
-                              : null,
-        p_duration_seconds: durationSeconds ?? null,
-        p_youtube_url:      resolvedYoutube,
-        p_custom_days:      null,
-        p_total_price:      finalPrice,
-        p_target_states:    (adType === 'banner_home' || adType === 'profile_ad')
-                              && locationType !== 'international'
-                              && targetStates.length > 0
-                              ? targetStates
-                              : null,
-        p_target_country:   locationType === 'international' ? (targetCountry ?? 'global') : null,
-        p_is_video:         isVideoPay,
-      } as any);
-
-      console.log('[handlePay] order creada:', orderData, 'error:', orderErr);
-
-      if (orderErr) throw new Error(orderErr.message);
-      if (!orderData?.ok) {
-        if (orderData?.error === 'no_capacity') {
-          const fl = (orderData?.full_states ?? []) as string[];
-          throw new Error(fl.length > 0
-            ? `Ya no hay espacio de publicidad en: ${fl.join(', ')}. Vuelve cuando se libere un lugar.`
-            : 'Ya no hay espacios de publicidad nacional/internacional por ahora. Intenta por estado.');
+      let secondaryAdId: string | null = null;
+      let secondaryPrice = 0;
+      if (alsoType && alsoPackage) {
+        const secondary = await createOrderFor(alsoType, mediaUrlAlso, alsoPackage);
+        if (secondary.ok) {
+          secondaryAdId = secondary.adId;
+          secondaryPrice = secondary.price;
+        } else {
+          // El banner (primario) ya se creó bien — no perderlo por que el
+          // segundo falle; se avisa y se sigue solo con el primero.
+          Alert.alert(
+            `Tu ${AD_TYPES.find(t => t.type === adType)?.label} se creó, pero no tu ${AD_TYPES.find(t => t.type === alsoType)?.label}`,
+            secondary.error,
+          );
         }
-        if (orderData?.error === 'price_below_minimum') {
-          throw new Error(`El precio mínimo para esta publicidad es $${orderData?.minimum}.`);
-        }
-        if (orderData?.error === 'phone_number_not_allowed') {
-          throw new Error('Por seguridad, no se permiten números de teléfono en el título ni en el subtítulo.');
-        }
-        if (orderData?.error === 'clients_cannot_advertise') {
-          throw new Error('Los clientes no pueden comprar publicidad en este momento.');
-        }
-        throw new Error(orderData?.error ?? 'No se pudo crear el anuncio');
       }
 
-      const adId = orderData.ad_id as string;
+      const totalPrice = primary.price + secondaryPrice;
 
       // Paso 1.5: elegir método — Stripe (tarjeta), Conekta (OXXO/SPEI) o,
       // para el paquete más largo de Destacado (15 días, sql/612), una
-      // suscripción que se renueva sola.
-      const offerSub = adType === 'sponsored_group'
+      // suscripción que se renueva sola (nunca coexiste con "también": el
+      // Destacado no pasa por el selector de tipo de esta pantalla).
+      const offerSub = adType === 'sponsored_group' && !alsoType
         && selectedPackage.duration_days === 15;
       const payMode = await new Promise<'stripe' | 'conekta' | 'sub' | null>(resolve => {
         const buttons: any[] = [
@@ -572,8 +823,10 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
           buttons.push({ text: '🔁 Mensual — se renueva solo', onPress: () => resolve('sub') });
         }
         Alert.alert(
-          `Pagar $${finalPrice.toLocaleString('es-MX')} MXN`,
-          '¿Cómo quieres pagar tu anuncio?',
+          `Pagar $${totalPrice.toLocaleString('es-MX')} MXN`,
+          secondaryAdId
+            ? '¿Cómo quieres pagar tus 2 anuncios? (banner + perfil, un cargo por cada uno)'
+            : '¿Cómo quieres pagar tu anuncio?',
           buttons,
         );
       });
@@ -581,8 +834,17 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
 
       if (payMode === 'conekta') {
         // El webhook confirma y deja el anuncio en revisión — igual que Stripe
-        const res = await startPromoConektaCheckout('ad', adId);
+        const res = await startPromoConektaCheckout('ad', primary.adId);
         if (!res.ok) throw new Error(res.error ?? 'No se pudo iniciar el pago');
+        if (secondaryAdId) {
+          const res2 = await startPromoConektaCheckout('ad', secondaryAdId);
+          if (!res2.ok) {
+            Alert.alert(
+              'Un anuncio quedó pendiente',
+              'El primero se procesó bien, pero el segundo no se pudo iniciar. Contáctanos si no se resuelve solo.',
+            );
+          }
+        }
         Alert.alert(
           '⏳ Esperando confirmación',
           'Con tarjeta se acredita en segundos; con OXXO o SPEI, cuando hagas el depósito. Al acreditarse, tu anuncio pasa a revisión y te avisamos cuando se apruebe.',
@@ -597,7 +859,7 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
         const { data: { session: subSession } } = await supabase.auth.getSession();
         if (!subSession) throw new Error('Sesión expirada. Vuelve a iniciar sesión.');
         const { data: subData, error: subErr } = await supabase.functions.invoke('create-promo-subscription', {
-          body:    { kind: 'sponsored', ad_id: adId },
+          body:    { kind: 'sponsored', ad_id: primary.adId },
           headers: { Authorization: `Bearer ${subSession.access_token}` },
         });
         if (subErr) throw new Error(subErr.message ?? 'Error de función');
@@ -606,6 +868,10 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
         if (!subSecret) throw new Error('No se recibió el token de pago.');
 
         const { error: subInitErr } = await initPaymentSheet({
+      // Sin returnURL, Stripe esconde del Payment Sheet los metodos que
+      // salen de la app y regresan (3D Secure del banco, entre otros).
+      // El esquema es el de app.json -> expo.scheme.
+      returnURL: 'daricefy://stripe-redirect',
           paymentIntentClientSecret: subSecret,
           merchantDisplayName:       'Daricefy Ads',
           style:                     'alwaysDark',
@@ -627,42 +893,26 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
         return;
       }
 
-      // Paso 2: Crear PaymentIntent en Stripe
-      const { data: { session: paySession } } = await supabase.auth.getSession();
-      if (!paySession) throw new Error('Sesión expirada. Vuelve a iniciar sesión.');
-      const { data: stripeData, error: stripeErr } = await supabase.functions.invoke('create-ad-payment', {
-        body: { ad_id: adId },
-        headers: { Authorization: `Bearer ${paySession.access_token}` },
-      });
+      // Stripe — anuncio primario
+      const pay1 = await payViaStripe(primary.adId);
+      if (!pay1.ok) {
+        if (pay1.cancelled) { Alert.alert('Pago cancelado', 'Puedes intentarlo de nuevo cuando quieras.'); return; }
+        throw new Error(pay1.error ?? 'No se pudo procesar el pago.');
+      }
 
-      // No loguear stripeData completo: contiene el client_secret de Stripe
-      console.log('[handlePay] ok:', !!(stripeData as any)?.client_secret, 'error:', stripeErr?.message ?? 'none');
-
-      if (stripeErr) throw new Error(`Error de función: ${stripeErr.message ?? JSON.stringify(stripeErr)}`);
-      if (!stripeData) throw new Error('Sin respuesta del servidor de pagos.');
-      if (stripeData.error) throw new Error(`Stripe Error: ${stripeData.error}`);
-
-      const clientSecret: string = stripeData.client_secret;
-      if (!clientSecret) throw new Error('No se recibió el token de pago.');
-
-      // Paso 3: Inicializar PaymentSheet de Stripe
-      const { error: initError } = await initPaymentSheet({
-        paymentIntentClientSecret: clientSecret,
-        merchantDisplayName: 'Daricefy Ads',
-        style: 'alwaysDark',
-      });
-
-      if (initError) throw new Error(`Error al inicializar pago: ${initError.message}`);
-
-      // Paso 4: Mostrar hoja de pago nativa
-      const { error: payError } = await presentPaymentSheet();
-
-      if (payError) {
-        if (payError.code === 'Canceled') {
-          Alert.alert('Pago cancelado', 'Puedes intentarlo de nuevo cuando quieras.');
+      // Stripe — anuncio secundario (si aplica), UN cargo aparte
+      if (secondaryAdId) {
+        const pay2 = await payViaStripe(secondaryAdId);
+        if (!pay2.ok) {
+          Alert.alert(
+            'Un pago quedó pendiente',
+            pay2.cancelled
+              ? 'Tu primer anuncio ya se pagó y quedó en revisión. El segundo no se completó — puedes intentarlo de nuevo pronto.'
+              : `Tu primer anuncio ya se pagó y quedó en revisión. El segundo no: ${pay2.error}`,
+          );
+          setSuccess(true); // al menos uno sí se procesó
           return;
         }
-        throw new Error(payError.message);
       }
 
       setSuccess(true);
@@ -678,10 +928,13 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
   const canGoNext = () => {
     if (step === 0) return adType !== null;
     if (step === 1) return (
-      title.trim().length >= 3 && !uploading &&
+      title.trim().length >= 3 && !uploading && !uploadingAlso &&
       !titleError && !subtitleError &&
       !(linkType === 'group' && userGroups.length > 0 && linkGroupId === null) &&
-      !(linkType === 'video' && !isValidYoutubeUrl(youtubeUrl))
+      !(linkType === 'video' && !isValidYoutubeUrl(youtubeUrl)) &&
+      // Si eligió "también", esa segunda imagen recortada es obligatoria
+      // antes de seguir — si no, ese anuncio se crearía sin foto.
+      !(alsoType && mediaType === 'image' && !mediaUrlAlso)
     );
     if (step === 2) {
       if (locationType === 'national' || locationType === 'international') return true;
@@ -850,7 +1103,7 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                   <Pressable
                     key={at.type}
                     style={[s.typeCard, adType === at.type && { borderColor: at.color, backgroundColor: `${at.color}10` }]}
-                    onPress={() => setAdType(at.type)}
+                    onPress={() => { setAdType(at.type); setAlsoType(null); }}
                   >
                     <View style={[s.typeEmoji, { backgroundColor: `${at.color}20` }]}>
                       <Text style={{ fontSize: 26 }}>{at.emoji}</Text>
@@ -872,6 +1125,28 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                     </Text>
                   </View>
                 )}
+
+                {/* "También" — petición 2026-09-20: poder subir el mismo
+                    contenido a banner Y perfil a la vez, no solo uno. Como
+                    aquí solo hay 2 tipos elegibles, "también" es el otro. */}
+                {(adType === 'banner_home' || adType === 'profile_ad') && (() => {
+                  const other = otherOf(adType)!;
+                  const otherInfo = AD_TYPES.find(t => t.type === other)!;
+                  const checked = alsoType === other;
+                  return (
+                    <Pressable
+                      style={[s.alsoRow, checked && { borderColor: COLORS.green, backgroundColor: 'rgba(0,230,118,0.06)' }]}
+                      onPress={() => setAlsoType(checked ? null : other)}
+                    >
+                      <View style={[s.alsoCheckbox, checked && s.alsoCheckboxOn]}>
+                        {checked && <CheckCircle size={14} color={COLORS.bg} />}
+                      </View>
+                      <Text style={s.alsoText}>
+                        También publicarlo como <Text style={{ color: otherInfo.color }}>{otherInfo.label}</Text>
+                      </Text>
+                    </Pressable>
+                  );
+                })()}
               </View>
             )}
 
@@ -886,43 +1161,109 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                 {/* ── Media picker ── */}
                 <Text style={s.label}>Imagen o Video <Text style={s.labelOptional}>(opcional)</Text></Text>
                 {mediaUri ? (
-                  <View style={s.mediaPreview}>
+                  <View>
                     {mediaType === 'image' && (
-                      <Image source={{ uri: mediaUri }} style={s.mediaImg} resizeMode="cover" />
+                      <Text style={s.mediaFrameCaption}>{labelFor(adType)}</Text>
                     )}
-                    {mediaType === 'video' && (
-                      <VideoPlayer
-                        uri={mediaUri!}
-                        style={s.mediaImg}
-                        contentFit="cover"
-                        nativeControls
-                      />
-                    )}
-                    {uploading && (
-                      <View style={s.mediaUploading}>
-                        <ActivityIndicator color={COLORS.green} />
-                        <Text style={s.mediaUploadingText}>Subiendo...</Text>
+                    <View style={[s.mediaPreview, { height: mediaType === 'image' ? CONTENT_W / ratioFor(adType) : 130 }]}>
+                      {mediaType === 'image' && (
+                        <Image source={{ uri: mediaUri }} style={s.mediaImg} resizeMode="cover" />
+                      )}
+                      {mediaType === 'video' && (
+                        <VideoPlayer
+                          uri={mediaUri!}
+                          style={s.mediaImg}
+                          contentFit="cover"
+                          nativeControls
+                        />
+                      )}
+                      {uploading && (
+                        <View style={s.mediaUploading}>
+                          <ActivityIndicator color={COLORS.green} />
+                          <Text style={s.mediaUploadingText}>Subiendo...</Text>
+                        </View>
+                      )}
+                      {!uploading && mediaUrl && (
+                        <View style={s.mediaReady}>
+                          <CheckCircle size={14} color={COLORS.green} />
+                          <Text style={s.mediaReadyText}>Listo</Text>
+                        </View>
+                      )}
+                      {mediaType === 'image' && rawPickUri && (
+                        <Pressable style={s.mediaRecrop} onPress={() => setCropTarget('primary')}>
+                          <Crop size={13} color="#fff" />
+                          <Text style={s.mediaRecropText}>Recortar de nuevo</Text>
+                        </Pressable>
+                      )}
+                      <Pressable style={s.mediaRemove} onPress={removeMedia}>
+                        <X size={16} color="#fff" />
+                      </Pressable>
+                    </View>
+
+                    {/* ── Segundo recorte, si eligió "también" en el paso 0 ── */}
+                    {alsoType && mediaType === 'image' && (
+                      <View style={{ marginTop: 14 }}>
+                        <Text style={s.mediaFrameCaption}>{labelFor(alsoType)}</Text>
+                        {mediaUriAlso ? (
+                          <View style={[s.mediaPreview, { height: CONTENT_W / ratioFor(alsoType) }]}>
+                            <Image source={{ uri: mediaUriAlso }} style={s.mediaImg} resizeMode="cover" />
+                            {uploadingAlso && (
+                              <View style={s.mediaUploading}>
+                                <ActivityIndicator color={COLORS.green} />
+                                <Text style={s.mediaUploadingText}>Subiendo...</Text>
+                              </View>
+                            )}
+                            {!uploadingAlso && mediaUrlAlso && (
+                              <View style={s.mediaReady}>
+                                <CheckCircle size={14} color={COLORS.green} />
+                                <Text style={s.mediaReadyText}>Listo</Text>
+                              </View>
+                            )}
+                            <Pressable style={s.mediaRecrop} onPress={() => setCropTarget('also')}>
+                              <Crop size={13} color="#fff" />
+                              <Text style={s.mediaRecropText}>Recortar de nuevo</Text>
+                            </Pressable>
+                          </View>
+                        ) : (
+                          <Pressable
+                            style={s.mediaMissingCrop}
+                            onPress={() => setCropTarget('also')}
+                          >
+                            <Crop size={18} color="#FF6D00" />
+                            <Text style={s.mediaMissingCropText}>
+                              Falta recortar la imagen para {AD_TYPES.find(t => t.type === alsoType)?.label}
+                            </Text>
+                          </Pressable>
+                        )}
                       </View>
                     )}
-                    {!uploading && mediaUrl && (
-                      <View style={s.mediaReady}>
-                        <CheckCircle size={14} color={COLORS.green} />
-                        <Text style={s.mediaReadyText}>Listo</Text>
-                      </View>
-                    )}
-                    <Pressable style={s.mediaRemove} onPress={removeMedia}>
-                      <X size={16} color="#fff" />
-                    </Pressable>
                   </View>
                 ) : (
                   <>
                     <View style={s.mediaPicker}>
-                      <Pressable style={s.mediaPickBtn} onPress={() => pickMedia('image')}>
-                        <ImageIcon size={22} color={COLORS.green} />
-                        <Text style={s.mediaPickText}>Imagen</Text>
+                      <Pressable
+                        style={[s.mediaPickBtn, preparingImage && { opacity: 0.6 }]}
+                        onPress={() => pickMedia('image')}
+                        disabled={preparingImage}
+                      >
+                        {preparingImage ? (
+                          <>
+                            <ActivityIndicator color={COLORS.green} />
+                            <Text style={s.mediaPickText}>Preparando...</Text>
+                          </>
+                        ) : (
+                          <>
+                            <ImageIcon size={22} color={COLORS.green} />
+                            <Text style={s.mediaPickText}>Imagen</Text>
+                          </>
+                        )}
                       </Pressable>
                       <View style={s.mediaDivider} />
-                      <Pressable style={s.mediaPickBtn} onPress={() => pickMedia('video')}>
+                      <Pressable
+                        style={[s.mediaPickBtn, preparingImage && { opacity: 0.4 }]}
+                        onPress={() => pickMedia('video')}
+                        disabled={preparingImage}
+                      >
                         <Video size={22} color={COLORS.muted2} />
                         <Text style={[s.mediaPickText, { color: COLORS.muted2 }]}>Video</Text>
                       </Pressable>
@@ -1319,6 +1660,15 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                       const est = isSimple
                         ? calcSimpleEstimates(adType, pkg.duration_days, null)
                         : null;
+                      // Si eligió "también", mostrar de una vez el precio
+                      // combinado con el paquete de la MISMA duración del
+                      // segundo tipo — para que no le sorprenda el total al pagar.
+                      const alsoPkgForThis = alsoType
+                        ? alsoPackages.find(p => p.duration_days === pkg.duration_days) ?? null
+                        : null;
+                      const alsoFinalPrice = alsoPkgForThis
+                        ? calcFinalPrice({ pkg: alsoPkgForThis, locationType, isVideo: false })
+                        : null;
                       return (
                         <Pressable
                           key={pkg.id}
@@ -1368,6 +1718,17 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                             </View>
                           </View>
 
+                          {alsoFinalPrice != null && (
+                            <View style={s.pkgAlsoRow}>
+                              <Text style={s.pkgAlsoText}>
+                                + ${alsoFinalPrice.toLocaleString('es-MX', { minimumFractionDigits: 0 })} MXN por {AD_TYPES.find(t => t.type === alsoType)?.label}
+                              </Text>
+                              <Text style={s.pkgAlsoTotal}>
+                                Total: ${(finalPrice + alsoFinalPrice).toLocaleString('es-MX', { minimumFractionDigits: 0 })} MXN
+                              </Text>
+                            </View>
+                          )}
+
                           {/* Bloque de valor percibido — solo tipos simples */}
                           {isSimple && est && (
                             <View style={s.simpleValueBox}>
@@ -1410,12 +1771,16 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                       {adType === 'sponsored_group' ? '⭐ Grupo Destacado'
                         : adType === 'profile_ad'   ? '👤 Anuncio en Perfiles'
                         : (AD_TYPES.find(t => t.type === adType)?.label ?? adType)}
+                      {alsoType ? ` + ${AD_TYPES.find(t => t.type === alsoType)?.label}` : ''}
                     </Text>
                   </View>
                   {!isSimpleAdType(adType) && (
                     <>
                       {mediaUri && mediaType === 'image' && (
                         <Image source={{ uri: mediaUri }} style={s.summaryImg} resizeMode="cover" />
+                      )}
+                      {alsoType && mediaUriAlso && (
+                        <Image source={{ uri: mediaUriAlso }} style={[s.summaryImg, { marginTop: 8 }]} resizeMode="cover" />
                       )}
                       <View style={s.summaryRow}>
                         <Text style={s.summaryKey}>Título</Text>
@@ -1462,11 +1827,15 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                 {selectedPackage && (() => {
                   const lMult    = LOCATION_MULT[locationType];
                   const isVideoSummary = mediaType === 'video';
-                  const totalPrice = calcFinalPrice({
+                  const primaryPrice = calcFinalPrice({
                     pkg: selectedPackage,
                     locationType,
                     isVideo: isVideoSummary,
                   });
+                  const alsoPrice = alsoPackage
+                    ? calcFinalPrice({ pkg: alsoPackage, locationType, isVideo: false })
+                    : 0;
+                  const totalPrice = primaryPrice + alsoPrice;
                   return (
                     <View style={s.summaryCard}>
                       <Text style={s.summarySection}>Paquete seleccionado</Text>
@@ -1492,6 +1861,12 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                         <View style={s.summaryRow}>
                           <Text style={s.summaryKey}>Video</Text>
                           <Text style={[s.summaryVal, { color: '#F59E0B' }]}>+35%</Text>
+                        </View>
+                      )}
+                      {alsoPackage && (
+                        <View style={s.summaryRow}>
+                          <Text style={s.summaryKey}>+ {AD_TYPES.find(t => t.type === alsoType)?.label}</Text>
+                          <Text style={s.summaryVal}>${alsoPrice.toLocaleString('es-MX', { minimumFractionDigits: 0 })} MXN</Text>
                         </View>
                       )}
                       <View style={[s.summaryRow, s.summaryRowTotal]}>
@@ -1566,17 +1941,20 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
                     <ActivityIndicator color="#000" />
                   ) : (
                     <Text style={s.payBtnText}>
-                      💳 Pagar ${selectedPackage ? calcFinalPrice({
-                        pkg:      selectedPackage,
-                        locationType,
-                        isVideo:  mediaType === 'video',
-                      }).toLocaleString('es-MX') : 0} MXN
+                      💳 Pagar ${(() => {
+                        if (!selectedPackage) return 0;
+                        const primary = calcFinalPrice({ pkg: selectedPackage, locationType, isVideo: mediaType === 'video' });
+                        const also = alsoPackage ? calcFinalPrice({ pkg: alsoPackage, locationType, isVideo: false }) : 0;
+                        return (primary + also).toLocaleString('es-MX');
+                      })()} MXN
                     </Text>
                   )}
                 </Pressable>
 
                 <Text style={s.payNote}>
-                  Pago único: eliges tarjeta, OXXO o SPEI al continuar. Solo la opción "Mensual" del Destacado se renueva sola cada mes (cancelas cuando quieras).
+                  {alsoPackage
+                    ? 'Son 2 cargos por separado (uno por banner, uno por perfil) — eliges tarjeta, OXXO o SPEI al continuar.'
+                    : 'Pago único: eliges tarjeta, OXXO o SPEI al continuar. Solo la opción "Mensual" del Destacado se renueva sola cada mes (cancelas cuando quieras).'}
                 </Text>
               </View>
             )}
@@ -1602,6 +1980,17 @@ export default function CreateAdvertisementScreen({ navigation, route }: any) {
           </View>
         )}
       </SafeAreaView>
+
+      <ImageCropperModal
+        visible={cropTarget !== null && !!rawPickUri}
+        imageUri={rawPickUri}
+        imageWidth={rawPickW}
+        imageHeight={rawPickH}
+        aspectRatio={ratioFor(cropTarget === 'also' ? alsoType : adType)}
+        frameLabel={labelFor(cropTarget === 'also' ? alsoType : adType)}
+        onCancel={handleCropCancel}
+        onDone={handleCropDone}
+      />
     </View>
   );
 }
@@ -1660,6 +2049,21 @@ const s = StyleSheet.create({
     padding: 14, marginTop: 8,
   },
   noticeText: { fontFamily: FONTS.body, fontSize: 13, color: '#FFD700', lineHeight: 20 },
+
+  // "También publicarlo como..." (banner + perfil a la vez)
+  alsoRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 12,
+    backgroundColor: COLORS.card, borderRadius: RADIUS.lg,
+    borderWidth: 1, borderColor: COLORS.border,
+    padding: 14, marginTop: 4,
+  },
+  alsoCheckbox: {
+    width: 22, height: 22, borderRadius: 6,
+    borderWidth: 1.5, borderColor: COLORS.border,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  alsoCheckboxOn: { backgroundColor: COLORS.green, borderColor: COLORS.green },
+  alsoText: { flex: 1, fontFamily: FONTS.bodyMedium, fontSize: 13.5, color: COLORS.text },
 
   // Precio preview por opción de ubicación
   locPriceHint: {
@@ -1752,7 +2156,7 @@ const s = StyleSheet.create({
   mediaPreview: {
     borderRadius: RADIUS.lg, overflow: 'hidden',
     borderWidth: 1, borderColor: COLORS.border,
-    height: 130, backgroundColor: COLORS.card,
+    backgroundColor: COLORS.card,
     justifyContent: 'center', alignItems: 'center',
   },
   mediaImg:    { width: '100%', height: '100%', position: 'absolute' },
@@ -1776,6 +2180,24 @@ const s = StyleSheet.create({
     width: 28, height: 28, borderRadius: 14,
     backgroundColor: 'rgba(0,0,0,0.7)', alignItems: 'center', justifyContent: 'center',
   },
+  mediaFrameCaption: {
+    fontFamily: FONTS.bodyMedium, fontSize: 11.5, color: COLORS.muted2,
+    marginBottom: 6,
+  },
+  mediaRecrop: {
+    position: 'absolute', bottom: 8, right: 8,
+    flexDirection: 'row', alignItems: 'center', gap: 6,
+    backgroundColor: 'rgba(0,0,0,0.7)', borderRadius: 8,
+    paddingHorizontal: 10, paddingVertical: 6,
+  },
+  mediaRecropText: { fontFamily: FONTS.bodyMedium, fontSize: 11.5, color: '#fff' },
+  mediaMissingCrop: {
+    flexDirection: 'row', alignItems: 'center', gap: 10,
+    backgroundColor: 'rgba(255,109,0,0.08)', borderRadius: RADIUS.lg,
+    borderWidth: 1, borderColor: 'rgba(255,109,0,0.35)',
+    padding: 14,
+  },
+  mediaMissingCropText: { flex: 1, fontFamily: FONTS.bodyMedium, fontSize: 12.5, color: '#FF6D00' },
 
   // Security note
   securityNote: {
@@ -1850,6 +2272,15 @@ const s = StyleSheet.create({
   pkgPrice:        { fontFamily: FONTS.title, fontSize: 20, color: COLORS.text, marginLeft: 12 },
   pkgPriceActive:  { color: COLORS.green },
   pkgCurrency:     { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
+
+  // Precio combinado cuando eligió "también" (banner + perfil)
+  pkgAlsoRow: {
+    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
+    marginTop: 10, paddingTop: 10,
+    borderTopWidth: 1, borderTopColor: COLORS.border,
+  },
+  pkgAlsoText:  { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
+  pkgAlsoTotal: { fontFamily: FONTS.bodySemiBold, fontSize: 12.5, color: COLORS.green },
 
   emptyPkgs:     { alignItems: 'center', padding: 40, gap: 12 },
   emptyPkgsText: { fontFamily: FONTS.body, fontSize: 14, color: COLORS.muted, textAlign: 'center' },

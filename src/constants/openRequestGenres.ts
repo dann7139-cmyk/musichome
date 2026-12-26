@@ -1,0 +1,18 @@
+export const MUSIC_GENRES = [
+  { key: 'Norteño',           label: '🪗 Norteño' },
+  { key: 'Banda',             label: '🎺 Banda' },
+  { key: 'Mariachi',          label: '🎻 Mariachi' },
+  { key: 'Grupero',           label: '🎸 Grupero' },
+  { key: 'Cumbia',            label: '🥁 Cumbia' },
+  { key: 'Salsa',             label: '💃 Salsa' },
+  { key: 'Jazz',              label: '🎷 Jazz' },
+  { key: 'Rock',              label: '🤘 Rock' },
+  { key: 'Pop',               label: '🎤 Pop' },
+  { key: 'Regional Mexicano', label: '🇲🇽 Regional Mexicano' },
+  { key: 'Tropical',          label: '🌴 Tropical' },
+  { key: 'Ranchero',          label: '🤠 Ranchero' },
+  { key: 'Electrónica',       label: '🎧 Electrónica' },
+  { key: 'Barra de mixología', label: '🍸 Barra de mixología' },
+  { key: 'Sonido / Iluminación', label: '🔊 Luz y Sonido' },
+  { key: 'Otro',              label: '🎵 Otro' },
+];

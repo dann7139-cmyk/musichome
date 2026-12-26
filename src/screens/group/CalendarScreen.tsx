@@ -1,3 +1,4 @@
+import { isPaid } from '../../utils/calculations';
 import { ArrowLeft, ChevronLeft, ChevronRight } from 'lucide-react-native';
 import React, { useEffect, useRef, useState } from 'react';
 import {
@@ -90,12 +91,28 @@ export default function GroupCalendarScreen({ navigation }: any) {
       setBlockedDates(new Set(unavData.map((d: any) => d.date)));
     }
 
-    // Reservaciones activas
+    // Reservaciones activas.
+    //
+    // La lista debe ser la MISMA que la del motor: estados_que_ocupan()
+    // (sql/514:40-42) es la que decide si una reserva aporta `busy_range` y la
+    // que usa el predicado del candado `excl_group_busy_range` (sql/516:43).
+    // Faltaban tres de esos estados —`accepted`, `pending_payment` y
+    // `pending_group_confirmation`— y el más grave era `accepted`: es el estado
+    // con el que NACE toda reserva creada al aceptar una cotización
+    // (client_accept_quote, sql/757:243), o sea la vía principal de
+    // contratación. Resultado: el proveedor veía libre en su calendario un día
+    // que la base ya tenía bloqueado, y podía comprometerlo de nuevo para que
+    // luego el candado lo rechazara.
+    //
+    // No se incluye 'live' aunque sí esté en estados_que_ocupan(): ese valor
+    // NO existe en el CHECK de reservations.status (ver sql/692:31-32), así
+    // que pedirlo solo añadiría ruido.
     const { data: resData } = await supabase
       .from('reservations')
-      .select('event_date, status, group_earnings, event_time, address, client_id, quote_id, hours_count, quote:quotes!left(event_type, duration_hours)')
+      .select('event_date, status, group_earnings, event_time, payment_status, address, client_id, quote_id, hours_count, quote:quotes!left(event_type, duration_hours)')
       .eq('group_id', grp.id)
-      .in('status', ['pending', 'confirmed', 'in_progress']);
+      .in('status', ['pending', 'pending_payment', 'pending_group_confirmation',
+                     'accepted', 'confirmed', 'in_progress']);
 
     if (resData) {
       // Fetch client names separately
@@ -329,7 +346,7 @@ export default function GroupCalendarScreen({ navigation }: any) {
                   <DetailRow label="Tipo de evento" value={`${r.quote?.event_type ?? '—'}${r.quote?.duration_hours ? ` · ${r.quote.duration_hours}h` : ''}`} />
                   <DetailRow label="Fecha" value={r.event_date ?? '—'} />
                   {r.event_time && <DetailRow label="Hora" value={r.event_time} />}
-                  {r.address && <DetailRow label="Lugar" value={r.address} />}
+                  {isPaid(r.payment_status) && r.address && <DetailRow label="Lugar" value={r.address} />}
                   <View style={styles.earningsRow}>
                     <Text style={styles.detailLabel}>Tu ganancia</Text>
                     <Text style={styles.earningsValue}>${r.group_earnings?.toLocaleString() ?? '—'}</Text>

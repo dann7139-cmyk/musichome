@@ -52,7 +52,7 @@ const EVENT_TYPE_KEYS = ['fiesta_privada', 'boda', 'cumpleanos', 'graduacion', '
 const onlyDigits = (s: string) => s.replace(/[^0-9]/g, '');
 const TOTAL_STEPS = 2;
 
-export default function PartyBuilderScreen({ navigation }: any) {
+export default function PartyBuilderScreen({ navigation, route }: any) {
   const { t, i18n } = useTranslation();
   const dateLocale = i18n.language?.startsWith('en') ? 'en-US' : 'es-MX';
 
@@ -72,6 +72,12 @@ export default function PartyBuilderScreen({ navigation }: any) {
   const [endTime, setEndTime]     = useState('');
   const [guests, setGuests]       = useState('');
   const [budget, setBudget]       = useState('');
+
+  // Evento ya creado por esta pantalla. Mientras la fecha y la dirección no
+  // cambien, `client_create_event` (sql/690) reutiliza ese mismo evento en vez
+  // de crear otro — la lógica vive en la base y NO se duplica aquí. Esto sólo
+  // sirve para avisar al cliente de que está editando el mismo evento.
+  const [eventIdCreado, setEventIdCreado] = useState<string | null>(null);
 
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [mapOpen, setMapOpen]           = useState(false);
@@ -135,15 +141,29 @@ export default function PartyBuilderScreen({ navigation }: any) {
       return;
     }
 
+    setEventIdCreado(data.event_id);
+
     // A "¿Qué necesitas para tu fiesta?" (2026-10-05): esta pantalla se queda
     // dedicada a los datos básicos del evento y la selección de servicios vive
     // en PartyNeeds. El hub tradicional (EventCategoryPicker) sigue disponible
     // desde ahí con "Explorar por mi cuenta", y recibe exactamente los mismos
     // tres parámetros, así la cadena de sql/585 no pierde su contexto.
-    navigation.replace('PartyNeeds', {
-      eventId:      data.event_id,
-      eventDate:    eventDate,
-      eventAddress: address.trim(),
+    //
+    // `navigate` y no `replace` (cambio de 2026-10-11): con `replace` esta
+    // pantalla se eliminaba de la pila, así que no había forma de volver a
+    // editar la fecha o la dirección sin empezar de cero — y empezar de cero
+    // dejaba un evento huérfano cada vez. Dejándola montada, regresar conserva
+    // los 11 campos del formulario intactos.
+    //
+    // `seleccionInicial` devuelve las selecciones de servicios que PartyNeeds
+    // nos entregó al regresar. Hace el viaje de vuelta porque PartyNeeds SÍ se
+    // desmonta al salir de ella (React Navigation la saca de la pila), así que
+    // su estado no puede sobrevivir por sí solo.
+    navigation.navigate('PartyNeeds', {
+      eventId:          data.event_id,
+      eventDate:        eventDate,
+      eventAddress:     address.trim(),
+      seleccionInicial: route?.params?.seleccion ?? null,
     });
   };
 
@@ -289,6 +309,13 @@ export default function PartyBuilderScreen({ navigation }: any) {
               <Text style={s.hint}>{t('partyBuilder.budgetHint')}</Text>
 
               <View style={{ height: 8 }} />
+              {/* Sólo cuando ya existe un evento de esta sesión: avisa de que
+                  se está editando el mismo y declara la condición, para no
+                  esconder que cambiar la fecha o la dirección puede crear
+                  otro. La decisión de reutilizar la toma sql/690, no la UI. */}
+              {!!eventIdCreado && (
+                <Text style={s.reusingNote}>{t('partyBuilder.reusingEvent')}</Text>
+              )}
               <Button
                 label={t('partyBuilder.create')}
                 onPress={crear}
@@ -392,6 +419,15 @@ const s = StyleSheet.create({
   fieldLabel: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginBottom: 8 },
   hint:  { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, marginTop: -4, marginBottom: 16, lineHeight: 16 },
   footerNote: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, marginTop: 10, textAlign: 'center', lineHeight: 16 },
+  // Aviso de reutilización del evento. `flex` no hace falta: no va en una fila.
+  reusingNote: {
+    fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.green,
+    backgroundColor: 'rgba(0,230,118,0.08)',
+    borderWidth: 1, borderColor: 'rgba(0,230,118,0.3)',
+    borderRadius: RADIUS.md,
+    paddingHorizontal: 12, paddingVertical: 10,
+    marginBottom: 14, lineHeight: 16,
+  },
   currencyAdornment: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.muted2 },
 
   // Chips — mismo vocabulario que QuoteFormScreen, superficie card2 para

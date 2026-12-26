@@ -1,3 +1,4 @@
+import { packageEnd } from '../../utils/servicePackages';
 /**
  * QuoteFormScreen — Cliente solicita cotización personalizada a un grupo.
  * Mínimo 3 horas. El cliente elige el tipo de descanso en el formulario.
@@ -23,6 +24,8 @@ import { useTranslation } from 'react-i18next';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import TimePickerModal from '../../components/ui/TimePickerModal';
+import { MUSIC_GENRES } from '../../constants/openRequestGenres';
+import { addressReady } from '../../utils/quoteEntry';
 import MapAddressPicker, { AddressResult } from '../../components/ui/MapAddressPicker';
 import { analyzeMessage, PHONE_WARNING } from '../../utils/phoneFilter';
 import { checkGroupLogistics } from '../../utils/logistics';
@@ -113,7 +116,8 @@ const getBreakOptions = (t: TFn) => [
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 
 function SectionTitle({ children }: { children: React.ReactNode }) {
-  return <Text style={s.sectionTitle}>{children}</Text>;
+  return <Text style={s.sectionTitle}>{React.Children.map(children, child =>
+    typeof child === 'string' ? child.replace(/^\d+\.\s*/, '') : child)}</Text>;
 }
 
 function ChipRow<T extends string | number>({
@@ -225,6 +229,15 @@ export default function QuoteFormScreen({ route, navigation }: any) {
   const presetEventId      = route.params?.eventId ?? null;
   const presetEventDate    = route.params?.eventDate ?? null;
   const presetEventAddress = route.params?.eventAddress ?? null;
+  const scrollRef = React.useRef<React.ElementRef<typeof ScrollView>>(null);
+  const anchors = React.useRef<Record<number, number>>({});
+  const en = i18n.language.startsWith('en');
+  // Keep the package separate so editing the comment cannot change its price.
+  const presetPackageNote  = route.params?.presetPackageNote ?? null;
+  const fixedHours = route.params?.presetPackageHours ?? null;
+  const presetPackagePrice = route.params?.presetPackagePrice ?? null;
+  const presetPackages     = route.params?.presetPackages ?? null;
+  const presetPackageName  = route.params?.presetPackageName ?? null;
   const [soundContext, setSoundContext] = useState<{ has_prior_declarations: boolean; declared_by?: string[] } | null>(null);
   // sql/596 — este proveedor (`group`) ¿tiene horario de show que pueda
   // chocar con otro proveedor del mismo evento? Comida/brincolines/muebles no.
@@ -318,7 +331,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
     })();
   }, [group.id]);
   const [eventTime,    setEventTime]    = useState('');   // 'HH:MM'
-  const [duration,     setDuration]     = useState<number | null>(isFlatRate ? FLAT_RATE_DEFAULT_HOURS : null);
+  const [duration,     setDuration]     = useState<number | null>(fixedHours ?? (isFlatRate ? FLAT_RATE_DEFAULT_HOURS : null));
   const [numPersonas,  setNumPersonas]  = useState('');
   const [venueCovered, setVenueCovered] = useState<string | null>(null);
   const [venueSize,    setVenueSize]    = useState<string | null>(null);
@@ -326,7 +339,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
   const [comments,     setComments]     = useState('');
   const [commentsWarn, setCommentsWarn] = useState(false);
   // 🎁 Es un regalo (toggle opcional — cualquier reserva, local o de otra ciudad)
-  const [isGift,        setIsGift]        = useState(false);
+  const [isGift,        setIsGift]        = useState(!!route.params?.isGift);
   const [giftRecipient, setGiftRecipient] = useState('');
   const [giftContact,   setGiftContact]   = useState('');
   const [giftMessage,   setGiftMessage]   = useState('');
@@ -354,7 +367,15 @@ export default function QuoteFormScreen({ route, navigation }: any) {
   // proveedor conserva su propia declaración, esto es solo informativo.
   useEffect(() => {
     if (presetEventDate) setEventDate(presetEventDate);
-    if (presetEventAddress) setAddress(presetEventAddress);
+    if (presetEventAddress) {
+      setAddress(presetEventAddress);
+      setAddressConfirmed(false);
+      setShowManualAddress(true);
+      setLatitude(null);
+      setLongitude(null);
+      setMunicipio('');
+      setEstado('');
+    }
     if (!presetEventId) return;
     supabase.rpc('client_get_event_sound_context', { p_event_id: presetEventId })
       .then(({ data, error }) => {
@@ -415,9 +436,10 @@ export default function QuoteFormScreen({ route, navigation }: any) {
     setEstado(result.estado);
     setLatitude(result.latitude);
     setLongitude(result.longitude);
-    setAddressConfirmed(true);
+    const complete = !!(result.address.trim() && result.municipio.trim() && result.estado.trim());
+    setAddressConfirmed(complete);
     setMapPickerOpen(false);
-    setShowManualAddress(false);
+    setShowManualAddress(!complete);
   };
 
   const formatTime12h = (t: string) => {
@@ -439,6 +461,19 @@ export default function QuoteFormScreen({ route, navigation }: any) {
   };
 
   // ── Validación ───────────────────────────────────────────────────────────
+  const needsNewTime = proximityLevel === 'past' || (proximityLevel === 'block' && !bypassProximityBlock);
+  const manualReady = addressReady(address, municipio, estado);
+  const confirmManual = () => {
+    if (!manualReady) return;
+    onConfirmAddress({address: address.trim(), municipio: municipio.trim(), estado: estado.trim(),
+      city: municipio.trim(), latitude: null, longitude: null});
+  };
+  const editManual = () => {
+    setAddressConfirmed(false);
+    setShowManualAddress(true);
+    setLatitude(null);
+    setLongitude(null);
+  };
   const canSubmit = () =>
     !!eventType && address.trim() && municipio.trim() && estado.trim() &&
     addressConfirmed &&
@@ -449,8 +484,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
     // pregunta al cliente cuando el proveedor realmente carga equipo de
     // sonido (2026-09-05) — Comida/Renta/Payasos/Fotógrafos mandan 'no' fijo.
     (!showEquipmentSection && !showSoundOnly ? true : !!needsSound) &&
-    proximityLevel !== 'past' &&
-    (proximityLevel !== 'block' || bypassProximityBlock);
+    !needsNewTime && !commentsWarn && (!isGift || !!giftRecipient.trim());
 
   // ── Horarios del día: rangos ocupados y encaje con colchón ───────────────
   const rangesFor = (dateStr: string | null | undefined) =>
@@ -476,7 +510,29 @@ export default function QuoteFormScreen({ route, navigation }: any) {
     eventConflictRanges.some(r => startH < r.be && startH + durH > r.bs);
 
   // ── Enviar ───────────────────────────────────────────────────────────────
+  const submitLock = React.useRef(false);
+  const sent = React.useRef(false);
+  const openGenre = MUSIC_GENRES.find(g => g.key === group.genre);
+  const offerExpress = !!openGenre && !presetPackageName && !presetEventId && !isGift &&
+    !!eventDate && new Date(eventDate + 'T12:00:00').toDateString() === new Date().toDateString() &&
+    !!navigation.getState?.().routeNames.includes('OpenRequest');
+
   const handleSubmit = async () => {
+    if (submitLock.current || sent.current) return;
+    submitLock.current = true;
+    setLoading(true);
+    try {
+      await submitRequest();
+    } catch {
+      Alert.alert(en ? 'Check your requests' : 'Revisa tus solicitudes',
+        en ? 'Check whether this request was saved before trying again.' : 'Comprueba si se guardó la solicitud antes de volver a enviarla.');
+    } finally {
+      submitLock.current = false;
+      if (!sent.current) setLoading(false);
+    }
+  };
+
+  const submitRequest = async () => {
     if (!canSubmit()) {
       Alert.alert(t('quoteFormScreen.incompleteFieldsTitle'), t('quoteFormScreen.incompleteFieldsBody'));
       return;
@@ -495,31 +551,11 @@ export default function QuoteFormScreen({ route, navigation }: any) {
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) { Alert.alert(t('quoteFormScreen.error'), t('quoteFormScreen.sessionNotFound')); return; }
 
-    // sql/585 (Fase 1, ampliado 2026-09-06) — resolver SIEMPRE el contexto
-    // de evento al pedir una cotización, no solo cuando se llega desde
-    // "Agregar otro proveedor". Hallazgo real del cliente probando: pedir
-    // cotización a un 2º grupo obligaba a repetir fecha/dirección/necesidades
-    // desde cero porque la 1ª cotización nunca quedaba ligada a ningún
-    // evento. Con esto, toda cotización (la primera incluida) crea o
-    // reutiliza un event_id real — `events` ya existe hoy en producción
-    // (no depende de sql/585), así que esta parte funciona sin esperar
-    // ninguna autorización de SQL. Lo único que SÍ depende de sql/585 es
-    // que `client_get_my_events()` ya sepa ofrecer "¿agregar a tu evento
-    // activo?" para una cotización todavía pendiente (sin reserva) — hasta
-    // entonces, esta pregunta automática no aparece, pero el botón explícito
-    // "Agregar otro proveedor" SÍ funciona ya (viaja con presetEventId,
-    // sin pasar por esa RPC).
-    const activeEvents = presetEventId ? [] : await getClientActiveEvents();
-    let resolvedEventId = await resolveEventContext({ t, presetEventId, activeEvents });
-    if (!resolvedEventId) {
-      const { data: newEvent, error: newEventErr } = await supabase
-        .from('events')
-        .insert({ client_id: user.id, event_date: eventDate, event_time: eventTime || null, address: address.trim(), status: 'active' })
-        .select('id')
-        .single();
-      // Si falla, no bloquea el envío de la cotización — simplemente queda
-      // sin event_id, igual que el comportamiento de siempre.
-      if (!newEventErr && newEvent?.id) resolvedEventId = newEvent.id;
+    if (presetEventId && presetEventDate && presetEventDate !== eventDate) {
+      Alert.alert(en ? 'Different date' : 'La fecha no coincide',
+        en ? 'Select the original event date or start a separate request.' :
+          'Elige la fecha del evento original o inicia una solicitud aparte.');
+      return;
     }
 
     const insertPayload = {
@@ -533,7 +569,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
       longitude,
       event_date:      eventDate,
       event_time:      eventTime,
-      break_type:      breakType,
+      break_type:      presetPackageName ? 'D' : breakType,
       duration_hours:  duration!,
       num_personas:    parseInt(numPersonas),
       venue_covered:   venueCovered,
@@ -544,8 +580,13 @@ export default function QuoteFormScreen({ route, navigation }: any) {
       needs_lighting:  lightingNeeded,
       needs_stage:     stageNeeded,
       needs_led:       ledNeeded,
-      comments:        comments.trim() || null,
+      comments:        [presetPackageNote, comments.trim()].filter(Boolean).join('\n') || null,
       category_details: categoryDetails,
+      preset_package_price: presetPackagePrice,
+      preset_package_name:  presetPackageName,
+      // Lista de los paquetes elegidos (pueden ser varios y se suman) —
+      // quotes.package_options, sql/794. El precio de arriba es su suma.
+      package_options:      presetPackages,
       is_gift:         isGift,
       ...(isGift ? {
         gift_recipient_name:    giftRecipient.trim() || null,
@@ -555,81 +596,87 @@ export default function QuoteFormScreen({ route, navigation }: any) {
     };
 
     const sendQuote = async () => {
-    // sql/585 (Fase 1) — event_id todavía no es columna de `quotes` en
-    // producción (columna nueva de sql/585, no aplicado). Si resolvedEventId
-    // existe, se intenta incluirlo; si la columna no existe, se reintenta
-    // sin ese campo para no romper la cotización normal. PostgREST reporta
-    // columna desconocida como PGRST204 (schema cache), no como el 42703
-    // de Postgres — se aceptan ambos por si el insert llegara vía otra ruta.
-    let insertData: any = null;
-    let error: any = null;
-    if (resolvedEventId) {
-      const withEventId = await supabase.from('quotes').insert({ ...insertPayload, event_id: resolvedEventId }).select('id, status');
-      if (withEventId.error?.code === '42703' || withEventId.error?.code === 'PGRST204') {
-        const fallback = await supabase.from('quotes').insert(insertPayload).select('id, status');
-        insertData = fallback.data; error = fallback.error;
-      } else {
-        insertData = withEventId.data; error = withEventId.error;
+      if (sent.current) return;
+      // Only associate an event after the availability check and explicit confirmation.
+      const activeEvents = presetEventId ? [] :
+        (await getClientActiveEvents()).filter(ev => ev.event_date === eventDate);
+      let resolvedEventId = await resolveEventContext({ t, presetEventId, activeEvents });
+      if (!resolvedEventId) {
+        const { data: newEvent, error: newEventErr } = await supabase
+          .from('events')
+          .insert({ client_id: user.id, event_date: eventDate, event_time: eventTime || null, address: address.trim(), status: 'active' })
+          .select('id')
+          .single();
+        if (newEventErr || !newEvent?.id) {
+          Alert.alert(en ? 'Event not saved' : 'No se guardó el evento',
+            en ? 'Request not sent. Check the event details.' : 'Revisa los datos del evento. La solicitud no se envió.');
+          return;
+        }
+        resolvedEventId = newEvent.id;
       }
-    } else {
-      const res = await supabase.from('quotes').insert(insertPayload).select('id, status');
-      insertData = res.data; error = res.error;
-    }
-    setLoading(false);
+      const {data: insertData, error} = await supabase.from('quotes')
+        .insert({ ...insertPayload, event_id: resolvedEventId }).select('id, status');
+      if (!error) sent.current = true;
+      setLoading(false);
 
-    if (error) {
-      console.error('🔴 INSERT quote ERROR:', error);
-      // Guards anti-spam (sql/484) lanzan mensajes legibles — mostrarlos limpios
-      const emsg = error.message ?? '';
-      if (emsg.includes('cotizaciones') || emsg.includes('límite') || emsg.includes('limite')) {
-        Alert.alert(t('quoteFormScreen.waitMomentTitle'), emsg);
-      } else {
+      if (error) {
+        console.error('🔴 INSERT quote ERROR:', error);
+        // Guards anti-spam (sql/484) lanzan mensajes legibles — mostrarlos limpios
+        const emsg = error.message ?? '';
+        if (emsg.includes('cotizaciones') || emsg.includes('límite') || emsg.includes('limite')) {
+          Alert.alert(t('quoteFormScreen.waitMomentTitle'), emsg);
+        } else {
+          Alert.alert(
+            t('quoteFormScreen.errorDetailedTitle'),
+            `Code: ${error.code ?? '—'}\nMessage: ${emsg || '—'}\nDetails: ${error.details ?? '—'}\nHint: ${error.hint ?? '—'}`,
+          );
+        }
+      } else if (insertData?.[0]?.status === 'blocked_no_visa') {
+        // sql/657 — el grupo no tiene activada la visa de trabajo para
+        // eventos fuera de su país. La cotización se creó pero no le llega a
+        // nadie (queda solo como registro de demanda para el admin).
         Alert.alert(
-          t('quoteFormScreen.errorDetailedTitle'),
-          `Code: ${error.code ?? '—'}\nMessage: ${emsg || '—'}\nDetails: ${error.details ?? '—'}\nHint: ${error.hint ?? '—'}`,
+          'No disponible fuera de su país',
+          `${group.name} todavía no puede recibir solicitudes para eventos en otro país. Intenta con un grupo local, o contáctanos si crees que esto es un error.`,
+          [{ text: 'Entendido', onPress: () => navigation.goBack() }],
+        );
+      } else {
+        // Notificar — RPC server-side (sql/648, 2026-09-13). Antes esto era
+        // 4 inserts a mano desde el cliente, siempre al dueño del grupo.
+        // Ahora el RPC decide: si el grupo todavía está en "modo conserjería"
+        // (no maneja su cuenta), avisa a Daniel/admin_ops de su país en vez
+        // del dueño — el cliente nunca nota la diferencia.
+        const newQuoteId = insertData?.[0]?.id ?? null;
+        let noticeConfirmed = false;
+        if (newQuoteId) {
+          try {
+            const result = await supabase.rpc('notify_quote_request', { p_quote_id: newQuoteId });
+            noticeConfirmed = !result.error && result.data?.ok !== false;
+          } catch { /* The quote already exists. Do not submit it twice. */ }
+        }
+        // Si esta solicitud cae DESPUÉS de una tocada del grupo ese día, avisar:
+        // al grupo (que pregunte por horas extra de su evento actual) y al
+        // primer cliente (que decida pronto si querrá horas extra). Best-effort.
+        try {
+          const ranges = rangesFor(eventDate);
+          const h0 = parseInt(eventTime.split(':')[0], 10);
+          const hSel = h0 <= 2 ? h0 + 24 : h0;
+          if (ranges.some(r => hSel >= r.be)) {
+            void supabase.rpc('notify_prior_event_extra_hours', {
+              p_group_id:   group.id,
+              p_event_date: eventDate,
+              p_event_time: eventTime,
+            });
+          }
+        } catch {}
+
+        Alert.alert(
+          t('quoteFormScreen.requestSentTitle'),
+          noticeConfirmed ? t('quoteFormScreen.requestSentBody', { groupName: group.name })
+            : (en ? 'Request saved. Notification unconfirmed. Do not resend.' : 'Solicitud guardada. No pudimos confirmar el aviso. No la envíes de nuevo.'),
+          [{ text: t('quoteFormScreen.understood'), onPress: () => navigation.goBack() }],
         );
       }
-    } else if (insertData?.[0]?.status === 'blocked_no_visa') {
-      // sql/657 — el grupo no tiene activada la visa de trabajo para
-      // eventos fuera de su país. La cotización se creó pero no le llega a
-      // nadie (queda solo como registro de demanda para el admin).
-      Alert.alert(
-        'No disponible fuera de su país',
-        `${group.name} todavía no puede recibir solicitudes para eventos en otro país. Intenta con un grupo local, o contáctanos si crees que esto es un error.`,
-        [{ text: 'Entendido', onPress: () => navigation.goBack() }],
-      );
-    } else {
-      // Notificar — RPC server-side (sql/648, 2026-09-13). Antes esto era
-      // 4 inserts a mano desde el cliente, siempre al dueño del grupo.
-      // Ahora el RPC decide: si el grupo todavía está en "modo conserjería"
-      // (no maneja su cuenta), avisa a Daniel/admin_ops de su país en vez
-      // del dueño — el cliente nunca nota la diferencia.
-      const newQuoteId = insertData?.[0]?.id ?? null;
-      if (newQuoteId) {
-        await supabase.rpc('notify_quote_request', { p_quote_id: newQuoteId });
-      }
-      // Si esta solicitud cae DESPUÉS de una tocada del grupo ese día, avisar:
-      // al grupo (que pregunte por horas extra de su evento actual) y al
-      // primer cliente (que decida pronto si querrá horas extra). Best-effort.
-      try {
-        const ranges = rangesFor(eventDate);
-        const h0 = parseInt(eventTime.split(':')[0], 10);
-        const hSel = h0 <= 2 ? h0 + 24 : h0;
-        if (ranges.some(r => hSel >= r.be)) {
-          void supabase.rpc('notify_prior_event_extra_hours', {
-            p_group_id:   group.id,
-            p_event_date: eventDate,
-            p_event_time: eventTime,
-          });
-        }
-      } catch {}
-
-      Alert.alert(
-        t('quoteFormScreen.requestSentTitle'),
-        t('quoteFormScreen.requestSentBody', { groupName: group.name }),
-        [{ text: t('quoteFormScreen.understood'), onPress: () => navigation.goBack() }],
-      );
-    }
     };
 
     setLoading(true);
@@ -668,7 +715,14 @@ export default function QuoteFormScreen({ route, navigation }: any) {
         t('quoteFormScreen.tightTimeBody'),
         [
           { text: t('quoteFormScreen.changeTimeBtn'), style: 'cancel' },
-          { text: t('quoteFormScreen.sendAnywayBtn'), onPress: () => { setLoading(true); void sendQuote(); } },
+          { text: t('quoteFormScreen.sendAnywayBtn'), onPress: async () => {
+            if (submitLock.current || sent.current) return;
+            submitLock.current = true;
+            setLoading(true);
+            try { await sendQuote(); }
+            catch { Alert.alert(en ? 'Check your requests' : 'Revisa tus solicitudes antes de volver a enviar.'); }
+            finally { submitLock.current = false; setLoading(false); }
+          } },
         ],
       );
       return;
@@ -692,26 +746,30 @@ export default function QuoteFormScreen({ route, navigation }: any) {
 
       {/* ── Progreso ─────────────────────────────────────────────────────────── */}
       {(() => {
-        const sections = [
-          !!eventType,
-          !!(address.trim() && addressConfirmed),
-          !!eventDate,
-          !!eventTime,
-          !!duration,
-          !!breakType,
-          !!(numPersonas && parseInt(numPersonas, 10) > 0),
-          !!venueCovered,
-          !!venueSize,
-          (!showEquipmentSection && !showSoundOnly) ? true : !!needsSound,
-        ];
-        const completed = sections.filter(Boolean).length;
+        const steps = [
+          [1, !!eventType], [2, !!(address.trim() && municipio.trim() && estado.trim() && addressConfirmed)],
+          [3, !!eventDate], [4, !!eventTime && !needsNewTime], [5, !!duration],
+          [7, parseInt(numPersonas, 10) > 0], [8, !!venueCovered], [9, !!venueSize],
+          [10, !!needsSound], [11, !commentsWarn], [12, !!giftRecipient.trim()],
+        ] as const;
+        const sections = steps.filter(([id]) => !(id === 11 && !commentsWarn) && !(id === 12 && !isGift) && !(id === 5 && (isFlatRate || fixedHours)) &&
+          !(id === 10 && !showEquipmentSection && !showSoundOnly));
+        const completed = sections.filter(([,done]) => done).length;
         const total = sections.length;
+        const next = sections.find(([,done]) => !done)?.[0];
         return (
           <View style={s.progressWrap}>
             <View style={s.progressTrack}>
               <View style={[s.progressFill, { width: `${Math.round((completed / total) * 100)}%` as any }]} />
             </View>
-            <Text style={s.progressLabel}>{t('quoteFormScreen.progressLabel', { completed, total })}</Text>
+            <Pressable accessibilityRole="button" style={{minHeight: 44, gap: 6, flexDirection: 'row', alignItems: 'center'}}
+              onPress={() => next ? scrollRef.current?.scrollTo({y: Math.max(0, (anchors.current[next] ?? 0) - 12), animated: true}) : scrollRef.current?.scrollToEnd({ animated: true })}>
+              <Text numberOfLines={2} style={{flex: 1, color: COLORS.green, fontFamily: FONTS.bodySemiBold, fontSize: 13}}>
+                {next ? (en ? 'Next · ' : 'Siguiente · ') + (next === 12 ? (en ? 'Gift recipient' : 'Quién recibe el regalo') : String(t(('quoteFormScreen.section' + next + 'Title') as any))).replace(/^\d+\.\s*|\s*\*$/g, '') + ' ↓'
+                  : (en ? 'Review your request' : 'Revisa tu solicitud')}
+              </Text>
+              <Text style={s.progressLabel}>{completed} / {total}</Text>
+            </Pressable>
           </View>
         );
       })()}
@@ -720,17 +778,24 @@ export default function QuoteFormScreen({ route, navigation }: any) {
         style={{ flex: 1 }}
         behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       >
-        <ScrollView
+        <ScrollView ref={scrollRef}
           contentContainerStyle={s.scroll}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode="on-drag"
         >
 
+          {!!presetPackageNote && <View style={s.summaryBox}>
+            <Text style={s.summaryLabel}>{en ? 'SELECTED PACKAGE' : 'PAQUETE ELEGIDO'}</Text>
+            <Text style={s.summaryTitle}>{presetPackageNote}</Text>
+            <Text style={s.infoBannerText}>{en ? 'Travel and availability subject to confirmation.' : 'El proveedor confirmará disponibilidad y traslado.'}</Text>
+          </View>}
           {/* Info banner */}
           <View style={s.infoBanner}>
             <Text style={s.infoBannerText}>
-              {t('quoteFormScreen.infoBanner')}
+              {isFlatRate ? (en ? 'Request a total price for the service. The provider will confirm availability and travel costs.'
+                  : 'Solicita un precio por todo el servicio. El proveedor confirmará disponibilidad y traslado.')
+                  : t('quoteFormScreen.infoBanner')}
             </Text>
           </View>
 
@@ -748,6 +813,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           )}
 
           {/* ─── 1. TIPO DE EVENTO ──────────────────────────────── */}
+          <View onLayout={e => { anchors.current[1] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section1Title')}</SectionTitle>
           <View style={s.chipGrid}>
             {eventTypeOptions.map(o => (
@@ -764,25 +830,27 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           </View>
 
           {/* ─── 2. UBICACIÓN ───────────────────────────────────── */}
+          <View onLayout={e => { anchors.current[2] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section2Title')}</SectionTitle>
 
-          {address && !showManualAddress ? (
+          {addressConfirmed && address && !showManualAddress ? (
             /* Address confirmed via map */
             <View style={s.addressCard}>
               <CheckCircle size={16} color={COLORS.green} style={{ marginTop: 2, flexShrink: 0 }} />
               <View style={{ flex: 1 }}>
-                <Text style={s.addressCardText} numberOfLines={2}>{address}</Text>
+                <Text style={s.addressCardText}>{address}</Text>
                 {(municipio || estado) ? (
                   <Text style={s.addressCardSub}>{[municipio, estado].filter(Boolean).join(', ')}</Text>
                 ) : null}
               </View>
-              <Pressable onPress={() => setMapPickerOpen(true)}>
+              <Pressable hitSlop={10} onPress={() => latitude == null ? editManual() : setMapPickerOpen(true)}>
                 <Text style={s.addressCardEdit}>{t('quoteFormScreen.addressChange')}</Text>
               </Pressable>
             </View>
           ) : showManualAddress ? (
             /* Manual input fallback */
-            <>
+            <View style={{gap: 8}}>
+              <Text style={s.summaryTitle}>{en ? 'Street, number and neighborhood' : 'Calle, número y colonia'}</Text>
               <TextInput
                 style={s.input}
                 placeholder={t('quoteFormScreen.addressPlaceholderFull')}
@@ -790,6 +858,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
                 value={address}
                 onChangeText={t => { setAddress(t); setAddressConfirmed(false); }}
               />
+              <Text style={s.summaryTitle}>{en ? 'City and state' : 'Municipio y estado'}</Text>
               <View style={s.row2}>
                 <TextInput
                   style={[s.input, { flex: 1 }]}
@@ -806,23 +875,31 @@ export default function QuoteFormScreen({ route, navigation }: any) {
                   onChangeText={t => { setEstado(t); setAddressConfirmed(false); }}
                 />
               </View>
+              <Text style={s.minNote}>{manualReady
+                ? (en ? 'Check the details and confirm this address.' : 'Revisa los datos y confirma la dirección del evento.')
+                : (en ? 'Enter the address, city and state.' : 'Completa la dirección, el municipio y el estado.')}</Text>
+              <Pressable accessibilityRole="button" onPress={confirmManual} disabled={!manualReady}
+                style={[s.mapPickerBtn, !manualReady && {opacity: 0.45}]}>
+                <Text style={s.mapPickerBtnText}>{en ? 'Confirm address' : 'Confirmar dirección'}</Text>
+              </Pressable>
               <Pressable onPress={() => setMapPickerOpen(true)} style={s.useMapBtn}>
                 <Text style={s.useMapBtnText}>{t('quoteFormScreen.useMapBtn')}</Text>
               </Pressable>
-            </>
+            </View>
           ) : (
             /* Default: open map picker */
             <>
               <Pressable style={s.mapPickerBtn} onPress={() => setMapPickerOpen(true)}>
                 <Text style={s.mapPickerBtnText}>{t('quoteFormScreen.selectOnMapBtn')}</Text>
               </Pressable>
-              <Pressable onPress={() => setShowManualAddress(true)} style={s.manualFallback}>
+              <Pressable onPress={editManual} style={s.manualFallback}>
                 <Text style={s.manualFallbackText}>{t('quoteFormScreen.writeManualAddress')}</Text>
               </Pressable>
             </>
           )}
 
           {/* ─── 3. FECHA ────────────────────────────────────────── */}
+          <View onLayout={e => { anchors.current[3] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section3Title')}</SectionTitle>
           <Pressable style={s.dateBtn} onPress={() => setCalendarOpen(true)}>
             <Text style={[s.dateBtnText, !eventDate && { color: COLORS.muted }]}>
@@ -878,6 +955,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           ) : null}
 
           {/* ─── 4. HORA ─────────────────────────────────────────── */}
+          <View onLayout={e => { anchors.current[4] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section4Title')}</SectionTitle>
 
           {/* Día con evento del grupo Y/O choque con otro proveedor del mismo
@@ -920,7 +998,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
             return (
               <View style={s.hourGridCard}>
                 <Text style={s.hourGridTitle}>
-                  {t(
+                  {isFlatRate ? (en ? 'Estimated availability · confirm with the provider' : 'Horarios orientativos · confirma con el proveedor') : t(
                     (busyByDate[eventDate]?.length ?? 0) > 0
                       ? 'quoteFormScreen.hourGridTitle'
                       : 'quoteFormScreen.hourGridTitleEventOnly',
@@ -939,7 +1017,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
                         onPress={() => {
                           setEventTime(`${String(sl.h % 24).padStart(2, '0')}:00`);
                           // Si la duración elegida ya no cabe con esta hora, se re-elige
-                          if (duration && !fitsWithGap(sl.h, duration, 2, ranges)) setDuration(null);
+                          if (!fixedHours && duration && !fitsWithGap(sl.h, duration, 2, ranges)) setDuration(null);
                         }}
                         style={[
                           s.hourCell,
@@ -1010,16 +1088,17 @@ export default function QuoteFormScreen({ route, navigation }: any) {
             <View style={s.proximityBlock}>
               <Text style={s.proximityBlockTitle}>{t('quoteFormScreen.proximityBlockTitle')}</Text>
               <Text style={s.proximityBlockBody}>
-                {t('quoteFormScreen.proximityBlockBodyPart1')}
-                <Text style={{ fontFamily: 'DMSans_600SemiBold' }}>{t('quoteFormScreen.proximityBlockBodyBold')}</Text>
-                {t('quoteFormScreen.proximityBlockBodyPart2')}
+                {en ? 'The provider may not have time to respond.' : 'Es posible que el proveedor no alcance a responder.'}
               </Text>
-              <Pressable
-                style={s.proximityExpressBtn}
-                onPress={() => navigation.navigate('OpenRequest' as any)}
-              >
-                <Text style={s.proximityExpressBtnText}>{t('quoteFormScreen.proximityExpressBtn')}</Text>
-              </Pressable>
+              {offerExpress && (
+                <Pressable style={s.proximityExpressBtn}
+                  onPress={() => navigation.push('OpenRequest', {tab: 'new', quoteDraft: {
+                    genre: openGenre?.key, eventType, eventTime, eventDate, duration, guestCount: numPersonas,
+                    ...(addressConfirmed ? {address, municipio, estado} : {}),
+                  }})}>
+                  <Text style={s.proximityExpressBtnText}>{en ? 'Ask other providers · Express' : 'Consultar a otros proveedores · Express'}</Text>
+                </Pressable>
+              )}
               <Pressable
                 style={s.proximityBypassLink}
                 onPress={() => {
@@ -1052,7 +1131,12 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           {/* ─── 5. DURACIÓN — Comida/Renta cobran por contrato, no por
               hora (2026-09-05): el proveedor ya sabe cuánto durará su
               servicio, no se le pregunta al cliente. Ver isFlatRate. ── */}
-          {!isFlatRate && (<>
+          {!!fixedHours && <View style={s.summaryBox}>
+            <Text style={s.summaryTitle}>{(en ? 'Package duration' : 'Duración del paquete') + ' · ' + fixedHours + ' h'}</Text>
+            {!!eventTime && <Text style={s.infoBannerText}>{eventTime} → {packageEnd(eventTime, fixedHours)}</Text>}
+          </View>}
+          {!isFlatRate && !fixedHours && (<>
+          <View onLayout={e => { anchors.current[5] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section5Title')}  <Text style={s.minNote}>{t('quoteFormScreen.minNote')}</Text></SectionTitle>
           {(() => {
             // Día con otra tocada: solo las horas que dejan las 2h de traslado
@@ -1103,7 +1187,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
             );
           })()}
 
-          {(() => {
+          {!presetPackageName && (() => {
             // Si después de este evento el grupo tiene otra tocada ese día, NO
             // habrá horas extra (el traslado es obligatorio) — avisar en vez de
             // sugerir que "puede extender".
@@ -1146,6 +1230,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           </>)}
 
           {/* ─── 7. NÚMERO DE PERSONAS ───────────────────────────── */}
+          <View onLayout={e => { anchors.current[7] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section7Title')}</SectionTitle>
           <TextInput
             style={s.input}
@@ -1158,6 +1243,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           />
 
           {/* ─── 8. ¿TECHADO? ────────────────────────────────────── */}
+          <View onLayout={e => { anchors.current[8] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section8Title')}</SectionTitle>
           <ChipRow
             options={coveredOptions as any}
@@ -1166,6 +1252,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           />
 
           {/* ─── 9. ESPACIO ──────────────────────────────────────── */}
+          <View onLayout={e => { anchors.current[9] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section9Title')}</SectionTitle>
           <View style={s.chipGrid}>
             {venueSizeOptions.map(o => (
@@ -1187,6 +1274,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
               quienes preguntarles de tarima o pantalla LED no les sirve
               de nada. */}
           {showEquipmentSection && (<>
+          <View onLayout={e => { anchors.current[10] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section10Title')}</SectionTitle>
 
           {/* sql/585 (Fase 1) — referencia de sonido ya declarado por otro
@@ -1316,6 +1404,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           {/* Comediante/MC — solo necesitan saber si van a usar sonido/
               micrófono, no cargan tarima ni pantallas (2026-09-05). */}
           {showSoundOnly && (<>
+          <View onLayout={e => { anchors.current[10] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section10Title')}</SectionTitle>
           <Text style={s.equipSubTitle}>{t('quoteFormScreen.equipSoundTitle')}</Text>
           <View style={s.chipRow}>
@@ -1425,6 +1514,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
           )}
 
           {/* ─── 11. COMENTARIOS ──────────────────────────────────── */}
+          <View onLayout={e => { anchors.current[11] = e.nativeEvent.layout.y; }} />
           <SectionTitle>{t('quoteFormScreen.section11Title')}</SectionTitle>
           <TextInput
             style={[s.input, s.inputMulti]}
@@ -1440,7 +1530,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
               setComments(c);
             }}
             multiline
-            maxLength={500}
+            maxLength={Math.max(0, 500 - (presetPackageNote ? presetPackageNote.length + 1 : 0))}
             textAlignVertical="top"
           />
           <Text style={s.charCount}>{t('quoteFormScreen.charCount', { count: comments.length })}</Text>
@@ -1464,7 +1554,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
             />
           </View>
           {isGift && (
-            <View style={s.giftBox}>
+            <View style={s.giftBox} onLayout={e => { anchors.current[12] = e.nativeEvent.layout.y; }}>
               <Text style={s.giftBoxHint}>
                 {t('quoteFormScreen.giftBoxHint')}
               </Text>
@@ -1503,11 +1593,25 @@ export default function QuoteFormScreen({ route, navigation }: any) {
             </View>
           )}
 
+          {!!canSubmit() && <View style={s.summaryBox}>
+            <Text style={s.summaryLabel}>{en ? 'CHECK YOUR REQUEST' : 'REVISA TU SOLICITUD'}</Text>
+            <Text style={s.summaryTitle}>{group.name}</Text>
+            {isGift && <Text style={s.infoBannerText}>{en ? 'For' : 'Para'} {giftRecipient.trim()}</Text>}
+            {!!presetPackageNote && <Text style={s.infoBannerText}>{presetPackageNote}</Text>}
+            <Text style={s.infoBannerText}>{[eventDate.split('-').reverse().join('/'), eventTime,
+              fixedHours ? packageEnd(eventTime, fixedHours) + ' (' + fixedHours + ' h)' : !isFlatRate && duration + ' h', numPersonas + (en ? ' guests' : ' personas')].filter(Boolean).join(' · ')}</Text>
+            <Text style={[s.infoBannerText, {color: COLORS.text}]}>{[address, municipio, estado].filter(Boolean).join(', ')}</Text>
+            <Pressable style={{minHeight: 44, justifyContent: 'center'}} onPress={() => scrollRef.current?.scrollTo({y: anchors.current[2] ?? 0})}>
+              <Text style={s.addressCardEdit}>{en ? 'Review location' : 'Revisar ubicación'}</Text>
+            </Pressable>
+            <Text style={s.infoBannerText}>{en ? 'No payment is taken when requesting a quote.' : 'Enviar esta solicitud no genera ningún cobro.'}</Text>
+          </View>}
+
           {/* ─── BOTÓN ENVIAR ────────────────────────────────────── */}
           <Pressable
             style={[s.submitBtn, (!canSubmit() || loading) && s.submitBtnDisabled]}
             onPress={handleSubmit}
-            disabled={!canSubmit() || loading}
+            disabled={!canSubmit() || loading || sent.current}
           >
             <Send size={18} color={canSubmit() ? COLORS.bg : COLORS.muted} />
             <Text style={[s.submitBtnText, !canSubmit() && { color: COLORS.muted }]}>
@@ -1520,7 +1624,7 @@ export default function QuoteFormScreen({ route, navigation }: any) {
       </KeyboardAvoidingView>
 
       {/* ── Modal Calendario ─────────────────────────────────────────────────── */}
-      <Modal visible={calendarOpen} transparent animationType="slide">
+      <Modal visible={calendarOpen} transparent animationType="slide" onRequestClose={() => setCalendarOpen(false)}>
         <View style={s.calOverlay}>
           <View style={s.calSheet}>
             <Text style={s.calTitle}>{t('quoteFormScreen.calendarTitle')}</Text>
@@ -1528,6 +1632,10 @@ export default function QuoteFormScreen({ route, navigation }: any) {
               onDayPress={(day: any) => {
                 if (unavailMarked[day.dateString]?.disabled) {
                   Alert.alert(t('quoteFormScreen.dateUnavailableTitle'), t('quoteFormScreen.dateUnavailableBody'));
+                  return;
+                }
+                if (presetEventId && presetEventDate && day.dateString !== presetEventDate) {
+                  Alert.alert(en ? 'Different date' : 'La fecha no coincide con tu evento');
                   return;
                 }
                 setEventDate(day.dateString);
@@ -1609,14 +1717,18 @@ const s = StyleSheet.create({
   },
   soundRefBannerText: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.orange, lineHeight: 18 },
 
+  summaryBox: { backgroundColor: COLORS.card, borderRadius: 16, borderColor: COLORS.border, borderWidth: 1, padding: 15, gap: 6, marginVertical: 12 },
+  summaryLabel: { color: COLORS.green, fontFamily: FONTS.bodySemiBold, letterSpacing: 1, fontSize: 11 },
+  summaryTitle: { color: COLORS.text, fontFamily: FONTS.bodySemiBold, fontSize: 16 },
   sectionTitle: {
-    fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.text,
-    marginTop: 24, marginBottom: 12,
+    fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text,
+    marginTop: 22, marginBottom: 10,
   },
   minNote: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, fontWeight: 'normal' },
 
   // ── Inputs ────────────────────────────────────────────────────────────────
   input: {
+    minWidth: 0,
     backgroundColor: COLORS.card, borderRadius: RADIUS.md,
     borderWidth: 1, borderColor: COLORS.border,
     paddingHorizontal: 14, paddingVertical: 13,
@@ -1719,7 +1831,7 @@ const s = StyleSheet.create({
   hourCellTxTight: { color: '#FFC107' },
   hourTightTx:   { fontFamily: FONTS.bodyMedium, fontSize: 11.5, color: '#FFC107', marginTop: 7, lineHeight: 15 },
   durLockTx:     { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 8, lineHeight: 15 },
-  dateBtnText: { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text },
+  dateBtnText: { flexShrink: 1, fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text },
 
   // ── Chips ─────────────────────────────────────────────────────────────────
   chipRow:  { flexDirection: 'row', gap: 8, flexWrap: 'wrap', marginBottom: 4 },

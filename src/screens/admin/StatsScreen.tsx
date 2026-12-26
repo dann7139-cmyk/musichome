@@ -29,6 +29,9 @@ function fmt(n: number) {
   return n.toLocaleString('es-MX', { minimumFractionDigits: 0, maximumFractionDigits: 0 });
 }
 function fmtM(n: number) { return `$${fmt(n)}`; }
+/** Dólares. Prefijo distinto a propósito: ninguna cifra en USD debe poder
+ *  confundirse con una en pesos ni sumarse con ella. */
+function fmtU(n: number) { return `US$${fmt(n)}`; }
 function pct(n: number)  { return `${Math.round(n)}%`; }
 
 // ─── Sub-components ───────────────────────────────────────────────────────────
@@ -134,6 +137,11 @@ export default function AdminStatsScreen({ navigation }: any) {
   const [bidOrders,      setBidOrders]      = useState<any[]>([]);
   // Wallet balance real del admin
   const [adminWallet,    setAdminWallet]    = useState<any>(null);
+  // gift_id → group_id, SOLO para atribuir la comisión de regalos a una ciudad.
+  // La fila de comisión del admin no lleva `group_id` (sql/642:725), así que la
+  // relación hay que resolverla aparte. Se piden ÚNICAMENTE esas dos columnas:
+  // ni importes, ni remitentes, ni referencias de pago.
+  const [giftGroupMap,   setGiftGroupMap]   = useState<Record<string, string>>({});
   // Top grupos que generan ingresos (ads + bidding + recomendaciones)
   const [topPayingGroups, setTopPayingGroups] = useState<any[]>([]);
   // Recommendation orders pagadas (para cityRanking)
@@ -164,7 +172,11 @@ export default function AdminStatsScreen({ navigation }: any) {
     setLoading(true);
     const [resRes, profRes, grpRes, quotesRes, topGrpRes, riskRes, citiesRes, monthRes, statsRes, gapsRes, loyRes, wtRes, bidRes, walletRes, adsGroupRes, recOrdRes] = await Promise.all([
       supabase.from('reservations')
-        .select('status, total_price, commission_amount, group_earnings, event_date, created_at, group_id'),
+        // `currency_code`: columna confirmada por sql/239:11-13, que la crea
+        // con DEFAULT 'MXN' y CHECK IN ('MXN','USD'). Dominio cerrado, así que
+        // aquí bastan dos vías (a diferencia de wallet_transactions, cuya
+        // columna es TEXT sin restricción y sí necesita una tercera).
+        .select('status, total_price, commission_amount, currency_code, group_earnings, event_date, created_at, group_id'),
       supabase.from('profiles')
         .select('role, created_at, id'),
       supabase.from('groups')
@@ -179,17 +191,29 @@ export default function AdminStatsScreen({ navigation }: any) {
       supabase.rpc('get_platform_gaps', { p_days_back: 30, p_limit: 8 }),
       supabase.rpc('get_loyalty_metrics', { p_days_back: 30 }),
       // Fuente única de verdad: wallet_transactions del admin (plataforma)
+      // `currency_code` es imprescindible: MXN y USD JAMÁS se suman. La columna
+      // es TEXT con DEFAULT 'MXN' y SIN CHECK (sql/239:22-23) — el CHECK de
+      // ('MXN','USD') está en `reservations`, no aquí — así que puede contener
+      // un valor inesperado y hay que clasificarlo, nunca descartarlo.
+      // `commission` entra por los REGALOS: el flujo vigente acredita al admin
+      // su parte con ese tipo (sql/642:724-728). `gift_id` es imprescindible
+      // para distinguirlo: esa columna la rellena solo el flujo vivo, mientras
+      // los retirados (sql/135:109-112, sql/352:198-202) usaban
+      // `reference_event_id` y dejan `gift_id` nulo.
       supabase.from('wallet_transactions')
-        .select('type, amount, created_at, reference_id, description')
-        .in('type', ['platform_income', 'ad_income', 'bid_income', 'recommendation_income'])
+        .select('type, amount, currency_code, gift_id, created_at, reference_id, description')
+        .in('type', ['platform_income', 'ad_income', 'bid_income', 'recommendation_income', 'commission'])
         .eq('status', 'completed'),
       // Bids pagados con ciudad (para ingresos por ciudad)
       supabase.from('bid_orders')
         .select('amount, created_at, group_id, groups(city, name)')
         .eq('status', 'paid'),
       // Wallet balance del admin actual
+      // Saldos USD del admin: columnas confirmadas, las escriben
+      // confirm_full_payment_and_credit_wallet (sql/509:156-161) y
+      // confirm_gift_payment (sql/642:711-713) en su rama USD.
       supabase.from('wallets')
-        .select('available_balance, total_earned')
+        .select('available_balance, total_earned, available_balance_usd, total_earned_usd')
         .limit(1)
         .maybeSingle(),
       // Ads pagados por grupo (solo link_id + precio — sin join FK incierto)
@@ -215,6 +239,70 @@ export default function AdminStatsScreen({ navigation }: any) {
     setMarketGaps(gapsRes.data ?? []);
     setLoyaltyMetrics((loyRes.data as any)?.[0] ?? null);
     setWalletTx(wtRes.data ?? []);
+
+    // ── gift_id → group_id, para el ranking por ciudad ────────────────────────
+    //
+    // Va DESPUÉS del Promise.all porque los `gift_id` solo se conocen una vez
+    // cargados los movimientos. Se acota con `.in('id', …)` a los que de verdad
+    // aparecen, y se piden EXCLUSIVAMENTE `id, group_id`.
+    //
+    // Deliberadamente NO se leen `amount`, `group_amount`, `platform_amount`,
+    // `sender_id` ni `payment_ref`: los importes salen de wallet_transactions,
+    // que ya están cargados y conciliados. Así el ranking no depende de la
+    // política de lectura de `group_gifts` —cuyo ramal `status='paid'` es
+    // incondicional y está documentado como pendiente de privacidad— y seguirá
+    // funcionando el día que esa política se restrinja.
+    const giftIds = [...new Set(
+      (wtRes.data ?? [])
+        .filter((t: any) => t.type === 'commission' && t.gift_id != null)
+        .map((t: any) => t.gift_id)
+    )];
+    if (giftIds.length === 0) {
+      // Sin identificadores no se consulta nada.
+      setGiftGroupMap({});
+    } else {
+      // ── Troceado del `.in()` ────────────────────────────────────────────────
+      //
+      // PostgREST manda `.in()` en la URL: `?id=in.(uuid,uuid,…)`. Cada UUID son
+      // 36 caracteres más el separador, y este ranking NO filtra por fecha, así
+      // que `giftIds` crece con todos los regalos pagados de la historia. Con
+      // ~250 ids la URL ya roza el límite habitual de proxy; con 1 000 falla con
+      // certeza. En lotes de 100 son ~3,7 KB por petición, con margen amplio.
+      //
+      // SECUENCIAL a propósito: nada de `Promise.all` sobre todos los lotes. Con
+      // muchos regalos eso abriría decenas de peticiones a la vez contra la
+      // misma pantalla, que ya lanza 16 consultas en su carga inicial.
+      const LOTE = 100;
+      const mapa: Record<string, string> = {};
+      let lotesFallidos = 0;
+
+      for (let i = 0; i < giftIds.length; i += LOTE) {
+        const trozo = giftIds.slice(i, i + LOTE);
+        const { data: giftRows, error: giftErr } = await supabase
+          .from('group_gifts')
+          .select('id, group_id')
+          .in('id', trozo);
+
+        // Un lote que falla NO invalida los demás: se conserva lo ya resuelto y
+        // solo los regalos de ese lote quedarán como «Ciudad no resuelta».
+        // Ignorar el error aquí haría que una incidencia técnica se presentara
+        // como si esos grupos no tuvieran ciudad.
+        if (giftErr) {
+          lotesFallidos++;
+          console.warn(`[STATS] lote ${Math.floor(i / LOTE) + 1} de gift_id→group_id falló:`,
+                       giftErr.message, `· ${trozo.length} regalos quedarán como «Ciudad no resuelta»`);
+          continue;
+        }
+        (giftRows ?? []).forEach((g: any) => { mapa[g.id] = g.group_id; });
+      }
+
+      if (lotesFallidos > 0) {
+        console.warn(`[STATS] ${lotesFallidos} de ${Math.ceil(giftIds.length / LOTE)} lotes fallaron;`,
+                     `resueltos ${Object.keys(mapa).length} de ${giftIds.length} regalos`);
+      }
+      setGiftGroupMap(mapa);
+    }
+
     setBidOrders(bidRes.data ?? []);
     setAdminWallet(walletRes.data ?? null);
     setRecOrders(recOrdRes.data ?? []);
@@ -276,9 +364,48 @@ export default function AdminStatsScreen({ navigation }: any) {
   const cancelled  = reservations.filter(r => ['cancelled','rejected'].includes(r.status));
 
   const completedThisMonth = completed.filter(r => r.event_date >= monthStart.split('T')[0]);
-  const totalRevenue       = completed.reduce((s, r) => s + (r.total_price ?? 0), 0);
-  const totalCommission    = completed.reduce((s, r) => s + (r.commission_amount ?? 0), 0);
-  const revenueThisMonth   = completedThisMonth.reduce((s, r) => s + (r.total_price ?? 0), 0);
+
+  // ── Monedas separadas en los ingresos por evento ──────────────────────────
+  //
+  // Este bloque SOLO separa monedas. No cambia qué reserva entra: sigue siendo
+  // `status = 'completed'` con el mismo criterio temporal. Tampoco pasa de
+  // "ingresos por evento completado" a "dinero acreditado": son conceptos
+  // distintos y aquí se conserva el primero.
+  //
+  // Dominio cerrado por el CHECK de sql/239:13 → dos vías bastan. El `?? 'MXN'`
+  // es defensivo y coincide con el DEFAULT de la columna.
+  const curRes  = (r: any) => (r.currency_code ?? 'MXN');
+  const resMXN  = (r: any) => curRes(r) === 'MXN';
+  const resUSD  = (r: any) => curRes(r) === 'USD';
+
+  // Subconjuntos por moneda. Los denominadores de los promedios salen de AQUÍ,
+  // nunca de `completed` entero: dividir pesos entre reservas en dólares daría
+  // un promedio falso.
+  const completedMxn          = completed.filter(resMXN);
+  const completedUsd          = completed.filter(resUSD);
+  const completedThisMonthMxn = completedThisMonth.filter(resMXN);
+  const completedThisMonthUsd = completedThisMonth.filter(resUSD);
+
+  const sumPrice = (l: any[]) => l.reduce((s, r) => s + (r.total_price ?? 0), 0);
+  const sumComm  = (l: any[]) => l.reduce((s, r) => s + (r.commission_amount ?? 0), 0);
+
+  // MXN — nombres existentes conservados: todo lo que ya los mostraba sigue
+  // mostrando pesos, y con solo operación en MXN el valor es idéntico al de antes.
+  const totalRevenue       = sumPrice(completedMxn);
+  const totalCommission    = sumComm(completedMxn);
+  const revenueThisMonth   = sumPrice(completedThisMonthMxn);
+
+  // USD — variables nuevas, jamás sumadas con las anteriores.
+  const totalRevenueUsd      = sumPrice(completedUsd);
+  const totalCommissionUsd   = sumComm(completedUsd);
+  const revenueThisMonthUsd  = sumPrice(completedThisMonthUsd);
+
+  // Promedios: cada uno con su propia moneda en el numerador y su propio
+  // conteo de reservas en el denominador.
+  const avgRevenueMxn    = completedMxn.length > 0 ? Math.round(totalRevenue       / completedMxn.length) : 0;
+  const avgCommissionMxn = completedMxn.length > 0 ? Math.round(totalCommission    / completedMxn.length) : 0;
+  const avgRevenueUsd    = completedUsd.length > 0 ? Math.round(totalRevenueUsd    / completedUsd.length) : 0;
+  const avgCommissionUsd = completedUsd.length > 0 ? Math.round(totalCommissionUsd / completedUsd.length) : 0;
 
   // Commission projection kept for legacy tabs
   const daysElapsed = now.getDate();
@@ -307,10 +434,68 @@ export default function AdminStatsScreen({ navigation }: any) {
     ? (quotesAcceptedTotal.length / quotesRespondedTotal.length) * 100 : 0;
 
   // ── Wallet (fuente única) ─────────────────────────────────────────────────
-  const wtEvents  = walletTx.filter(t => t.type === 'platform_income');
-  const wtAds     = walletTx.filter(t => t.type === 'ad_income');
-  const wtBids    = walletTx.filter(t => t.type === 'bid_income');
-  const wtRec     = walletTx.filter(t => t.type === 'recommendation_income');
+  //
+  // MONEDAS SEPARADAS. Regla del proyecto: MXN y USD jamás se suman.
+  //
+  // Clasificación de TRES vías, no de dos, y es deliberado:
+  //   · isMXN  → 'MXN' y también NULL. El NULL se trata como MXN porque es
+  //     lo que hizo el propio esquema: sql/239:26-28 rellenó a 'MXN' todas
+  //     las filas antiguas sin moneda, y el DEFAULT de la columna es 'MXN'.
+  //   · isUSD  → 'USD'.
+  //   · isOtherCur → cualquier otro valor. NO se descarta: antes de este
+  //     cambio esas filas SÍ entraban en los totales (mezcladas con pesos),
+  //     así que silenciarlas sería perder dinero de la vista. Se suman en
+  //     `walletOther` y se muestran en una fila de aviso solo si existen.
+  //     El crédito prohíbe CAD (sql/648:368 aborta con excepción), así que
+  //     no debería haber ninguna — pero la columna no lo impide.
+  const curOf       = (t: any) => (t.currency_code ?? 'MXN');
+  const isMXN       = (t: any) => curOf(t) === 'MXN';
+  const isUSD       = (t: any) => curOf(t) === 'USD';
+  const isOtherCur  = (t: any) => !isMXN(t) && !isUSD(t);
+
+  // ── Admisión de movimientos ───────────────────────────────────────────────
+  //
+  // `commission` es el tipo que usa el flujo VIVO de regalos para acreditar al
+  // admin su parte (sql/642:724-728), y también el que usaban dos flujos YA
+  // RETIRADOS (el anticipo del 50% de sql/135 y credit_extra_hour_earnings de
+  // sql/352, que hoy no tiene ni un invocador vivo). La diferencia es
+  // estructural, no textual: el vivo rellena `gift_id`; los retirados usaban
+  // `reference_event_id` y dejan `gift_id` nulo.
+  //
+  // `isCounted` existe porque los sumadores del CONJUNTO GLOBAL (hoy, semana,
+  // otras monedas) filtran por moneda y fecha, no por tipo: sin este predicado
+  // arrastrarían los movimientos históricos a los totales.
+  const isGiftComm = (t: any) => t.type === 'commission' && t.gift_id != null;
+  const isCounted  = (t: any) => t.type !== 'commission' || isGiftComm(t);
+
+  // Históricos no admitidos. No se suman a nada; se muestran aparte para que
+  // su existencia sea visible en lugar de quedar silenciada.
+  const wtLegacyComm = walletTx.filter(t => t.type === 'commission' && t.gift_id == null);
+
+  const byType = (type: string, cur: (t: any) => boolean) =>
+    walletTx.filter(t => t.type === type && cur(t));
+
+  // MXN — vista principal. Los nombres sin sufijo siguen siendo MXN para que
+  // todo lo que ya los mostraba sigue mostrando exactamente lo mismo.
+  const wtEvents  = byType('platform_income',        isMXN);
+  const wtAds     = byType('ad_income',              isMXN);
+  const wtBids    = byType('bid_income',             isMXN);
+  const wtRec     = byType('recommendation_income',  isMXN);
+
+  // USD — sección aparte. Publicidad, pujas y recomendaciones no fijan moneda
+  // al insertar (sql/166:250, sql/179:180), así que caen en el DEFAULT 'MXN';
+  // se agrupan igual por si algún día se cobran en dólares.
+  const wtEventsUsd = byType('platform_income',       isUSD);
+  const wtAdsUsd    = byType('ad_income',             isUSD);
+  const wtBidsUsd   = byType('bid_income',            isUSD);
+  const wtRecUsd    = byType('recommendation_income', isUSD);
+
+  // Regalos — solo flujo vivo, por moneda. La moneda la fija el propio regalo
+  // (sql/642:728), así que aquí sí puede ser MXN o USD de verdad.
+  const wtGifts    = walletTx.filter(t => isGiftComm(t) && isMXN(t));
+  const wtGiftsUsd = walletTx.filter(t => isGiftComm(t) && isUSD(t));
+
+  const wtOther = walletTx.filter(t => isCounted(t) && isOtherCur(t));
 
   const sumWt = (list: any[]) => list.reduce((s, t) => s + Number(t.amount ?? 0), 0);
 
@@ -319,20 +504,44 @@ export default function AdminStatsScreen({ navigation }: any) {
   const walletAds     = sumWt(wtAds);
   const walletBids    = sumWt(wtBids);
   const walletRec     = sumWt(wtRec);
-  const walletTotal   = walletEvents + walletAds + walletBids + walletRec;
+  const walletGifts   = sumWt(wtGifts);
+  const walletTotal   = walletEvents + walletAds + walletBids + walletRec + walletGifts;
+
+  const walletEventsUsd = sumWt(wtEventsUsd);
+  const walletAdsUsd    = sumWt(wtAdsUsd);
+  const walletBidsUsd   = sumWt(wtBidsUsd);
+  const walletRecUsd    = sumWt(wtRecUsd);
+  const walletGiftsUsd  = sumWt(wtGiftsUsd);
+  const walletTotalUsd  = walletEventsUsd + walletAdsUsd + walletBidsUsd + walletRecUsd + walletGiftsUsd;
+
+  const walletOther       = sumWt(wtOther);
+  const walletLegacyComm  = sumWt(wtLegacyComm);
 
   // Este mes
-  const walletEventsMonth = sumWt(wtEvents.filter(t => t.created_at >= monthStart));
-  const walletAdsMonth    = sumWt(wtAds.filter(t => t.created_at >= monthStart));
-  const walletBidsMonth   = sumWt(wtBids.filter(t => t.created_at >= monthStart));
-  const walletRecMonth    = sumWt(wtRec.filter(t => t.created_at >= monthStart));
-  const walletTotalMonth  = walletEventsMonth + walletAdsMonth + walletBidsMonth + walletRecMonth;
+  const inMonth = (t: any) => t.created_at >= monthStart;
+  const walletEventsMonth = sumWt(wtEvents.filter(inMonth));
+  const walletAdsMonth    = sumWt(wtAds.filter(inMonth));
+  const walletBidsMonth   = sumWt(wtBids.filter(inMonth));
+  const walletRecMonth    = sumWt(wtRec.filter(inMonth));
+  const walletGiftsMonth  = sumWt(wtGifts.filter(inMonth));
+  const walletTotalMonth  = walletEventsMonth + walletAdsMonth + walletBidsMonth + walletRecMonth + walletGiftsMonth;
 
-  // Hoy / semana
-  const walletToday  = sumWt(walletTx.filter(t => t.created_at >= todayStart));
+  const walletTotalMonthUsd =
+    sumWt(wtEventsUsd.filter(inMonth)) + sumWt(wtAdsUsd.filter(inMonth)) +
+    sumWt(wtBidsUsd.filter(inMonth))   + sumWt(wtRecUsd.filter(inMonth)) +
+    sumWt(wtGiftsUsd.filter(inMonth));
 
-  // Proyección mensual (usa daysElapsed ya declarado arriba)
-  const walletProjection = daysElapsed > 0 ? Math.round((walletTotalMonth / daysElapsed) * 30) : 0;
+  // Hoy — ahora también por moneda. Antes sumaba el conjunto global mientras
+  // el acumulado sumaba los cuatro grupos: esa asimetría desaparece aquí.
+  const inToday = (t: any) => t.created_at >= todayStart;
+  // `isCounted` es obligatorio aquí: estos dos filtran el conjunto global por
+  // moneda y fecha, así que sin él sumarían las filas `commission` históricas.
+  const walletToday    = sumWt(walletTx.filter(t => isCounted(t) && isMXN(t) && inToday(t)));
+  const walletTodayUsd = sumWt(walletTx.filter(t => isCounted(t) && isUSD(t) && inToday(t)));
+
+  // Proyección mensual, una por moneda (usa daysElapsed ya declarado arriba)
+  const walletProjection    = daysElapsed > 0 ? Math.round((walletTotalMonth    / daysElapsed) * 30) : 0;
+  const walletProjectionUsd = daysElapsed > 0 ? Math.round((walletTotalMonthUsd / daysElapsed) * 30) : 0;
 
   // Publicidad desglosada por tipo
   const adsByType: Record<string, number> = {};
@@ -348,18 +557,63 @@ export default function AdminStatsScreen({ navigation }: any) {
   const groupMap = new Map(groups.map(g => [g.id, g]));
 
   // Ingresos por ciudad — FUENTE ÚNICA: wallet_transactions + bids + recs (tienen ciudad)
-  const cityData: Record<string, { events: number; commission: number; ads: number; bids: number; recs: number }> = {};
+  // `commission` queda SOLO en MXN y `commissionUsd` aparte. Publicidad, pujas
+  // y recomendaciones son MXN (sus escritores no fijan moneda y caen en el
+  // DEFAULT), así que `total` es una cifra en pesos coherente.
+  // `commission` queda SOLO en MXN y `commissionUsd` aparte. Publicidad, pujas
+  // y recomendaciones son MXN (sus escritores no fijan moneda y caen en el
+  // DEFAULT), así que `total` es una cifra en pesos coherente.
+  //
+  // `gifts` / `giftsUsd` NO son un sumando adicional: son el desglose de cuánto
+  // de `commission` / `commissionUsd` viene de regalos. Existen solo para poder
+  // mostrar el concepto en el ranking sin contarlo dos veces.
+  const cityData: Record<string, { events: number; commission: number; commissionUsd: number; gifts: number; giftsUsd: number; ads: number; bids: number; recs: number }> = {};
   const ensureCity = (c: string) => {
-    if (!cityData[c]) cityData[c] = { events: 0, commission: 0, ads: 0, bids: 0, recs: 0 };
+    if (!cityData[c]) cityData[c] = { events: 0, commission: 0, commissionUsd: 0, gifts: 0, giftsUsd: 0, ads: 0, bids: 0, recs: 0 };
   };
 
   // Eventos → comisión desde reservations (bruto real)
   completed.forEach(r => {
     const city = groupMap.get(r.group_id)?.city ?? t('adminStatsScreen.common.noCity');
     ensureCity(city);
-    cityData[city].events     += 1;
-    cityData[city].commission += Number(r.commission_amount ?? 0);
+    cityData[city].events += 1;
+    if (resUSD(r)) cityData[city].commissionUsd += Number(r.commission_amount ?? 0);
+    else           cityData[city].commission    += Number(r.commission_amount ?? 0);
   });
+
+  // Regalos → comisión por ciudad.
+  //
+  // Importes desde `wtGifts` / `wtGiftsUsd`, que ya están filtrados por
+  // `gift_id != null` (excluye los flujos retirados) y ya separados por moneda.
+  // `giftGroupMap` solo resuelve la ciudad. NO se suma nada a `walletTotal`:
+  // los regalos ya están ahí desde la incorporación anterior — esto únicamente
+  // los ATRIBUYE a una ciudad.
+  //
+  // Un regalo pagado cuya comisión no exista —el caso `v_admin_id IS NULL` de
+  // sql/642:707— simplemente no tiene movimiento, así que no aparece aquí. No
+  // se infiere ni se atribuye una comisión que no se escribió.
+  const atribuirRegalos = (lista: any[], usd: boolean) => {
+    lista.forEach(tx => {
+      // TRES casos distintos, no dos:
+      //   · sin `gid`  → el mapa no resolvió la relación: o la consulta falló,
+      //     o la fila del regalo no vino. NO es «grupo sin ciudad»: se rotula
+      //     aparte para que una incidencia técnica no se disfrace de dato.
+      //   · con `gid` y el grupo sin ciudad → el fallback de siempre, igual
+      //     que los eventos.
+      //   · con `gid` y ciudad → esa ciudad.
+      // En los tres el importe se conserva: nada se pierde ni se duplica.
+      const gid  = giftGroupMap[tx.gift_id];
+      const city = !gid
+        ? 'Ciudad no resuelta'
+        : (groupMap.get(gid)?.city ?? t('adminStatsScreen.common.noCity'));
+      ensureCity(city);
+      const amt = Number(tx.amount ?? 0);
+      if (usd) { cityData[city].commissionUsd += amt; cityData[city].giftsUsd += amt; }
+      else     { cityData[city].commission    += amt; cityData[city].gifts    += amt; }
+    });
+  };
+  atribuirRegalos(wtGifts,    false);
+  atribuirRegalos(wtGiftsUsd, true);
 
   // Bids → ciudad del grupo
   bidOrders.forEach(b => {
@@ -385,12 +639,17 @@ export default function AdminStatsScreen({ navigation }: any) {
 
   const cityRanking = Object.entries(cityData).map(([city, d]) => ({
     city,
-    events:     d.events,
-    commission: d.commission,
-    ads:        d.ads,
-    bids:       d.bids,
-    recs:       d.recs,
-    total:      d.commission + d.ads + d.bids + d.recs,
+    events:        d.events,
+    commission:    d.commission,
+    commissionUsd: d.commissionUsd,
+    gifts:         d.gifts,
+    giftsUsd:      d.giftsUsd,
+    ads:           d.ads,
+    bids:          d.bids,
+    recs:          d.recs,
+    // `total` es MXN: suma comisión en pesos + publicidad + pujas +
+    // recomendaciones. El USD NO entra aquí; se muestra como cifra aparte.
+    total:         d.commission + d.ads + d.bids + d.recs,
   })).sort((a, b) => b.total - a.total).slice(0, 8);
 
   const maxCityIncome = cityRanking[0]?.total ?? 1;
@@ -399,8 +658,10 @@ export default function AdminStatsScreen({ navigation }: any) {
   const week1Start = new Date(now.getTime() - 7  * 86400000).toISOString(); // hace 7 días
   const week2Start = new Date(now.getTime() - 14 * 86400000).toISOString(); // hace 14 días
 
-  const wtThisWeek = walletTx.filter(t => t.created_at >= week1Start);
-  const wtLastWeek = walletTx.filter(t => t.created_at >= week2Start && t.created_at < week1Start);
+  // Solo MXN: estas alertas comparan la operación en pesos semana contra
+  // semana. Mezclar monedas distorsionaría la razón entre ambas.
+  const wtThisWeek = walletTx.filter(t => isCounted(t) && isMXN(t) && t.created_at >= week1Start);
+  const wtLastWeek = walletTx.filter(t => isCounted(t) && isMXN(t) && t.created_at >= week2Start && t.created_at < week1Start);
 
   const thisWeekTotal = sumWt(wtThisWeek);
   const lastWeekTotal = sumWt(wtLastWeek);
@@ -422,7 +683,14 @@ export default function AdminStatsScreen({ navigation }: any) {
   if (!weekDrop && !adsBoom && !biddingBoom && lastWeekTotal > 0)
     alerts.push({ icon: '✅', text: t('adminStatsScreen.finance.alertStable', { sign: weekChangePct >= 0 ? '+' : '', pct: weekChangePct }), color: COLORS.green });
 
-  console.log('[WALLET]', { total: walletTotal, eventos: walletEvents, publicidad: walletAds, bidding: walletBids, recomendaciones: walletRec });
+  console.log('[WALLET] MXN', { total: walletTotal, eventos: walletEvents, publicidad: walletAds, bidding: walletBids, recomendaciones: walletRec, regalos: walletGifts });
+  console.log('[WALLET] USD', { total: walletTotalUsd, eventos: walletEventsUsd, regalos: walletGiftsUsd, movimientos: wtEventsUsd.length + wtGiftsUsd.length });
+  if (walletLegacyComm > 0) {
+    console.warn('[WALLET] commission de flujos retirados, NO sumada', { importe: walletLegacyComm, filas: wtLegacyComm.length });
+  }
+  if (walletOther > 0) {
+    console.warn('[WALLET] monedas no reconocidas', { importe: walletOther, filas: wtOther.length, monedas: [...new Set(wtOther.map(curOf))] });
+  }
 
   // Chart data
   const revenueChart   = monthly.map(m => ({ label: m.period, value: Number(m.revenue) }));
@@ -486,19 +754,41 @@ export default function AdminStatsScreen({ navigation }: any) {
               <View style={c.statsGrid}>
                 <StatCard label={t('adminStatsScreen.platform.statTotalEvents')}   value={completed.length}          sub={t('adminStatsScreen.common.completed')} />
                 <StatCard label={t('adminStatsScreen.platform.statThisMonth')}           value={completedThisMonth.length} sub={t('adminStatsScreen.common.completed')} color={COLORS.blue} />
-                <StatCard label={t('adminStatsScreen.platform.statGrossRevenue')}    value={fmtM(totalRevenue)}        sub={t('adminStatsScreen.platform.statGrossRevenueSub')} />
-                <StatCard label={t('adminStatsScreen.platform.statPlatformProfit')} value={fmtM(walletTotal)}        sub={t('adminStatsScreen.platform.statPlatformProfitSub')} color={COLORS.orange} />
+                <StatCard label={t('adminStatsScreen.platform.statGrossRevenue')}    value={fmtM(totalRevenue)}
+                  sub={`${t('adminStatsScreen.platform.statGrossRevenueSub')} · MXN`} />
+                {/* «· MXN» explícito: esta cifra ya es pesos puros tras la
+                    separación de monedas, y hay que dejar claro que NO es el
+                    total en todas las monedas. El USD se ve abajo, en su
+                    sección aparte, y en la pestaña Finanzas. */}
+                <StatCard label={t('adminStatsScreen.platform.statPlatformProfit')} value={fmtM(walletTotal)}        sub={`${t('adminStatsScreen.platform.statPlatformProfitSub')} · MXN`} color={COLORS.orange} />
               </View>
+
+              {/* Ingresos por evento en USD — SEPARADOS, jamás sumados con los
+                  de arriba. Solo aparece si existen reservas completadas en
+                  dólares, así que sin operación en USD la pestaña se ve igual
+                  que antes. Mismo patrón que FinancialScreen:984. */}
+              {completedUsd.length > 0 && (
+                <View style={c.card}>
+                  <SectionTitle title="🇺🇸 Eventos cobrados en USD (separado)" />
+                  <Row2 label="Ingresos brutos"   value={fmtU(totalRevenueUsd)}     color={COLORS.green} />
+                  <Row2 label="Comisión"          value={fmtU(totalCommissionUsd)}  color={COLORS.orange} />
+                  <Row2 label="Este mes"          value={fmtU(revenueThisMonthUsd)} color={COLORS.blue} />
+                  <Row2 label="Eventos completados" value={String(completedUsd.length)} />
+                </View>
+              )}
 
               <View style={c.card}>
                 <SectionTitle title={t('adminStatsScreen.platform.growthSection')} />
                 <Row2 label={t('adminStatsScreen.platform.monthlyGrowth')}    value={`${growth >= 0 ? '+' : ''}${pct(growth)}`}
                   color={growth >= 0 ? COLORS.green : COLORS.red} />
-                <Row2 label={t('adminStatsScreen.platform.commissionThisMonth')}        value={fmtM(walletEventsMonth)} color={COLORS.green} />
-                <Row2 label={t('adminStatsScreen.platform.adsThisMonth')}    value={fmtM(walletAdsMonth)} color={COLORS.gold} />
-                <Row2 label={t('adminStatsScreen.platform.biddingThisMonth')}       value={fmtM(walletBidsMonth)} color="#A78BFA" />
-                <Row2 label={t('adminStatsScreen.platform.recoThisMonth')}     value={fmtM(walletRecMonth)} color="#FCD34D" />
-                <Row2 label={t('adminStatsScreen.platform.totalIncomeMonth')}    value={fmtM(walletTotalMonth)} color={COLORS.green} />
+                {/* Las cinco salen de los grupos de cartera, que tras la
+                    separación son MXN puro. El sufijo es un código de moneda,
+                    igual en español y en inglés, así que no requiere i18n. */}
+                <Row2 label={`${t('adminStatsScreen.platform.commissionThisMonth')} (MXN)`}        value={fmtM(walletEventsMonth)} color={COLORS.green} />
+                <Row2 label={`${t('adminStatsScreen.platform.adsThisMonth')} (MXN)`}    value={fmtM(walletAdsMonth)} color={COLORS.gold} />
+                <Row2 label={`${t('adminStatsScreen.platform.biddingThisMonth')} (MXN)`}       value={fmtM(walletBidsMonth)} color="#A78BFA" />
+                <Row2 label={`${t('adminStatsScreen.platform.recoThisMonth')} (MXN)`}     value={fmtM(walletRecMonth)} color="#FCD34D" />
+                <Row2 label={`${t('adminStatsScreen.platform.totalIncomeMonth')} (MXN)`}    value={fmtM(walletTotalMonth)} color={COLORS.green} />
                 <Row2 label={t('adminStatsScreen.platform.pendingReservations')}    value={String(pending.length)} color={COLORS.orange} />
                 <Row2 label={t('adminStatsScreen.platform.cancelledReservations')}    value={String(cancelled.length)} color={COLORS.red} />
                 <Row2 label={t('adminStatsScreen.platform.totalReservations')}         value={String(reservations.length)} />
@@ -589,8 +879,16 @@ export default function AdminStatsScreen({ navigation }: any) {
 
               <View style={c.card}>
                 <SectionTitle title="Promedio por evento" />
-                <Row2 label="Ingreso promedio por evento" value={fmtM(completed.length > 0 ? Math.round(totalRevenue / completed.length) : 0)} />
-                <Row2 label="Comisión promedio" value={fmtM(completed.length > 0 ? Math.round(totalCommission / completed.length) : 0)} color={COLORS.orange} />
+                {/* Denominador = reservas EN PESOS, no `completed` entero:
+                    dividir pesos entre reservas en dólares daba un promedio falso. */}
+                <Row2 label="Ingreso promedio por evento (MXN)" value={fmtM(avgRevenueMxn)} />
+                <Row2 label="Comisión promedio (MXN)" value={fmtM(avgCommissionMxn)} color={COLORS.orange} />
+                {completedUsd.length > 0 && (
+                  <>
+                    <Row2 label="🇺🇸 Ingreso promedio por evento" value={fmtU(avgRevenueUsd)} />
+                    <Row2 label="🇺🇸 Comisión promedio" value={fmtU(avgCommissionUsd)} color={COLORS.orange} />
+                  </>
+                )}
                 <Row2 label="Total eventos completados" value={String(completed.length)} />
               </View>
 
@@ -629,36 +927,113 @@ export default function AdminStatsScreen({ navigation }: any) {
 
               {/* ── 1. KPIs principales ── */}
               <View style={c.statsGrid}>
-                <StatCard label="💰 Ingresos hoy"      value={fmtM(walletToday)}      color={COLORS.green} />
-                <StatCard label="📈 Ingresos mes"       value={fmtM(walletTotalMonth)} color={COLORS.blue} />
-                <StatCard label="💵 Ganancia neta total" value={fmtM(walletTotal)}      color={COLORS.green} sub="Eventos+Ads+Bids" wide />
+                <StatCard label="💰 Ingresos hoy (MXN)"  value={fmtM(walletToday)}      color={COLORS.green} />
+                <StatCard label="📈 Ingresos mes (MXN)"   value={fmtM(walletTotalMonth)} color={COLORS.blue} />
+                {/* El subtítulo avisa de la existencia de USD solo cuando lo
+                    hay — mismo criterio que FinancialScreen:1249. Sin dólares,
+                    la tarjeta se ve idéntica a antes. */}
+                <StatCard label="💵 Ganancia neta total" value={fmtM(walletTotal)}      color={COLORS.green}
+                  sub={walletTotalUsd > 0 ? 'MXN · USD aparte' : 'Eventos+Ads+Bids+Reco+Regalos'} wide />
                 <StatCard label="🚀 Proyección mes"     value={fmtM(walletProjection)} color={COLORS.gold} wide />
               </View>
 
               {/* ── 1b. Ganancia neta — solo desglose, sin repetir el total ── */}
               <View style={c.card}>
                 <SectionTitle title="💵 Desglose ganancia neta" />
-                <Row2 label="Eventos (comisión 8%)"  value={fmtM(walletEvents)}      color={COLORS.green} />
+                {/* Sin tasa en la etiqueta, y la decisión envejeció bien: la
+                    comisión real es variable y ahora encima es POR MONEDA. La
+                    define pricing_config, que hoy tiene MXN al 15% y USD y CAD
+                    al 20%, sobre el mayor entre esa tasa y el piso por hora,
+                    con techo. Cualquier porcentaje fijo aquí mentiría en al
+                    menos una moneda. El «8%» que decía antes venía del modelo
+                    de sql/60, tres modelos atrás. */}
+                <Row2 label="Eventos (comisión)"     value={fmtM(walletEvents)}      color={COLORS.green} />
                 <Row2 label="Publicidad"              value={fmtM(walletAds)}         color={COLORS.gold} />
                 <Row2 label="Bidding"                 value={fmtM(walletBids)}        color="#A78BFA" />
                 <Row2 label="⭐ Recomendaciones"      value={fmtM(walletRec)}         color="#FCD34D" />
+                {/* Regalos: solo flujo vigente (gift_id presente). */}
+                <Row2 label="🎁 Regalos"              value={fmtM(walletGifts)}       color={COLORS.green} />
                 <View style={{ borderTopWidth: 1, borderTopColor: COLORS.border, marginTop: 8, paddingTop: 8 }}>
                   <Row2 label="Este mes (total)"      value={fmtM(walletTotalMonth)}  color={COLORS.green} />
                 </View>
               </View>
 
+              {/* ── 1b-USD. Operación en dólares — SEPARADA, jamás sumada con
+                     MXN. Solo aparece si existen movimientos en USD, así que
+                     mientras no haya operación en dólares la pantalla se ve
+                     exactamente igual que antes. Patrón de FinancialScreen:984. */}
+              {walletTotalUsd > 0 && (
+                <View style={c.card}>
+                  <SectionTitle title="🇺🇸 Operación en USD (separada)" />
+                  <Row2 label="Eventos (comisión)"  value={fmtU(walletEventsUsd)}      color={COLORS.green} />
+                  {walletAdsUsd  > 0 && <Row2 label="Publicidad"         value={fmtU(walletAdsUsd)}  color={COLORS.gold} />}
+                  {walletBidsUsd > 0 && <Row2 label="Bidding"            value={fmtU(walletBidsUsd)} color="#A78BFA" />}
+                  {walletRecUsd  > 0 && <Row2 label="⭐ Recomendaciones" value={fmtU(walletRecUsd)}  color="#FCD34D" />}
+                  {walletGiftsUsd > 0 && <Row2 label="🎁 Regalos"        value={fmtU(walletGiftsUsd)} color={COLORS.green} />}
+                  <View style={{ borderTopWidth: 1, borderTopColor: COLORS.border, marginTop: 8, paddingTop: 8 }}>
+                    <Row2 label="Hoy"              value={fmtU(walletTodayUsd)}       color={COLORS.green} />
+                    <Row2 label="Este mes"         value={fmtU(walletTotalMonthUsd)}  color={COLORS.blue} />
+                    <Row2 label="Acumulado"        value={fmtU(walletTotalUsd)}       color={COLORS.green} />
+                    <Row2 label="Proyección mes"   value={fmtU(walletProjectionUsd)}  color={COLORS.gold} />
+                  </View>
+                </View>
+              )}
+
+              {/* ── 1b-OTRAS. Moneda fuera de MXN/USD. No debería existir: el
+                     crédito aborta con cualquier otra (sql/648:368), pero la
+                     columna no lo impide. Antes de separar monedas estas filas
+                     se sumaban a los pesos; se muestran aquí para que ningún
+                     movimiento quede fuera de la vista. */}
+              {walletOther > 0 && (
+                <View style={c.card}>
+                  <SectionTitle title="⚠️ Movimientos con moneda no reconocida" />
+                  <Row2 label="Importe (sin convertir)" value={fmt(walletOther)} color={COLORS.red} />
+                  <Row2 label="Movimientos"             value={String(wtOther.length)} color={COLORS.red} />
+                  <Row2 label="Monedas encontradas"
+                    value={[...new Set(wtOther.map(curOf))].join(', ')} color={COLORS.orange} />
+                </View>
+              )}
+
+              {/* ── 1b-LEGADO. Movimientos `commission` SIN `gift_id`: provienen
+                     de flujos retirados (el anticipo del 50% de sql/135 y
+                     credit_extra_hour_earnings de sql/352, hoy sin invocador
+                     vivo). NO se suman a ningún total, a propósito: no se ha
+                     demostrado que representen ingreso vigente. Se listan para
+                     que su existencia sea visible y pueda decidirse qué hacer
+                     con ellos. */}
+              {walletLegacyComm > 0 && (
+                <View style={c.card}>
+                  <SectionTitle title="🗂️ Comisiones de flujos retirados (no sumadas)" />
+                  <Row2 label="Importe"     value={fmt(walletLegacyComm)} color={COLORS.muted2} />
+                  <Row2 label="Movimientos" value={String(wtLegacyComm.length)} color={COLORS.muted2} />
+                  <Row2 label="Monedas"     value={[...new Set(wtLegacyComm.map(curOf))].join(', ')} color={COLORS.muted2} />
+                </View>
+              )}
+
               {/* ── 1c. Billetera plataforma — calculada desde wallet_transactions ── */}
               <View style={c.card}>
                 <SectionTitle title="🏦 Billetera plataforma" />
                 {/* Balance = SUM(wallet_transactions) — fuente de verdad, nunca $0 */}
-                <Row2 label="Balance disponible"   value={fmtM(walletTotal)}  color={COLORS.green} />
-                <Row2 label="Ingresos hoy"         value={fmtM(walletToday)}  color={COLORS.green} />
-                <Row2 label="Ingresos esta semana" value={fmtM(thisWeekTotal)} />
-                <Row2 label="Total transacciones"  value={String(walletTx.length)} />
+                <Row2 label="Balance disponible (MXN)"   value={fmtM(walletTotal)}  color={COLORS.green} />
+                <Row2 label="Ingresos hoy (MXN)"         value={fmtM(walletToday)}  color={COLORS.green} />
+                <Row2 label="Ingresos esta semana (MXN)" value={fmtM(thisWeekTotal)} />
+                {/* Solo movimientos admitidos: las filas `commission` de flujos
+                    retirados se listan en su propia tarjeta, no aquí. */}
+                <Row2 label="Total transacciones"        value={String(walletTx.filter(isCounted).length)} />
                 {adminWallet && (
-                  <Row2 label="DB balance (tabla wallets)"
+                  <Row2 label="DB balance MXN (tabla wallets)"
                     value={fmtM(Number(adminWallet.available_balance ?? 0))}
                     color={Math.abs(Number(adminWallet.available_balance ?? 0) - walletTotal) < 1
+                      ? COLORS.green : COLORS.orange}
+                  />
+                )}
+                {/* Saldo en dólares de la cartera del admin. Columna propia
+                    (`available_balance_usd`), nunca sumada con la de pesos.
+                    Solo se muestra si hay saldo, para no añadir ruido. */}
+                {adminWallet && Number(adminWallet.available_balance_usd ?? 0) > 0 && (
+                  <Row2 label="🇺🇸 DB balance USD (tabla wallets)"
+                    value={fmtU(Number(adminWallet.available_balance_usd ?? 0))}
+                    color={Math.abs(Number(adminWallet.available_balance_usd ?? 0) - walletTotalUsd) < 1
                       ? COLORS.green : COLORS.orange}
                   />
                 )}
@@ -737,6 +1112,14 @@ export default function AdminStatsScreen({ navigation }: any) {
                     </View>
                     <View style={{ flexDirection: 'row', gap: 8, marginTop: 3, flexWrap: 'wrap' }}>
                       <Text style={c.cityMeta}>{item.events} eventos · {fmtM(item.commission)}</Text>
+                      {/* Comisión en dólares de esa ciudad, aparte y con su
+                          propio prefijo: nunca entra en `item.total` (MXN). */}
+                      {item.commissionUsd > 0 && <Text style={[c.cityMeta, { color: COLORS.green }]}>· 🇺🇸 {fmtU(item.commissionUsd)}</Text>}
+                      {/* «incl.» a propósito: los regalos YA están dentro de la
+                          comisión de arriba. Es desglose, no un sumando más —a
+                          diferencia de Ads/Bid/Reco, que sí son fuentes aparte. */}
+                      {item.gifts    > 0 && <Text style={[c.cityMeta, { color: COLORS.green }]}>· 🎁 incl. {fmtM(item.gifts)}</Text>}
+                      {item.giftsUsd > 0 && <Text style={[c.cityMeta, { color: COLORS.green }]}>· 🎁 incl. {fmtU(item.giftsUsd)}</Text>}
                       {item.ads  > 0 && <Text style={[c.cityMeta, { color: COLORS.gold }]}>· Ads {fmtM(item.ads)}</Text>}
                       {item.bids > 0 && <Text style={[c.cityMeta, { color: '#A78BFA' }]}>· Bid {fmtM(item.bids)}</Text>}
                       {(item as any).recs > 0 && <Text style={[c.cityMeta, { color: '#FCD34D' }]}>· Reco. {fmtM((item as any).recs)}</Text>}
@@ -753,7 +1136,10 @@ export default function AdminStatsScreen({ navigation }: any) {
                 <Row2 label="Activos ahora"        value={String(reservations.filter(r => r.status === 'in_progress').length)} color={COLORS.blue} />
                 <Row2 label="Cancelados / rechazados" value={String(cancelled.length)} color={COLORS.red} />
                 <Row2 label="Pendientes de pago"   value={String(pending.length)} color={COLORS.orange} />
-                <Row2 label="Ingresos brutos este mes" value={fmtM(revenueThisMonth)} />
+                <Row2 label="Ingresos brutos este mes (MXN)" value={fmtM(revenueThisMonth)} />
+                {revenueThisMonthUsd > 0 && (
+                  <Row2 label="🇺🇸 Ingresos brutos este mes" value={fmtU(revenueThisMonthUsd)} />
+                )}
               </View>
 
               {/* ── 5. Conversión ── */}
@@ -917,8 +1303,15 @@ export default function AdminStatsScreen({ navigation }: any) {
                   value={pct(totalGroups > 0 ? (activeGroups / totalGroups) * 100 : 0)}
                   color={COLORS.green}
                 />
-                <Row2 label="Ingreso promedio por evento" value={fmtM(completed.length > 0 ? Math.round(totalRevenue / completed.length) : 0)} />
-                <Row2 label="Comisión promedio"           value={fmtM(completed.length > 0 ? Math.round(totalCommission / completed.length) : 0)} />
+                {/* Mismo criterio: cada promedio con su moneda y su denominador. */}
+                <Row2 label="Ingreso promedio por evento (MXN)" value={fmtM(avgRevenueMxn)} />
+                <Row2 label="Comisión promedio (MXN)"           value={fmtM(avgCommissionMxn)} />
+                {completedUsd.length > 0 && (
+                  <>
+                    <Row2 label="🇺🇸 Ingreso promedio por evento" value={fmtU(avgRevenueUsd)} />
+                    <Row2 label="🇺🇸 Comisión promedio"           value={fmtU(avgCommissionUsd)} />
+                  </>
+                )}
               </View>
             </View>
           )}

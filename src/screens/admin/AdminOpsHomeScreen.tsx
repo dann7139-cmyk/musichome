@@ -353,6 +353,8 @@ function PagosTab() {
   const [upcomingPayments, setUpcomingPayments] = useState<any[]>([]);
   const [giftPayouts, setGiftPayouts] = useState<any[]>([]);
   const [withdrawals, setWithdrawals] = useState<any[]>([]);
+  // Resumen por país (sql/679) — cuánto hay que transferir en cada país.
+  const [totales, setTotales] = useState<any[]>([]);
   const [modal, setModal] = useState<PayModal | null>(null);
   const [advanceAmount, setAdvanceAmount] = useState('');
   const [reference, setReference] = useState('');
@@ -360,11 +362,12 @@ function PagosTab() {
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
-    const [gp, up, gg, wd] = await Promise.all([
+    const [gp, up, gg, wd, tt] = await Promise.all([
       supabase.rpc('admin_get_pending_group_payments', { p_limit: 50 }),
       supabase.rpc('admin_get_upcoming_group_payments', { p_limit: 50 }),
       supabase.rpc('admin_get_pending_gift_payouts'),
       supabase.rpc('admin_withdrawals_queue', { p_limit: 60 }),
+      supabase.rpc('admin_transfer_totals_by_country'),
     ]);
     if ((gp.data as any)?.ok) setGroupPayments((gp.data as any).items ?? []);
     if ((up.data as any)?.ok) setUpcomingPayments((up.data as any).items ?? []);
@@ -372,6 +375,7 @@ function PagosTab() {
     if (!wd.error && Array.isArray(wd.data)) {
       setWithdrawals((wd.data as any[]).filter(w => w.status === 'pending' || w.status === 'processing'));
     }
+    if (!tt.error && Array.isArray(tt.data)) setTotales(tt.data as any[]);
     setLoading(false);
     setRefreshing(false);
   }, []);
@@ -453,6 +457,39 @@ function PagosTab() {
         contentContainerStyle={s.list}
         refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => { setRefreshing(true); load(); }} tintColor={COLORS.green} />}
       >
+        {/* Cuánto transferir en cada país (sql/679). Cada país en SU moneda —
+            nunca se suman entre sí. El admin dueño ve los 3; un admin_ops solo
+            el suyo. */}
+        {totales.length > 0 && (
+          <>
+            <SectionLabel text="Por transferir · por país" count={0} />
+            {totales.map((t: any) => (
+              <View
+                key={t.country_code}
+                style={[s.card, Number(t.total_a_transferir) > 0 && { borderColor: COLORS.green }]}
+              >
+                <View style={s.cardRow}>
+                  <Text style={s.cardTitle}>{t.country}</Text>
+                  <Text style={s.cardAmount}>{money(t.total_a_transferir, t.currency)}</Text>
+                </View>
+                <Text style={s.cardMeta}>
+                  Retiros: {t.retiros_count} · {money(t.retiros_amount, t.currency)}
+                  {Number(t.propinas_amount) > 0 ? ` · Propinas: ${money(t.propinas_amount, t.currency)}` : ''}
+                </Text>
+                {Number(t.anticipos_30d) > 0 && (
+                  <Text style={s.cardMeta}>Anticipos ya dados (30d): {money(t.anticipos_30d, t.currency)}</Text>
+                )}
+                <Text style={s.cardMeta}>Ya transferido (30d): {money(t.transferido_30d, t.currency)}</Text>
+                {t.is_muted && (
+                  <Text style={[s.cardMeta, { color: COLORS.orange }]}>
+                    🔕 País silenciado — el dinero se sigue mostrando
+                  </Text>
+                )}
+              </View>
+            ))}
+          </>
+        )}
+
         <SectionLabel text="Próximos eventos pagados (dar anticipo)" count={upcomingPayments.length} />
         {upcomingPayments.length === 0 && <EmptyBox icon="💵" text="Sin eventos pagados pendientes por venir" small />}
         {upcomingPayments.map((it) => (
@@ -526,6 +563,14 @@ function PagosTab() {
               <Text style={s.cardAmount}>{money(it.amount, it.currency)}</Text>
             </View>
             <Text style={s.cardMeta}>{it.expected_method === 'stripe_ach' ? 'ACH (Stripe)' : 'SPEI'} · {it.status}</Text>
+            {/* Aviso informativo: el anticipo YA se descontó del saldo cuando
+                se registró, así que el monto de arriba viene neto. No restarlo
+                otra vez (sería pagarle de menos al grupo). */}
+            {Number(it.anticipos_total) > 0 && (
+              <Text style={[s.cardMeta, { color: COLORS.orange }]}>
+                💵 Ya recibió {money(it.anticipos_total, it.currency)} de anticipo — ya descontado de este monto
+              </Text>
+            )}
             <ActionBtn
               label="Marcar transferido"
               color={COLORS.green}

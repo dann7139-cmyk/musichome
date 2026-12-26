@@ -15,10 +15,7 @@
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 import { claimAttempt, makeSupabaseAttemptStore } from './attemptLock.ts';
 
-// Descuento por pagar con SPEI. Sale del MARGEN de la plataforma, NUNCA de
-// group_earnings (el grupo cobra completo). Constante configurable: cambiar
-// aquí (backend, autoritativo del cobro) y en el frontend (solo display).
-// ⚠️ Debe coincidir con SPEI_DISCOUNT de QuotePaymentScreen.tsx.
+// Preserve the price advertised by older builds. New builds put the offer on deposits.
 const SPEI_DISCOUNT = 100; // MXN
 
 // Métodos de pago Conekta por opción del checkout Daricefy.
@@ -72,8 +69,8 @@ Deno.serve(async (req) => {
     const user = authData.user;
 
     // ── Body + reserva ────────────────────────────────────────────────
-    const { reservation_id, method } = await req.json().catch(() => ({})) as {
-      reservation_id?: string; method?: string;
+    const { reservation_id, method, pricing } = await req.json().catch(() => ({})) as {
+      reservation_id?: string; method?: string; pricing?: string;
     };
     if (!reservation_id) return jsonResponse({ error: 'reservation_id requerido' }, 400);
     const payMethod = (method && METHOD_MAP[method]) ? method : 'card';
@@ -88,6 +85,9 @@ Deno.serve(async (req) => {
 
     if (['cancelled', 'rejected', 'expired', 'completed'].includes(res.status as string)) {
       return jsonResponse({ error: 'Esta reserva ya no puede procesarse.' }, 400);
+    }
+    if (['deposit_pending','deposit_paid'].includes(res.payment_status ?? '')) {
+      return jsonResponse({ error: 'Ya hay un anticipo en revisión o confirmado.' }, 409);
     }
     if (['paid', 'fully_paid'].includes(res.payment_status ?? '')) {
       return jsonResponse({ error: 'Esta reserva ya fue pagada.' }, 400);
@@ -117,10 +117,8 @@ Deno.serve(async (req) => {
       '+525555555555';
 
     const totalPrice = res.total_price as number;
-    // Descuento SPEI: el cliente paga total − $100 por transferencia. El grupo
-    // cobra completo (la RPC del webhook deriva group_earnings del precio base);
-    // el $100 lo absorbe el margen de la plataforma. NO tocamos wallet ni RPC.
-    const discount       = payMethod === 'spei' ? SPEI_DISCOUNT : 0;
+    // Regular SPEI price on the transfer100 client.
+    const discount       = payMethod === 'spei' && pricing !== 'transfer100' ? SPEI_DISCOUNT : 0;
     const chargePesos    = Math.max(totalPrice - discount, 0);
     const amountCentavos = Math.max(Math.round(chargePesos * 100), 1000); // mínimo ~$10 MXN
     const groupName      = (res.group as any)?.name ?? 'Grupo musical';
@@ -186,6 +184,7 @@ Deno.serve(async (req) => {
         console.log(`[create-conekta-order] Reutilizando orden existente ${claim.row.provider_order_id} (client_key=${clientKey})`);
         return jsonResponse({
           ok: true,
+          amount_minor:  existingOrder?.amount ?? null,
           order_id:      claim.row.provider_order_id,
           checkout_url:  existingUrl,
           reservation_id,
@@ -237,6 +236,7 @@ Deno.serve(async (req) => {
 
     return jsonResponse({
       ok: true,
+      amount_minor:  amountCentavos,
       order_id:      data?.id ?? null,
       checkout_url:  data?.checkout?.url ?? null,
       reservation_id,

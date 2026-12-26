@@ -44,9 +44,12 @@ const TYPE_LABELS: Record<string, { label: string; color: string; sign: string; 
   // Tipos nuevos (group_wallets / 184a)
   credit_pending:         { label: 'Pago retenido',             color: COLORS.orange, sign: '+' },
   credit_available:       { label: 'Ganancias liberadas',        color: COLORS.green,  sign: '+' },
+  release_to_available:   { label: 'Ganancias liberadas',        color: COLORS.green,  sign: '+' },
   final_settlement:       { label: 'Pago final',                 color: COLORS.green,  sign: '+', icon: '✅' },
+  manual_advance:         { label: 'Anticipo recibido',           color: COLORS.blue,   sign: '-' },
   debit_payout:           { label: 'Retiro',                     color: COLORS.red,    sign: '-' },
   debit_refund:           { label: 'Reembolso',                  color: COLORS.blue,   sign: '-' },
+  refund_dispute:         { label: 'Reversa por disputa',         color: COLORS.red,    sign: '-' },
   // Tipos legacy (wallets / 59)
   event_earning:          { label: 'Ganancia de evento',        color: COLORS.green,  sign: '+' },
   extra_hour:             { label: 'Hora extra',                 color: COLORS.green,  sign: '+' },
@@ -56,8 +59,12 @@ const TYPE_LABELS: Record<string, { label: string; color: string; sign: string; 
   refund:                 { label: 'Reembolso',                  color: COLORS.blue,   sign: '+' },
   platform_income:        { label: 'Comisión de plataforma',     color: COLORS.green,  sign: '+' },
   commission_correction:  { label: 'Ajuste Stripe',              color: COLORS.muted2, sign: '-' },
-  // 🎁 Regalos/donaciones (sql/566-568)
+  // 🎁 Regalos/donaciones (sql/566-568 · cobro en sql/584)
   gift_income:            { label: 'Regalo recibido',            color: COLORS.green,  sign: '+', icon: '🎁' },
+  gift_payout:            { label: 'Cobro de regalos',           color: COLORS.blue,   sign: '-' },
+  // Contracargos bancarios (sql/678 + sql/680)
+  chargeback_debit:          { label: 'Contracargo bancario',     color: COLORS.red,    sign: '-' },
+  chargeback_debit_reversed: { label: 'Contracargo devuelto',     color: COLORS.green,  sign: '+' },
   // Ingresos publicitarios (admin)
   ad_income:              { label: 'Publicidad',                 color: '#C9A84C',     sign: '+', icon: '📢' },
   bid_income:             { label: 'Posicionamiento (bid)',       color: '#A78BFA',     sign: '+', icon: '🔥' },
@@ -110,7 +117,11 @@ export default function WalletScreen({ navigation }: any) {
   const [memberGiftGroups, setMemberGiftGroups] = useState<any[]>([]);
   const hasBankData = !!(bankClabe && bankClabe.length === 18 && bankName.trim() && accountHolder.trim());
 
-  const appStateRef = useRef(AppState.currentState);
+  // AppState.currentState arranca en null si el modulo nativo no esta
+  // disponible (RN 0.88). 'active' es el valor correcto por defecto: la
+  // pantalla acaba de montarse, asi que esta en primer plano, y con el el
+  // primer evento no dispara el refresco de "regreso" que no corresponde.
+  const appStateRef = useRef(AppState.currentState ?? 'active');
 
   const load = useCallback(async () => {
     const { data: { user } } = await supabase.auth.getUser();

@@ -1,3 +1,5 @@
+import DaricefyWordmark from '../../components/DaricefyWordmark';
+import { isPaid } from '../../utils/calculations';
 import {
   Bell,
   Briefcase,
@@ -53,6 +55,8 @@ const EVENT_EMOJI: Record<string, string> = {
   graduacion: '🎓', empresarial: '🏢', otro: '🎵',
 };
 
+const VIDEO_BUSY_MSG = 'Hay otra operación de video en curso. Espera a que termine e inténtalo de nuevo.';
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 interface JobProfile {
@@ -106,6 +110,7 @@ interface Invitation {
 type InvFilter = 'pending' | 'all';
 
 interface GroupReservation {
+  payment_status: string | null;
   id: string;
   status: string;
   event_date: string;
@@ -136,6 +141,12 @@ export default function TalentJobBoardScreen({ navigation }: any) {
   const { refetchProfile } = useAuth();
   useBackgroundLocation(); // GPS en vivo — actualiza talent_locations en background
   const [jobProfile, setJobProfile]   = useState<JobProfile | null>(null);
+  // P-AD — `jobProfile === null` tiene DOS causas que antes eran
+  // indistinguibles: no hay ficha, o la consulta fallo. Esta bandera separa la
+  // segunda para no afirmar "no tienes ficha" cuando en realidad no se pudo
+  // comprobar. NO es un sistema general de errores: cubre SOLO la consulta de
+  // job_board_profiles.
+  const [profileLoadFailed, setProfileLoadFailed] = useState(false);
   const [fullName, setFullName]       = useState('');
   const [invitations, setInvitations] = useState<Invitation[]>([]);
   const [loading, setLoading]         = useState(true);
@@ -160,9 +171,23 @@ export default function TalentJobBoardScreen({ navigation }: any) {
   const [editInstagram, setEditInstagram]   = useState('');
   const [editTiktok, setEditTiktok]         = useState('');
   const [videoUploading, setVideoUploading] = useState(false);
+  const [videoDeleting, setVideoDeleting]   = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
   const mountedRef  = useRef(true);
   const videoRef    = useRef<any>(null);
+  // Cerrojo SINCRONO compartido por subida y borrado de video. Los estados de
+  // arriba solo sirven para pintar los botones: setState no muta nada en este
+  // tick, asi que un segundo toque los leeria todavia en false.
+  //
+  // REGLAS (no romper):
+  //  1) Comprobar y tomar en sentencias ADYACENTES, sin ningun await en medio.
+  //     JS ejecuta hasta completarse, asi que ese par es atomico.
+  //  2) La salida temprana va SIEMPRE antes del try: una operacion que no
+  //     tomo el cerrojo no debe ejecutar el finally ni liberar el de otra.
+  //  3) La liberacion va en el finally y FUERA del guarda mountedRef.
+  //  4) Tras cada await, comprobar mountedRef ANTES de cualquier Alert o de
+  //     tomar el cerrojo.
+  const videoBusyRef = useRef(false);
 
   useEffect(() => { load(); }, []);
   useEffect(() => {
@@ -201,6 +226,20 @@ export default function TalentJobBoardScreen({ navigation }: any) {
       supabase.from('profiles').select('full_name, avatar_url, phone_verified, id_verified, verification_status, admin_verified').eq('id', uid).maybeSingle(),
     ]);
 
+    // P-AD — LA RAMA QUE FALTABA. `.maybeSingle()` devuelve data:null SIN
+    // error cuando no hay fila, asi que `error` es la UNICA forma de separar
+    // "no hay ficha" de "no se pudo comprobar". Se registra con el mismo
+    // console.error con prefijo [JobBoard] que ya usa el error de invitaciones
+    // unas lineas mas abajo: no se introduce ningun sistema de errores nuevo.
+    if (profileRes.error) {
+      console.error('[JobBoard] job_board_profiles load error:', profileRes.error);
+      setProfileLoadFailed(true);
+    } else {
+      // Sin error la respuesta es CONCLUYENTE, haya ficha o no. Se limpia
+      // siempre para que un reintento con exito borre un fallo anterior.
+      setProfileLoadFailed(false);
+    }
+
     if (profileRes.data) {
       setJobProfile(profileRes.data);
       setEditInstrument(profileRes.data.instrument_or_role ?? '');
@@ -234,7 +273,7 @@ export default function TalentJobBoardScreen({ navigation }: any) {
           supabase
             .from('reservations')
             .select(`
-              id, status, event_date, event_time, address, total_price, group_id,
+              id, status, payment_status, event_date, event_time, address, total_price, group_id,
               event_id, event_started_at, break_type, hours_count, quote_id,
               quote:quotes!left(event_type, duration_hours)
             `)
@@ -291,7 +330,16 @@ export default function TalentJobBoardScreen({ navigation }: any) {
       ? editStyles.split(',').map(s => s.trim()).filter(Boolean)
       : null;
 
-    const { error } = await supabase
+    // P-AE-1 — El .select() es el detector de "cero filas": un UPDATE que no
+    // afecta a ninguna fila responde SIN error, asi que mirar `error`
+    // no basta. Mismo patron que ya usan la subida de video (H-7) y el borrado
+    // (D-82/D-84), y viable aqui por la misma razon: el conjunto efectivo de
+    // politicas SELECT de job_board_profiles es MAS AMPLIO que el predicado de
+    // UPDATE (SELECT = is_visible OR user_id = auth.uid() OR is_admin();
+    // UPDATE = user_id = auth.uid()), asi que toda fila actualizable es
+    // legible. Si una migracion futura estrechara SELECT por debajo de UPDATE,
+    // esta validacion podria producir falsos fallos.
+    const { data: saved, error } = await supabase
       .from('job_board_profiles')
       .update({
         instrument_or_role: editInstrument.trim(),
@@ -302,27 +350,91 @@ export default function TalentJobBoardScreen({ navigation }: any) {
         social_instagram:   editInstagram.trim() || null,
         social_tiktok:      editTiktok.trim() || null,
       })
-      .eq('user_id', userId);
-    if (!error) {
-      setJobProfile(p => p ? {
-        ...p,
-        instrument_or_role: editInstrument.trim(),
-        bio:                editBio.trim() || null,
-        experience_years:   parseInt(editExpYears) || 0,
-        city:               editCity.trim() || null,
-        musical_styles:     parsedStyles,
-        social_instagram:   editInstagram.trim() || null,
-        social_tiktok:      editTiktok.trim() || null,
-      } : p);
+      .eq('user_id', userId)
+      // E3 — '*' y no 'user_id': el RETURNING de un UPDATE trae la fila
+      // COMPLETA tras la escritura, incluidas las columnas que el UPDATE no
+      // toco. Es la unica forma de recuperar los seis campos que saveProfile
+      // NO escribe sin pedir nada extra al servidor.
+      .select('*');
+
+    // Las TRES condiciones en una sola expresion, para que no quede ninguna
+    // rama que cierre el formulario sin confirmacion. user_id es UNIQUE
+    // (jbp_user_id_unique), asi que length > 1 es imposible; se comprueba
+    // igual por defensa.
+    const confirmado =
+      !error && Array.isArray(saved) && saved.length === 1 && saved[0].user_id === userId;
+
+    if (confirmado) {
+      // E3 — Se asigna la fila que DEVUELVE el servidor, no una reconstruccion
+      // de los siete campos escritos. Dos razones:
+      //  1) saveProfile solo escribe 7 de los 13 campos de JobProfile. Los
+      //     otros seis (id, rating, total_jobs, availability_status,
+      //     is_visible, video_url) NO se pueden reconstruir desde lo que el
+      //     usuario escribio: solo el servidor los tiene. Con el objeto
+      //     optimista anterior, un jobProfile nulo SEGUIA nulo —el ternario
+      //     `p ? … : p` era inerte— y la vista no reflejaba lo guardado.
+      //  2) Deja de asumirse que el servidor guardo exactamente lo enviado: lo
+      //     que queda en memoria es lo que la BD tiene de verdad.
+      setJobProfile(saved[0]);
+      // La bandera se limpia AQUI y SOLO AQUI. Una fila confirmada con el
+      // user_id correcto demuestra que la ficha existe y es legible: evidencia
+      // mas fuerte que la carga fallida que la encendio. Limpiarla SIN poblar
+      // jobProfile seria DANINO — la guarda de H-7 pasaria a afirmar "no
+      // tienes ficha", que seria falso. Por eso las dos van juntas, en esta
+      // rama y en ninguna otra.
+      setProfileLoadFailed(false);
       setEditing(false);
-    } else { Alert.alert('Error', 'No se pudo guardar'); }
+    } else if (error) {
+      Alert.alert('Error', 'No se pudo guardar');
+    } else {
+      // Sin error pero sin fila confirmada. Antes esta via cerraba el
+      // formulario y el usuario creia haber guardado, sin ningun aviso. Ahora
+      // el formulario SIGUE ABIERTO (no se toca `editing`) y se avisa. Se
+      // registra ademas con el console.error con prefijo [JobBoard] que ya usa
+      // esta pantalla: sin el, esta condicion no dejaba ningun rastro.
+      console.error('[JobBoard] saveProfile sin fila confirmada:', {
+        filas: saved?.length ?? null,
+      });
+      Alert.alert('Error', 'No pudimos confirmar que tus cambios se guardaran. Inténtalo nuevamente.');
+    }
     setSaving(false);
   };
 
   const handleVideoUpload = async () => {
-    if (!userId || videoUploading) return;
+    if (!userId || videoUploading || videoBusyRef.current) return;   // sin aviso: el boton ya esta deshabilitado
+
+    // D-AC — Sin ficha en job_board_profiles no hay fila que actualizar: el
+    // UPDATE de mas abajo afectaria a CERO filas y PostgREST responderia SIN
+    // error (F2). Se corta AQUI, antes del selector, para que el archivo ni
+    // siquiera llegue a Storage. Y se explica el motivo en vez de dejar un
+    // boton inerte: el usuario NO puede crear la ficha desde esta pantalla
+    // (saveProfile es un UPDATE, no un upsert), asi que un boton apagado sin
+    // texto lo dejaria sin saber que hacer.
+    if (!jobProfile) {
+      // P-AD — DOS causas, DOS mensajes. Antes esta guarda afirmaba "no tienes
+      // ficha" tambien cuando la consulta habia fallado, que es FALSO: en ese
+      // caso la ficha puede existir y lo unico cierto es que no se pudo
+      // comprobar. No se afirma un hecho que no se ha podido verificar.
+      if (profileLoadFailed) {
+        Alert.alert(
+          'No se pudo cargar tu perfil',
+          'No pudimos comprobar si tienes una ficha de talento porque ocurrió un problema al cargar la información. Inténtalo nuevamente. Si el problema continúa, cierra y vuelve a abrir esta pantalla.',
+        );
+      } else {
+        Alert.alert(
+          'Aún no podemos subir tu video',
+          'Todavía no tienes una ficha de talento, así que no hay dónde guardar el video en tu perfil. Cierra y vuelve a abrir esta pantalla; si el aviso sigue apareciendo, escríbenos para que la creemos.',
+        );
+      }
+      return;
+    }
 
     const perm = await ImagePicker.requestMediaLibraryPermissionsAsync();
+    // La pantalla pudo desmontarse mientras se resolvian los permisos. Va ANTES
+    // de evaluar perm.granted a proposito: asi tampoco se muestra el Alert de
+    // "Permiso requerido" encima de otra pantalla. Si esta instancia ya no
+    // existe no se abre la galeria ni se informa de nada.
+    if (!mountedRef.current) return;
     if (!perm.granted) {
       Alert.alert('Permiso requerido', 'Necesitamos acceso a tu galería para subir videos.');
       return;
@@ -335,9 +447,29 @@ export default function TalentJobBoardScreen({ navigation }: any) {
     });
     if (result.canceled || !result.assets[0]) return;
 
-    setVideoUploading(true);
-    setUploadProgress(0);
+    // Segundo punto de desmontaje: el selector pudo resolverse tras un pop o
+    // un reset. Va ANTES del cerrojo (no hay nada que liberar) y ANTES del
+    // aviso (un Alert desde una pantalla muerta saldria fuera de contexto).
+    if (!mountedRef.current) return;
+
+    // RECOMPROBAR el cerrojo: entre la guarda inicial y este punto hubo dos
+    // await. En ese tramo un borrado — u otra subida — pudo tomarlo. Sin esto
+    // lo sobrescribiriamos y ambas operaciones correrian a la vez.
+    if (videoBusyRef.current) {
+      // El usuario ya eligio el video: avisar en vez de no hacer nada.
+      // return inmediato: no se toma cerrojo, no se toca estado, no hay red.
+      Alert.alert('Espera un momento', VIDEO_BUSY_MSG);
+      return;
+    }
+    videoBusyRef.current = true;   // adyacente a la comprobacion, sin await en medio
+
     try {
+      // Los setState van DENTRO del try: si alguno lanzara estando fuera, no
+      // se entraria aqui, el finally no correria y el cerrojo quedaria tomado
+      // de forma permanente.
+      setVideoUploading(true);
+      setUploadProgress(0);
+
       const asset = result.assets[0];
       const rawExt = asset.uri.split('.').pop()?.toLowerCase() ?? 'mp4';
       const ext      = rawExt === 'mov' ? 'mov' : 'mp4';
@@ -359,6 +491,17 @@ export default function TalentJobBoardScreen({ navigation }: any) {
         xhr.setRequestHeader('apikey', supabaseAnonKey);
         xhr.setRequestHeader('x-upsert', 'true');
 
+        // Todo desenlace pasa por finish(). Si la promesa no se asienta, el
+        // finally de abajo no corre y videoBusyRef queda tomado: esta pantalla
+        // es Tab sin unmountOnBlur, asi que cambiar de pestaña no la desmonta y
+        // no hay forma de recuperar el cerrojo en la sesion (H-5).
+        let settled = false;
+        const finish = (settle: () => void) => {
+          if (settled) return;
+          settled = true;
+          settle();
+        };
+
         xhr.upload.onprogress = (event) => {
           if (event.lengthComputable && mountedRef.current) {
             setUploadProgress(Math.round((event.loaded / event.total) * 100));
@@ -366,14 +509,34 @@ export default function TalentJobBoardScreen({ navigation }: any) {
         };
 
         xhr.onload = () => {
-          if (xhr.status >= 200 && xhr.status < 300) {
-            resolve();
-          } else {
-            reject(new Error(`Storage ${xhr.status}: ${xhr.responseText}`));
-          }
+          finish(() => {
+            if (xhr.status >= 200 && xhr.status < 300) {
+              resolve();
+            } else {
+              reject(new Error(`Storage ${xhr.status}: ${xhr.responseText}`));
+            }
+          });
         };
 
-        xhr.onerror = () => reject(new Error('Error de red al subir el video. Verifica tu conexión.'));
+        xhr.onerror = () =>
+          finish(() => reject(new Error('Error de red al subir el video. Verifica tu conexión.')));
+
+        // Inerte mientras xhr.timeout sea 0. Queda listo para cuando se decida
+        // un timeout. No afirma que el archivo no llegara: un timeout de
+        // cliente no lo demuestra (H-7b).
+        xhr.ontimeout = () =>
+          finish(() =>
+            reject(new Error('La subida se interrumpió por tiempo de espera. Revisa tu conexión y vuelve a intentarlo.')),
+          );
+
+        // Hoy nadie llama a xhr.abort(). Es defensivo: sin este manejador, un
+        // aborto dejaria la promesa colgada y el cerrojo tomado.
+        xhr.onabort = () => finish(() => reject(new Error('La subida se canceló.')));
+
+        // SIN timeout: una conexion estancada puede no llegar nunca a DONE, asi
+        // que H-5 sigue ABIERTO en iOS y en Android. Esto cubre solo los
+        // desenlaces que SI se despachan.
+        xhr.timeout = 0;
         xhr.send(formData);
       });
 
@@ -382,11 +545,65 @@ export default function TalentJobBoardScreen({ navigation }: any) {
         .getPublicUrl(filePath);
       const videoUrl = `${urlData.publicUrl}?t=${Date.now()}`;
 
-      await supabase
+      // El .select('user_id') es el detector de "cero filas": un UPDATE que no
+      // afecta a ninguna fila responde SIN error, asi que mirar `error` no
+      // basta. Mismo patron que ya usa la ruta de borrado (D-82/D-84), y
+      // viable aqui por la misma razon: el conjunto efectivo de politicas
+      // SELECT de job_board_profiles es MAS AMPLIO que el predicado de UPDATE
+      // (SELECT = is_visible OR user_id = auth.uid() OR is_admin();
+      //  UPDATE = user_id = auth.uid()), asi que toda fila actualizable es
+      // legible. Si una migracion futura estrechara SELECT por debajo de
+      // UPDATE, esta validacion podria producir falsos fallos.
+      const { data: updated, error: dbErr } = await supabase
         .from('job_board_profiles')
         .update({ video_url: videoUrl })
-        .eq('user_id', userId);
+        .eq('user_id', userId)
+        .select('user_id');
 
+      // D-Z — Las DOS vias de fallo de persistencia se tratan igual, y a
+      // proposito van en una sola condicion: asi no puede quedar una rama que
+      // devuelva otro mensaje.
+      //   · error devuelto por PostgREST
+      //   · cero filas, o una fila que no es la del usuario
+      // En ambos casos Storage YA termino, asi que el usuario debe saber las
+      // dos cosas: el archivo subio, la referencia no se guardo. NUNCA se le
+      // muestra el error crudo de Supabase; ese se conserva solo para
+      // diagnostico, con el mismo console.error con prefijo [JobBoard] que ya
+      // usa la carga de invitaciones de esta pantalla. No se introduce ningun
+      // sistema de registro nuevo.
+      //
+      // user_id es UNIQUE (jbp_user_id_unique), asi que length > 1 es
+      // imposible; se comprueba igual por defensa.
+      //
+      // No se compensa con .remove() (decision previa), asi que puede quedar
+      // un objeto sin referencia; es reconciliable, al reves que una
+      // referencia a un objeto inexistente.
+      if (dbErr || !updated || updated.length !== 1 || updated[0].user_id !== userId) {
+        console.error(
+          '[JobBoard] no se confirmo video_url en el perfil:',
+          dbErr ?? { filas: updated?.length ?? null },
+        );
+        // NO se lanza, por la MISMA razon por la que el borrado no lanza
+        // cuando falla el remove (H-4, mas abajo): el catch general titula
+        // "Error al subir video", y aqui la subida SI termino correctamente.
+        // Lanzar daria un titulo falso. Avisar desde aqui permite el titulo
+        // correcto SIN tocar el catch ni el bloque XHR de H-5.
+        //
+        // Diferencia con el borrado: alli el fallo NO es terminal (el usuario
+        // consiguio lo que pidio) y la ejecucion sigue. Aqui SI lo es, asi que
+        // se vuelve con return para no alcanzar el bloque de exito. El finally
+        // libera el cerrojo igualmente.
+        if (mountedRef.current) {
+          Alert.alert(
+            'No se pudo guardar el video en tu perfil',
+            'El video se subió al servidor, pero no pudimos guardar su referencia en tu perfil. Inténtalo nuevamente más tarde.',
+          );
+        }
+        return;
+      }
+
+      // Solo despues de que la BD confirme la fila se toca la UI y se anuncia
+      // el exito.
       if (mountedRef.current) {
         setJobProfile(p => p ? { ...p, video_url: videoUrl } : p);
         Alert.alert('¡Listo!', 'Video subido correctamente.');
@@ -396,6 +613,7 @@ export default function TalentJobBoardScreen({ navigation }: any) {
         Alert.alert('Error al subir video', err?.message ?? 'Error desconocido');
       }
     } finally {
+      videoBusyRef.current = false;   // siempre, aunque este desmontado
       if (mountedRef.current) {
         setVideoUploading(false);
         setUploadProgress(0);
@@ -405,6 +623,7 @@ export default function TalentJobBoardScreen({ navigation }: any) {
 
   const handleVideoDelete = () => {
     if (!userId || !jobProfile?.video_url) return;
+    if (videoBusyRef.current || videoUploading) return;   // sin aviso: el boton ya esta deshabilitado
     Alert.alert(
       'Eliminar video',
       '¿Seguro que deseas eliminar tu video profesional?',
@@ -414,23 +633,108 @@ export default function TalentJobBoardScreen({ navigation }: any) {
           text: 'Eliminar',
           style: 'destructive',
           onPress: async () => {
+            // El dialogo pudo estar abierto mientras otra operacion tomaba el
+            // cerrojo. El usuario ya confirmo, asi que se avisa en vez de no
+            // hacer nada. return ANTES del try: esta operacion no tomo el
+            // cerrojo y no debe liberar el de nadie.
+            if (videoBusyRef.current) {
+              if (mountedRef.current) {
+                Alert.alert('Espera un momento', VIDEO_BUSY_MSG);
+              }
+              return;
+            }
+            videoBusyRef.current = true;   // adyacente, sin await en medio
+
             try {
+              // Guardado: el dialogo nativo puede sobrevivir al desmontaje.
+              // Si ya no esta montada el borrado SIGUE: el usuario lo confirmo.
+              if (mountedRef.current) setVideoDeleting(true);
+
               // Desmontar el player antes de eliminar el archivo
               await videoRef.current?.unloadAsync?.();
-              // Eliminar ambas variantes de extensión (iOS=.mov, Android=.mp4)
-              await supabase.storage
-                .from('talent-videos')
-                .remove([`${userId}/profile.mp4`, `${userId}/profile.mov`]);
-              const { error } = await supabase
+
+              // ── ORDEN BD → STORAGE ──────────────────────────────────────
+              // Storage NO se toca hasta que la BD confirme la fila. Un objeto
+              // huerfano es reconciliable; una referencia a un objeto
+              // inexistente no lo es.
+              //
+              // El .select('user_id') es el detector de "cero filas": un
+              // UPDATE que no afecta a ninguna fila responde SIN error, asi
+              // que mirar `error` no basta.
+              //
+              // D-82 — ESTO DEPENDE DE LAS POLITICAS RLS. Funciona porque el
+              // conjunto efectivo de politicas SELECT de job_board_profiles es
+              // mas amplio que el predicado de UPDATE:
+              //   SELECT = is_visible OR user_id = auth.uid() OR is_admin()
+              //            (jbp_select + jbp_public_select +
+              //             job_board_profiles_admin_select, combinadas con OR)
+              //   UPDATE = user_id = auth.uid()            (jbp_update)
+              // Toda fila actualizable es por tanto legible. Si una migracion
+              // futura estrechara SELECT por debajo de UPDATE, esta validacion
+              // podria producir falsos fallos.
+              const { data: updated, error: dbErr } = await supabase
                 .from('job_board_profiles')
                 .update({ video_url: null })
-                .eq('user_id', userId);
-              if (error) throw error;
+                .eq('user_id', userId)
+                .select('user_id');
+
+              if (dbErr) throw dbErr;
+              // user_id es UNIQUE (jbp_user_id_unique), asi que length > 1 es
+              // imposible; se comprueba igual por defensa.
+              if (!updated || updated.length !== 1 || updated[0].user_id !== userId) {
+                throw new Error('no se confirmó el cambio en tu perfil. Intenta de nuevo.');
+              }
+
+              // La BD confirmo: la UI refleja esa verdad aunque el borrado
+              // fisico falle despues.
               if (mountedRef.current) {
                 setJobProfile(p => p ? { ...p, video_url: null } : p);
               }
+
+              // Eliminar ambas variantes de extensión (iOS=.mov, Android=.mp4).
+              // D-77 — se comprueba SOLO `error`: el array devuelto NO es
+              // criterio de fallo, porque se piden dos claves y a lo sumo
+              // existe una. (El comportamiento del Storage alojado ante claves
+              // inexistentes NO esta confirmado; la evidencia es del SDK local
+              // y del codigo publico de v1.71.0 y v1.109.2.)
+              //
+              // H-4 — el try/catch propio unifica las DOS vias de fallo: el
+              // error devuelto y una excepcion inesperada. Si la excepcion
+              // escapara al catch general, el usuario leeria "No se pudo
+              // eliminar" cuando la referencia YA esta limpia — un mensaje
+              // falso y contradictorio con lo que ve en pantalla.
+              let rmFailed = false;
+              try {
+                const { error: rmErr } = await supabase.storage
+                  .from('talent-videos')
+                  .remove([`${userId}/profile.mp4`, `${userId}/profile.mov`]);
+                rmFailed = Boolean(rmErr);
+              } catch {
+                rmFailed = true;
+              }
+
+              if (rmFailed) {
+                // NO se lanza: la referencia ya esta limpia y el usuario
+                // consiguio lo que pidio. Lanzar mostraria "No se pudo
+                // eliminar", que seria FALSO.
+                if (mountedRef.current) {
+                  Alert.alert(
+                    'Video quitado de tu perfil',
+                    'Tu video ya no aparece en tu perfil. El archivo, en cambio, sigue almacenado en el servidor y no se pudo eliminar.',
+                  );
+                }
+              }
             } catch (err: any) {
-              Alert.alert('Error', `No se pudo eliminar: ${err?.message ?? 'Error desconocido'}`);
+              // D-74: guardado como el catch de la subida. Un fallo tras el
+              // desmontaje no se notifica; al volver, load() muestra el estado real.
+              if (mountedRef.current) {
+                Alert.alert('Error', `No se pudo eliminar: ${err?.message ?? 'Error desconocido'}`);
+              }
+            } finally {
+              videoBusyRef.current = false;   // siempre
+              if (mountedRef.current) {
+                setVideoDeleting(false);
+              }
             }
           },
         },
@@ -482,7 +786,7 @@ export default function TalentJobBoardScreen({ navigation }: any) {
         {/* HEADER */}
         <View style={s.header}>
           <View>
-            <Text style={s.logoText}>Darice<Text style={s.logoGreen}>fy</Text></Text>
+            <DaricefyWordmark width={112} color={COLORS.text} />
             <Text style={s.headerSub}>
               {fullName ? `Hola, ${fullName.split(' ')[0]} 🎵` : 'Bolsa de Trabajo'}
             </Text>
@@ -715,24 +1019,28 @@ export default function TalentJobBoardScreen({ navigation }: any) {
                     />
                     <View style={s.videoBtnsRow}>
                       <Pressable
-                        style={[s.videoBtnReplace, videoUploading && { opacity: 0.6 }]}
+                        style={[s.videoBtnReplace, (videoUploading || videoDeleting) && { opacity: 0.6 }]}
                         onPress={handleVideoUpload}
-                        disabled={videoUploading}
+                        disabled={videoUploading || videoDeleting}
                       >
                         {videoUploading
                           ? <Text style={s.videoBtnReplaceText}>{uploadProgress > 0 ? `Subiendo ${uploadProgress}%` : 'Preparando...'}</Text>
                           : <Text style={s.videoBtnReplaceText}>Reemplazar video</Text>}
                       </Pressable>
-                      <Pressable style={s.videoBtnDelete} onPress={handleVideoDelete}>
+                      <Pressable
+                        style={[s.videoBtnDelete, (videoUploading || videoDeleting) && { opacity: 0.6 }]}
+                        onPress={handleVideoDelete}
+                        disabled={videoUploading || videoDeleting}
+                      >
                         <X size={14} color="#EF5350" />
                       </Pressable>
                     </View>
                   </View>
                 ) : (
                   <Pressable
-                    style={[s.videoUploadBtn, videoUploading && { opacity: 0.6 }]}
+                    style={[s.videoUploadBtn, (videoUploading || videoDeleting) && { opacity: 0.6 }]}
                     onPress={handleVideoUpload}
-                    disabled={videoUploading}
+                    disabled={videoUploading || videoDeleting}
                   >
                     {videoUploading ? (
                       <Text style={s.videoUploadText}>
@@ -926,7 +1234,7 @@ export default function TalentJobBoardScreen({ navigation }: any) {
                     </View>
                     <View style={s.resInfoRow}>
                       <MapPin size={12} color={COLORS.muted2} />
-                      <Text style={s.resInfoText} numberOfLines={1}>{res.address}</Text>
+                      <Text style={s.resInfoText} numberOfLines={1}>{isPaid(res.payment_status) ? res.address : 'Dirección disponible al confirmar el pago'}</Text>
                     </View>
                     {(res.hours_count ?? res.quote?.duration_hours) ? (
                       <View style={s.resInfoRow}>
@@ -1121,7 +1429,7 @@ function InvitationCard({ inv, onAccept, onReject }: { inv: Invitation; onAccept
             </View>
             <View style={ic.eventRow}>
               <MapPin size={12} color={COLORS.muted} />
-              <Text style={[ic.eventText, { flex: 1 }]} numberOfLines={2}>{inv.event.address}</Text>
+              <Text style={[ic.eventText, { flex: 1 }]} numberOfLines={2}>Ubicación disponible en la reserva confirmada</Text>
             </View>
             {(res?.hours_count ?? res?.quote?.duration_hours) ? (
               <View style={ic.eventRow}>
@@ -1176,8 +1484,6 @@ const s = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     paddingHorizontal: SPACING.xl, paddingTop: 14, paddingBottom: 12,
   },
-  logoText:  { fontFamily: FONTS.title, fontSize: 22, color: COLORS.text },
-  logoGreen: { color: COLORS.green },
   headerSub: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2, marginTop: 2 },
   headerLeft:  { flexDirection: 'row', alignItems: 'center', gap: 8 },
   headerTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text },

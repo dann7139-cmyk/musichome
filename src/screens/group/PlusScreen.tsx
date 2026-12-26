@@ -516,9 +516,11 @@ export default function PlusScreen({ navigation, route }: any) {
 
 // ─── Beneficios (compartidos entre estados activo e inactivo) ─────────────────
 
+// Los videos del perfil YA NO son beneficio de Plus: desde sql/805 todos
+// tienen 5 gratis. Dejar el renglón aquí sería cobrar por algo que ya es
+// gratis (2026-12-26).
 const BENEFITS = [
   'Badge verde 🛡 en tu perfil y búsquedas',
-  '🎬 2 videos MÁS en tu perfil (3 en total, en vez de 1)',
   '💰 Recibe regalos con dinero real de tus fans (exclusivo de Plus)',
   'Apareces antes que grupos sin Plus en tu zona',
   'Sello de confianza en cotizaciones express',

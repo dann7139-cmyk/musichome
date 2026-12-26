@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import ServiceRoute, {ServiceIcon} from '../requests/ServiceRoute';
+import React, { useCallback, useEffect, useRef } from 'react';
 import {
   Animated,
   Dimensions,
@@ -19,7 +20,7 @@ import {
   formatDist,
   haversineKm,
   mapRegionForPoints,
-  privacyOffset,
+  requestMapCenter,
 } from '../../utils/mapUtils';
 import type { ClientProposal } from '../../context/ClientProposalContext';
 
@@ -31,21 +32,7 @@ export const PROPOSAL_CARD_GAP     = 12;
 
 const MAP_H = 155;
 
-// ── Genre emojis ──────────────────────────────────────────────────────────────
-const GENRE_EMOJI: Record<string, string> = {
-  Norteño: '🪗', Banda: '🎺', Mariachi: '🎻', Grupero: '🎸',
-  Cumbia: '🥁', Salsa: '💃', Jazz: '🎷', Rock: '🤘', Pop: '🎤',
-  'Regional Mexicano': '🇲🇽', Tropical: '🌴', Ranchero: '🤠',
-  Electrónica: '🎧', Otro: '🎵',
-};
-
-// ── MapSection ────────────────────────────────────────────────────────────────
-// Vista del CLIENTE — misma semántica que el mapa del grupo (2026-07-11):
-//   - Círculo verde   → LA TOCADA (el evento, coords exactas del cliente)
-//   - Foto del cliente → dentro del círculo (su evento)
-//   - Foto del grupo   → su zona aproximada (ciudad; el GPS real del grupo
-//                        no se comparte hasta el día del evento)
-//   - Instrumentos     → viajan del grupo hacia el evento
+// El cliente ve una ruta ilustrativa hacia la zona aproximada del proveedor.
 interface MapSectionProps {
   proposalId:     string;
   eventCenter:    { latitude: number; longitude: number };
@@ -58,29 +45,6 @@ interface MapSectionProps {
 const MapSection = React.memo(function MapSection({
   proposalId, eventCenter, genre, groupLocation, clientPhotoUrl, groupPhotoUrl,
 }: MapSectionProps) {
-  // Instrumentos animados — 80 ms tick igual que ExpressCard
-  const [instrT, setInstrT] = useState(0);
-  useEffect(() => {
-    const id = setInterval(() => setInstrT(prev => (prev + 0.022) % 1.0), 80);
-    return () => clearInterval(id);
-  }, []);
-
-  const fLat = groupLocation.latitude;
-  const fLng = groupLocation.longitude;
-  const tLat = eventCenter.latitude;
-  const tLng = eventCenter.longitude;
-  const pos = (off: number) => {
-    const t = (instrT + off) % 1.0;
-    return { latitude: fLat + t * (tLat - fLat), longitude: fLng + t * (tLng - fLng) };
-  };
-  const instrCoords = {
-    guitar:    pos(0.0),
-    trumpet:   pos(0.2),
-    accordion: pos(0.4),
-    drum:      pos(0.6),
-    violin:    pos(0.8),
-  };
-
   const region = mapRegionForPoints(groupLocation, eventCenter);
   let mapProps: object;
   if (Platform.OS === 'ios') {
@@ -92,7 +56,7 @@ const MapSection = React.memo(function MapSection({
   return (
     <View style={s.mapWrap}>
       <MapView
-        key={`r-${proposalId}`}
+        key={[proposalId, groupLocation.latitude, groupLocation.longitude, eventCenter.latitude, eventCenter.longitude].join(':')}
         style={StyleSheet.absoluteFill}
         customMapStyle={EARTH_STYLE}
         scrollEnabled={false}
@@ -118,7 +82,7 @@ const MapSection = React.memo(function MapSection({
             {clientPhotoUrl
               ? <Image source={{ uri: clientPhotoUrl }} style={s.clientMarkerImg} />
               : <View style={s.clientMarkerFallback}>
-                  <Text style={{ fontSize: 14 }}>🎵</Text>
+                  <MapPin size={15} color="#fff" />
                 </View>
             }
           </View>
@@ -131,7 +95,7 @@ const MapSection = React.memo(function MapSection({
             {groupPhotoUrl
               ? <Image source={{ uri: groupPhotoUrl }} style={s.clientMarkerImg} />
               : <View style={s.clientMarkerFallback}>
-                  <Text style={{ fontSize: 14 }}>🎤</Text>
+                  <ServiceIcon genre={genre} />
                 </View>
             }
           </View>
@@ -144,12 +108,7 @@ const MapSection = React.memo(function MapSection({
           strokeWidth={1.5}
         />
 
-        {/* Instrumentos viajando hacia la foto del cliente */}
-        <Marker coordinate={instrCoords.guitar}    anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🎸</Text></Marker>
-        <Marker coordinate={instrCoords.trumpet}   anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🎺</Text></Marker>
-        <Marker coordinate={instrCoords.accordion} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🪗</Text></Marker>
-        <Marker coordinate={instrCoords.drum}      anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🥁</Text></Marker>
-        <Marker coordinate={instrCoords.violin}    anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}><Text style={s.instrEmoji}>🎻</Text></Marker>
+        <ServiceRoute path={[groupLocation, eventCenter]} genre={genre} client />
       </MapView>
 
       {/* Chip de género */}
@@ -160,11 +119,13 @@ const MapSection = React.memo(function MapSection({
 
       {/* Etiqueta del evento */}
       <View style={s.zoneLabel} pointerEvents="none">
-        <Text style={s.zoneLabelTx}>Tu evento</Text>
+        <Text style={s.zoneLabelTx}>Zona aprox.</Text>
       </View>
     </View>
   );
 }, (prev, next) =>
+  prev.groupPhotoUrl === next.groupPhotoUrl &&
+  prev.eventCenter.latitude === next.eventCenter.latitude && prev.eventCenter.longitude === next.eventCenter.longitude &&
   prev.proposalId     === next.proposalId     &&
   prev.genre          === next.genre          &&
   prev.clientPhotoUrl === next.clientPhotoUrl &&
@@ -205,21 +166,22 @@ const ProposalCard = React.memo(function ProposalCard({
   // a los grupos, no al dueño del evento — con jitter "su casa" salía ~1 km
   // corrida y se veía mal). Fallback a ciudad solo si no hay coords.
   const eventCenter = (() => {
-    const la = request?.latitude ?? request?.event_lat ?? null;
-    const ln = request?.longitude ?? request?.event_lng ?? null;
-    if (la != null && ln != null) return { latitude: la, longitude: ln };
-    return privacyOffset(id, request?.location_city ?? '', request?.location_estado, null, null);
+    if (request?.latitude != null && request.longitude != null)
+      return {latitude: request.latitude, longitude: request.longitude};
+    if (request?.event_lat != null && request.event_lng != null)
+      return {latitude: request.event_lat, longitude: request.event_lng};
+    return requestMapCenter(request);
   })();
 
   // Zona del grupo ("su colonia"): misma función que la tarjeta del evento —
   // punto determinístico por grupo dentro de su ciudad (consistente en toda
   // la app). Sin ciudad: offset ~8-15 km del evento.
-  const groupLocation = approxGroupLocation(
+  const groupLocation = eventCenter && approxGroupLocation(
     proposal.group_id, group?.city, group?.state, eventCenter,
   );
 
   // Distancia grupo → evento (siempre calculable)
-  const distKm = haversineKm(
+  const distKm = eventCenter && groupLocation && haversineKm(
     groupLocation.latitude, groupLocation.longitude,
     eventCenter.latitude,   eventCenter.longitude,
   );
@@ -227,7 +189,7 @@ const ProposalCard = React.memo(function ProposalCard({
   const handleHire    = useCallback(() => onHire(proposal),  [onHire, proposal]);
   const handleDismiss = useCallback(() => onDismiss(id), [onDismiss, id]);
 
-  const genre     = group?.genre ?? request?.genre ?? 'Express';
+  const genre = request?.genre || group?.genre || 'Express';
   const groupCity = [group?.city, group?.state].filter(Boolean).join(', ');
 
   return (
@@ -235,14 +197,14 @@ const ProposalCard = React.memo(function ProposalCard({
       <View style={s.card}>
 
         {/* ── Mapa ── */}
-        <MapSection
+        {eventCenter && groupLocation && <MapSection
           proposalId={id}
           eventCenter={eventCenter}
           genre={genre}
           groupLocation={groupLocation}
           clientPhotoUrl={clientPhotoUrl}
           groupPhotoUrl={group?.profile_image ?? null}
-        />
+        />}
 
         {/* ── Body ── */}
         <View style={s.body}>
@@ -253,12 +215,12 @@ const ProposalCard = React.memo(function ProposalCard({
               {group?.profile_image
                 ? <Image source={{ uri: group.profile_image }} style={s.avatar} />
                 : <View style={s.avatarFallback}>
-                    <Text style={s.avatarEmoji}>{GENRE_EMOJI[genre] ?? '🎵'}</Text>
+                    <ServiceIcon genre={genre} size={22} />
                   </View>
               }
             </View>
             <View style={{ flex: 1, gap: 2 }}>
-              <Text style={s.groupName} numberOfLines={1}>{group?.name ?? 'Grupo'}</Text>
+              <Text style={s.groupName} numberOfLines={1}>{group?.name ?? 'Proveedor'}</Text>
               {!!groupCity && <Text style={s.groupCity} numberOfLines={1}>{groupCity}</Text>}
             </View>
             {!!onViewProfile && (
@@ -296,9 +258,9 @@ const ProposalCard = React.memo(function ProposalCard({
               <View style={s.stat}>
                 <View style={{ flexDirection: 'row', alignItems: 'center', gap: 3 }}>
                   <MapPin size={10} color={COLORS.muted2} />
-                  <Text style={s.statVal}>{formatDist(distKm)}</Text>
+                  <Text style={s.statVal}>{group?.city && distKm != null && request?.latitude != null && request?.longitude != null ? '≈ ' + formatDist(distKm) : '—'}</Text>
                 </View>
-                <Text style={s.statLbl}>del evento</Text>
+                <Text style={s.statLbl}>dist. aprox.</Text>
               </View>
             </>
           </View>
@@ -330,7 +292,7 @@ const ProposalCard = React.memo(function ProposalCard({
               )}
               {!!pd.start_time && (
                 <View style={s.timeChip}>
-                  <Text style={s.timeChipLabel}>🎵 Inicio</Text>
+                  <Text style={s.timeChipLabel}>Inicio</Text>
                   <Text style={s.timeChipVal}>{pd.start_time}</Text>
                 </View>
               )}
@@ -345,6 +307,7 @@ const ProposalCard = React.memo(function ProposalCard({
           {/* Botones */}
           <View style={s.actions}>
             <Pressable
+              disabled={isHiring}
               onPress={handleDismiss}
               hitSlop={12}
               style={({ pressed }) => [s.btnGhost, pressed && { opacity: 0.5 }]}
@@ -352,7 +315,8 @@ const ProposalCard = React.memo(function ProposalCard({
               <Text style={s.btnGhostTx}>Rechazar</Text>
             </Pressable>
             <Pressable
-              onPress={isBlocked ? undefined : handleHire}
+              disabled={isBlocked || isHiring}
+              onPress={handleHire}
               style={({ pressed }) => [
                 s.btnPrimary,
                 isBlocked && s.btnBlocked,
@@ -431,7 +395,7 @@ const s = StyleSheet.create({
   },
   clientMarkerImg:      { width: '100%', height: '100%' },
   clientMarkerFallback: { width: '100%', height: '100%', alignItems: 'center', justifyContent: 'center' },
-  instrEmoji:           { fontSize: 15 },
+
 
   body: { paddingHorizontal: 14, paddingTop: 12, paddingBottom: 14, gap: 10 },
 

@@ -36,6 +36,19 @@ function calcMsiFee(totalPrice: number, months: number): number {
   return Math.round(totalPrice * (MSI_FEE_RATES[months] ?? 0));
 }
 
+/**
+ * Monto mínimo que Stripe exige POR PLAZO en meses sin intereses:
+ * 3 meses $300, 6 → $600, 9 → $900, 12 → $1200 (MXN).
+ * docs.stripe.com/payments/mx-installments#fees
+ *
+ * Antes no se comprobaba aquí y la app usaba un mínimo plano de $300 para
+ * todos los plazos: un cobro de $500 a 12 meses pasaba el filtro de la app y
+ * Stripe lo rechazaba sin que nadie supiera por qué.
+ */
+function msiMinimoMxn(months: number): number {
+  return months > 1 ? months * 100 : 0;
+}
+
 Deno.serve(async (req) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: corsHeaders });
 
@@ -91,6 +104,16 @@ Deno.serve(async (req) => {
     const minCentavos     = isUsd ? 50 : 1000;
     const amountCentavos  = Math.max(Math.round(chargeAmount * 100), minCentavos);
 
+    // El plazo tiene su propio mínimo. Se revisa ANTES de registrar nada y de
+    // llamar a Stripe: así el cliente lee por qué no se puede, en vez de un
+    // error crudo del proveedor.
+    if (!isUsd && msiMonths > 1 && chargeAmount < msiMinimoMxn(msiMonths)) {
+      return jsonResponse({
+        error: `Para pagar a ${msiMonths} meses el total debe ser de al menos $${msiMinimoMxn(msiMonths)} MXN. `
+             + 'Elige menos meses o paga en una sola exhibición.',
+      }, 400);
+    }
+
     // ── Guardar MSI en la reserva (service_role bypassa RLS) ────────
     if (msiMonths > 1 || msiFeeAmount > 0) {
       await supabase
@@ -105,7 +128,11 @@ Deno.serve(async (req) => {
     // Idempotency-Key de más abajo. Si ya existe un PaymentIntent
     // 'created' para esta clave, se reutiliza — jamás se crea un
     // segundo PI ni se entrega una referencia sin captura local.
-    const clientKey = `pi_${reservation_id}_${amountCentavos}`;
+    // La clave lleva TAMBIEN el plazo. Con solo el importe, dos intentos
+    // del mismo monto pero distinto plazo mandaban parametros diferentes
+    // bajo la misma Idempotency-Key, y Stripe contesta error en vez de
+    // crear el cobro.
+    const clientKey = `pi_${reservation_id}_${amountCentavos}_${msiMonths}m`;
     let attemptRow: any = null;
     {
       const { data: inserted, error: insErr } = await supabase
@@ -175,6 +202,26 @@ Deno.serve(async (req) => {
 
     let stripeCustomerId: string = profile?.stripe_customer_id ?? '';
 
+    // El id guardado puede ser de OTRO modo (prueba vs real) o de un cliente
+    // borrado. Pasarlo igual hace que Stripe conteste 400 "No such customer" y
+    // el PaymentIntent NUNCA se cree — el cobro muere antes de empezar y sin
+    // dejar rastro en Stripe.
+    //
+    // Pasó de verdad: la cuenta pasó a modo real el 10-sep-2026 y los dos
+    // clientes guardados se habían creado antes, en modo prueba. Por eso
+    // "antes jalaba" y después ya no: el mismo id dejó de existir al cambiar
+    // de modo. Se comprueba y, si no existe, se vuelve a crear abajo.
+    if (stripeCustomerId) {
+      const checkRes = await fetch(
+        `https://api.stripe.com/v1/customers/${stripeCustomerId}`,
+        { headers: { Authorization: `Bearer ${stripeKey}` } },
+      );
+      if (!checkRes.ok) {
+        console.warn(`[Stripe] Customer guardado no existe en este modo (${stripeCustomerId}); se crea uno nuevo.`);
+        stripeCustomerId = '';
+      }
+    }
+
     if (!stripeCustomerId) {
       const custRes = await fetch('https://api.stripe.com/v1/customers', {
         method: 'POST',
@@ -218,13 +265,22 @@ Deno.serve(async (req) => {
       'metadata[currency]':       stripeCurrency,
     });
 
-    // MSI solo en MXN. Installments habilitados solo para tarjetas mexicanas.
-    if (!isUsd) {
+    // Meses sin intereses: SOLO cuando el cliente eligió un plazo.
+    //
+    // Antes se encendía en TODO pago en pesos, incluido "1 pago". Eso traía dos
+    // problemas reales:
+    //   1. Fuga de dinero: el cliente elegía "Tarjeta" (sin recargo) y la hoja
+    //      de pago le ofrecía igual meses sin intereses. Stripe le cobra a
+    //      Daricefy la comisión del plazo (hasta 12.5%) y aquí no se le había
+    //      cobrado ni un peso de recargo.
+    //   2. Si la cuenta no tiene meses sin intereses activados, Stripe rechaza
+    //      el PaymentIntent — y con esto encendido siempre, tumbaba TAMBIÉN los
+    //      pagos normales con tarjeta en pesos.
+    // Requisitos de Stripe: cuenta de Stripe México, moneda MXN y el método
+    // activado en el Dashboard (docs.stripe.com/payments/mx-installments).
+    if (!isUsd && msiMonths > 1) {
       piBody.set('payment_method_options[card][installments][enabled]', 'true');
-    }
-
-    // payment_method_types: tarjeta para MSI MXN; automático para todo lo demás.
-    if (msiMonths > 1) {
+      // Con installments, Stripe exige tarjeta explícita.
       piBody.set('payment_method_types[]', 'card');
     } else {
       piBody.set('automatic_payment_methods[enabled]', 'true');
@@ -238,7 +294,7 @@ Deno.serve(async (req) => {
       headers: {
         Authorization:      `Bearer ${stripeKey}`,
         'Content-Type':     'application/x-www-form-urlencoded',
-        'Idempotency-Key':  `pi_${reservation_id}_${amountCentavos}`,
+        'Idempotency-Key':  clientKey,
       },
       body: piBody,
     });
@@ -246,8 +302,19 @@ Deno.serve(async (req) => {
     const stripeData = await stripeRes.json() as any;
 
     if (!stripeRes.ok) {
+      // El motivo se GUARDA (sql/801). Antes solo iba a la consola y el intento
+      // se quedaba en 'creating' para siempre: imposible saber despues si fallo
+      // por la cuenta, por el plazo, por el monto o por la tarjeta.
+      const motivo = stripeData?.error?.message
+        ?? stripeData?.error?.code
+        ?? 'Error al crear PaymentIntent en Stripe';
       console.error('[Stripe] Error:', JSON.stringify(stripeData));
-      return jsonResponse({ error: stripeData?.error?.message ?? 'Error al crear PaymentIntent en Stripe' }, 502);
+      await supabase
+        .from('payment_attempts')
+        .update({ status: 'failed', last_error: String(motivo).slice(0, 500), failed_at: new Date().toISOString() })
+        .eq('provider', 'stripe')
+        .eq('client_key', clientKey);
+      return jsonResponse({ error: motivo }, 502);
     }
 
     console.log(

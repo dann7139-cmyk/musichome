@@ -609,3 +609,51 @@ export async function buscarFiestaEnCurso(): Promise<Resultado<FiestaEnCurso | n
     return { ok: false, fallo: await falloDeTransporte(e) };
   }
 }
+
+/**
+ * Descarta la fiesta a medias para que deje de ofrecerse como «Continuar mi
+ * fiesta» (sql/800).
+ *
+ * Existe porque no habia forma de quitar esa tarjeta: las tres funciones del
+ * flujo solo avanzan, asi que un borrador abandonado se quedaba ofreciendose
+ * para siempre y estorbaba para empezar una fiesta nueva (reportado
+ * 2026-12-26).
+ *
+ * Devuelve `false` en `valor.descartada` cuando el servidor se niega porque
+ * todavia hay cotizaciones vivas; en ese caso `cotizacionesVivas` dice cuantas.
+ * No es un fallo: es una respuesta legitima que la pantalla debe explicar.
+ */
+export async function descartarFiestaEnCurso(
+  eventId: string,
+): Promise<Resultado<{ descartada: boolean; cotizacionesVivas: number }>> {
+  try {
+    const { data, error } = await supabase.rpc('client_discard_party_proposal', {
+      p_event_id: eventId,
+    });
+    if (error) return { ok: false, fallo: await falloDeTransporte(error) };
+    if (!data || typeof data !== 'object') return { ok: false, fallo: { tipo: 'contrato' } };
+
+    const r = data as Record<string, unknown>;
+    if (r.ok === true) return { ok: true, valor: { descartada: true, cotizacionesVivas: 0 } };
+    if (r.error === 'quotes_live') {
+      const n = Number(r.count);
+      return {
+        ok: true,
+        valor: { descartada: false, cotizacionesVivas: Number.isFinite(n) ? n : 1 },
+      };
+    }
+    return {
+      ok: false,
+      fallo: {
+        tipo: 'rpc',
+        code: String(r.error ?? 'desconocido'),
+        detalle: null,
+        versionActual: null,
+        serviciosActuales: null,
+        proposalId: null,
+      },
+    };
+  } catch (e) {
+    return { ok: false, fallo: await falloDeTransporte(e) };
+  }
+}

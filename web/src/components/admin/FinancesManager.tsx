@@ -13,6 +13,7 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/lib/supabase";
 import { Spinner, EmptyBox, Modal, inputCls, labelCls } from "./ui";
+import { depositLimit } from "@/shared/adminDeposits";
 import DepositsManager from "./DepositsManager";
 
 interface Refund {
@@ -85,8 +86,8 @@ export default function FinancesManager() {
   // basta saber cuántos esperan.
   const loadDepositCounts = async () => {
     const [proofs, cash] = await Promise.all([
-      supabase.rpc("admin_get_pending_deposit_proofs", { p_limit: 50 }),
-      supabase.rpc("admin_get_pending_cash_collections", { p_limit: 50 }),
+      supabase.rpc("admin_get_pending_deposit_proofs", { p_limit: depositLimit }),
+      supabase.rpc("admin_get_pending_cash_collections", { p_limit: depositLimit }),
     ]);
     if (proofs.error) console.error("[FinancesManager] deposit proofs", proofs.error.message);
     if (cash.error) console.error("[FinancesManager] pending cash", cash.error.message);
@@ -181,7 +182,7 @@ export default function FinancesManager() {
 
       {/* sql/773 + sql/775 — vive en su propio componente para no engordar este
           archivo; usa exactamente las mismas RPC que la app. */}
-      {tab === "deposits" && <DepositsManager />}
+      {tab === "deposits" && <DepositsManager onCount={setDepositsPending} />}
 
       {tab === "refunds" && (
         refunds.length === 0 ? <EmptyBox icon="💸" text="Sin reembolsos pendientes" /> : (

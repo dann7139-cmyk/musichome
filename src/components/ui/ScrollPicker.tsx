@@ -17,7 +17,7 @@ interface Props {
 }
 
 export default function ScrollPicker({ items, selectedIndex, onSelect, width = 90 }: Props) {
-  const ref            = useRef<ScrollView>(null);
+  const ref            = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const [current, setCurrent] = useState(selectedIndex);
 
   // true mientras el usuario tiene el dedo en la pantalla

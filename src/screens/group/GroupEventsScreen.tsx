@@ -3,7 +3,10 @@
  * Próximos eventos: reservas pagadas/en curso → EventTimer
  * Pendientes: cotizaciones sin responder o por aceptar → GroupQuoteDetail
  */
-import { BarChart2, Bell, ChevronRight, Clock, MapPin, PlayCircle, TrendingUp } from 'lucide-react-native';
+import * as WebBrowser from 'expo-web-browser';
+import EventCardSummary from '../../components/EventCardSummary';
+import { byStartTime, paymentCaption } from '../../utils/eventCardDetails';
+import { BarChart2, Bell, ChevronRight, Clock, MapPin, PlayCircle, TrendingUp, X } from 'lucide-react-native';
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { isUpcoming, snapshotNow } from '../../utils/eventFilter';
 import { parseEventDateMX } from '../../utils/calculations';
@@ -61,14 +64,38 @@ function ClientAvatar({ client }: { client: any }) {
   );
 }
 
+// Dominio REAL de reservations.status (CHECK reservations_status_check, el
+// mismo que documenta sql/692:18-21): pending, pending_payment,
+// pending_provider_confirmation, pending_group_confirmation, accepted,
+// confirmed, in_progress, completed, rejected, cancelled, expired.
+//
+// Los cinco últimos de esa lista FALTABAN aquí, y el filtro de la consulta
+// (ver `.or(...)` más abajo) los deja entrar: basta `payment_status='paid'`
+// para que una reserva llegue con CUALQUIER status. El caso no es teórico —
+// sql/509:66-73 marca `payment_status='paid'` + `payout_status='blocked'`
+// cuando el pago llega tarde sobre una reserva 'rejected' o 'expired'.
+// Con el respaldo anterior (`?? STATUS_MAP.accepted`) esas reservas se le
+// mostraban al proveedor como «Aceptada», en azul.
+//
+// `no_show` NO es un status de la base: es una clave sintética que arma
+// EventCard a partir de cancelled + cancellation_type + cancel_reason, tal
+// como los escribe sql/448:55-61. Se queda.
+//
+// Etiquetas alineadas con group/ConfirmBookingScreen.tsx:22, que ya cubría
+// el dominio completo, para que el proveedor lea lo mismo en ambas pantallas.
 const STATUS_MAP: Record<string, { label: string; variant: any; color: string }> = {
-  pending:     { label: 'Pendiente',       variant: 'orange', color: COLORS.orange },
-  accepted:    { label: 'Aceptada',        variant: 'blue',   color: COLORS.blue   },
-  confirmed:   { label: 'Confirmada',      variant: 'green',  color: COLORS.green  },
-  in_progress: { label: 'En curso',        variant: 'blue',   color: COLORS.blue   },
-  completed:   { label: 'Completada',      variant: 'muted',  color: COLORS.muted  },
-  cancelled:   { label: 'Cancelada',       variant: 'red',    color: COLORS.red    },
-  no_show:     { label: 'No se presentó',  variant: 'red',    color: COLORS.red    },
+  pending:                      { label: 'Pendiente',       variant: 'orange', color: COLORS.orange },
+  pending_payment:              { label: 'Pago pendiente',  variant: 'orange', color: COLORS.orange },
+  pending_provider_confirmation:{ label: 'Por confirmar',   variant: 'orange', color: COLORS.orange },
+  pending_group_confirmation:   { label: 'Por confirmar',   variant: 'orange', color: COLORS.orange },
+  accepted:                     { label: 'Aceptada',        variant: 'blue',   color: COLORS.blue   },
+  confirmed:                    { label: 'Confirmada',      variant: 'green',  color: COLORS.green  },
+  in_progress:                  { label: 'En curso',        variant: 'blue',   color: COLORS.blue   },
+  completed:                    { label: 'Completada',      variant: 'muted',  color: COLORS.muted  },
+  rejected:                     { label: 'Rechazada',       variant: 'red',    color: COLORS.red    },
+  cancelled:                    { label: 'Cancelada',       variant: 'red',    color: COLORS.red    },
+  expired:                      { label: 'Expirada',        variant: 'red',    color: COLORS.red    },
+  no_show:                      { label: 'No se presentó',  variant: 'red',    color: COLORS.red    },
 };
 
 const QUOTE_STATUS_CFG: Record<string, { label: string; color: string }> = {
@@ -136,6 +163,15 @@ function fmtTime(t: string | null | undefined): string {
   return `${h12}:${mStr} ${h >= 12 ? 'PM' : 'AM'}`;
 }
 
+// Fecha corta ("22 dic") para los comprobantes de pago del Admin. Si la fecha
+// viniera mal, se devuelve vacío en vez de "Invalid Date".
+function fechaCorta(iso: string | null | undefined): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  return d.toLocaleDateString('es-MX', { day: 'numeric', month: 'short' });
+}
+
 // ─── Countdown hook ───────────────────────────────────────────────────────────
 
 function useCountdown(eventDate: string | null, eventTime: string | null) {
@@ -163,24 +199,57 @@ function useCountdown(eventDate: string | null, eventTime: string | null) {
 
 // ─── EventCard ────────────────────────────────────────────────────────────────
 
-function EventCard({ reservation: r, navigation, showMap = false, userLocation = null, groupPhotoUrl = null, onViewProfile = null }: any) {
+function EventCard({ reservation: r, navigation, showMap = false, userLocation = null, groupPhotoUrl = null, groupGenre = null, onViewProfile = null, onLeaveDay, cashCollector = 'group', cashCollected = null, cashSaving = false, onRegisterCash = null, depositCredited = null, onViewAdvanceReceipt = null }: any) {
   const isNoShow    = r.status === 'cancelled' && r.cancellation_type === 'system_auto' && r.cancel_reason === 'no_show_grupo';
   const displayKey  = isNoShow ? 'no_show' : r.status;
-  const s           = STATUS_MAP[displayKey] ?? STATUS_MAP.accepted;
-  const parts       = r.event_date?.split('-') ?? [];
-  const day         = parts[2] ?? '—';
-  const monthIdx    = parts[1] ? parseInt(parts[1], 10) - 1 : -1;
-  const month       = monthIdx >= 0 ? MONTH_SHORT[monthIdx] : '—';
-
+  // Respaldo NEUTRO, nunca «Aceptada»: si apareciera un status que el mapa no
+  // contempla, mostrar el valor crudo en gris es honesto; afirmar que está
+  // aceptada no lo es. Mismo criterio que AdminTicketSearchScreen:46.
+  const s           = STATUS_MAP[displayKey]
+                      ?? { label: displayKey ?? '—', variant: 'muted' as any, color: COLORS.muted };
   const isPaid        = r.payment_status === 'paid' || r.payment_status === 'deposit_paid' || r.payment_status === 'fully_paid';
   const isLive        = r.status === 'in_progress';
   const isCompleted   = r.status === 'completed';
   const isExpress     = !!r.event_request_id;
-  const showCountdown = (isPaid || r.status === 'accepted') && !isLive && !isNoShow;
+  const showCountdown = (isPaid || r.status === 'accepted') && !isLive && !isCompleted && !isNoShow && !!r.event_time && !['cancelled','rejected','expired'].includes(r.status);
   const countdown     = useCountdown(showCountdown ? r.event_date : null, r.event_time);
 
   const typeLabel = isExpress ? '⚡ Express' : '📅 Programada';
   const mapCenter = showMap && !isNoShow ? eventCardCenter(r) : null;
+
+  // sql/775 — evento pagado con anticipo: falta cobrar el resto en efectivo.
+  // Ese resto es COMPLETO del proveedor; la comisión ya salió del anticipo.
+  // Mismo criterio que group/ReservationsScreen.tsx:495.
+  const esAnticipo = r.payment_provider === 'bank_transfer'
+                  && r.deposit_amount != null
+                  && (r.total_price ?? 0) > 0
+                  && Number(r.deposit_amount) < Number(r.total_price);
+  const restoEfvo  = esAnticipo
+    ? Math.round((Number(r.total_price) - Number(r.deposit_amount)) * 100) / 100
+    : 0;
+  // Pedido 2026-12-22: el cobro en efectivo ya se puede registrar desde que
+  // el evento EMPIEZA, no solo cuando termina — mismo cambio que
+  // register_event_cash_collection (sql/786).
+  const yaTermino  = !!r.event_started_at || r.status === 'in_progress' || !!r.event_ended_at || r.status === 'completed';
+  const monedaEfvo = (r.currency_code ?? 'MXN').toUpperCase();
+  // Transferencias REALES que el Admin ya le hizo al grupo, en orden. Son
+  // varias (anticipo y luego el resto) y cada una trae su propio comprobante.
+  const pagos: Array<{ amount: number; receipt_path: string | null; transferred_at: string | null }> =
+    Array.isArray(depositCredited) ? depositCredited : [];
+  const totalPagado = Math.round(pagos.reduce((sum, p) => sum + Number(p.amount || 0), 0) * 100) / 100;
+  // Una transferencia posterior al cobro del efectivo es, por fuerza, el pago
+  // de ese resto: antes de cobrarlo no había nada que transferir.
+  const cobroTs = cashCollected?.created_at ? new Date(cashCollected.created_at).getTime() : null;
+  const restoYaTransferido = cobroTs != null && !isNaN(cobroTs)
+    && pagos.some(p => !!p.transferred_at && new Date(p.transferred_at).getTime() > cobroTs);
+  // Sólo se le llama "el resto" cuando el efectivo YA se cobró — antes de eso
+  // ese pago no existe, así que nombrarlo así sería inventar.
+  const etiquetaPago = (i: number) => {
+    if (!esAnticipo) return 'Pago';
+    if (i === 0) return 'Anticipo';
+    if (i === pagos.length - 1 && restoYaTransferido) return 'El resto';
+    return 'Pago';
+  };
 
   return (
     <Pressable
@@ -191,124 +260,177 @@ function EventCard({ reservation: r, navigation, showMap = false, userLocation =
         isCompleted && st.cardCompleted,
         isNoShow    && st.cardNoShow,
       ]}
-      onPress={() => navigation.navigate('EventTimer', { reservation: r })}
+      onPress={() => {
+        onLeaveDay?.();
+        navigation.navigate('EventTimer', { reservation: r });
+      }}
     >
       {mapCenter && (
         <RequestZoneMap
           mapId={String(r.id)} center={mapCenter} typeLabel={typeLabel}
-          userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
+          userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} genre={groupGenre}
+          centerPhotoUrl={r.client?.avatar_url ?? null}
         />
       )}
-      <View style={st.cardRow}>
-      <View style={{ alignItems: 'center', gap: 6 }}>
-        <View style={[st.dateBubble, { backgroundColor: `${s.color}18`, borderColor: `${s.color}40` }]}>
-          <Text style={[st.dateDay, { color: s.color }]}>{day}</Text>
-          <Text style={[st.dateMon, { color: s.color }]}>{month}</Text>
-        </View>
-        <ClientAvatar client={r.client} />
-      </View>
-
-      <View style={st.cardBody}>
-        <View style={st.cardTop}>
-          <Text style={st.clientName} numberOfLines={1}>
-            {r.client?.full_name ?? 'Cliente'}
-          </Text>
-          <View style={{ alignItems: 'flex-end', gap: 4 }}>
-            <Badge label={s.label} variant={s.variant} dot />
-            {!mapCenter && !isNoShow && (
-              <View style={[st.originBadge, isExpress && st.originBadgeExpress]}>
-                <Text style={[st.originBadgeText, isExpress && { color: '#FFB300' }]}>{typeLabel}</Text>
-              </View>
-            )}
-            {onViewProfile && (
-              <Pressable
-                onPress={(e: any) => { e.stopPropagation?.(); onViewProfile(); }}
-                hitSlop={8}
-                style={({ pressed }: any) => [st.viewProfileBtn, pressed && { opacity: 0.6 }]}
-              >
-                <Text style={st.viewProfileTx}>Ver perfil ›</Text>
-              </Pressable>
-            )}
-          </View>
-        </View>
-        <Text style={st.pkgName} numberOfLines={1}>
-          {isExpress
-            ? `Evento Express · ${r.hours_count ?? '?'}h`
-            : (r.quote_id || r._isQuote ? 'Cotización' : '—') +
-              (r.quote?.duration_hours ? ` · ${r.quote.duration_hours}h` : '')
-          }
-        </Text>
-        <View style={st.metaRow}>
-          {r.event_time && (
-            <View style={st.metaItem}>
-              <Clock size={11} color={COLORS.muted} />
-              <Text style={st.metaText}>{fmtTime(r.event_time)}</Text>
-            </View>
-          )}
-          {r.address ? (
-            <View style={st.metaItem}>
-              <MapPin size={11} color={COLORS.muted} />
-              <Text style={st.metaText} numberOfLines={1}>{r.address}</Text>
-            </View>
+      <EventCardSummary
+        avatar={<ClientAvatar client={r.client} />}
+        name={r.client?.full_name || 'Cliente'}
+        onProfile={onViewProfile}
+        status={{label: s.label, variant: s.variant}}
+        kind={r.quote?.event_type ?? (r.quote_id || r._isQuote ? 'Cotización' : null)}
+        origin={!mapCenter && !isNoShow ? (isExpress ? 'Express' : 'Programada') : undefined}
+        date={r.event_date} time={r.event_time}
+        hours={isExpress ? r.hours_count : r.quote?.duration_hours ?? r.hours_count}
+        address={isPaid || r._isQuote ? r.address : null}
+        folio={r.folio}
+        countdown={showCountdown ? countdown : null}
+        payment={isNoShow || ['cancelled','rejected','expired'].includes(r.status) ? null :
+          paymentCaption(r.payment_status) || (r.status === 'accepted' ? 'En espera del pago del cliente' : null)}
+        pending={!isPaid}
+      />
+      {/* sql/773 solo anota la parte del anticipo del grupo en
+          pending_balance — eso NO es la transferencia real. El Admin tiene
+          que transferirla de verdad por fuera de la app y registrarla con
+          comprobante (admin_register_group_payment kind='advance', ya
+          existía, Finanzas › Transferencias › "Registrar anticipo"). Hasta
+          que esa fila exista, decirle al grupo "ya se te dio" es mentira —
+          pedido 2026-12-22. El de abajo es el SEGUNDO pago (el resto en
+          efectivo al terminar), totalmente aparte de este.
+          Esa misma fila (kind='advance') NO es exclusiva del anticipo por
+          transferencia — el Admin puede dársela a cualquier reserva ya
+          pagada (tarjeta, meses, SPEI, OXXO) a su criterio. Por eso este
+          bloque se muestra si YA existe un anticipo (depositCredited) sin
+          importar el método; el aviso naranja "espera tu anticipo" sólo
+          aplica al método de transferencia, porque ahí sí es obligatorio —
+          en los demás es decisión del Admin, prometerlo sería engañoso. */}
+      {(esAnticipo || pagos.length > 0) && (
+        <View style={st.efvoBox}>
+          {pagos.length > 0 ? (
+            <>
+              <Text style={st.efvoDone}>
+                ✓ Daricefy ya te transfirió ${totalPagado.toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo}
+              </Text>
+              {/* Un renglón por transferencia, cada una con SU comprobante: el
+                  anticipo y después el resto son pagos distintos y el grupo
+                  tiene que poder abrir los dos (2026-12-22). */}
+              {pagos.map((p: any, i: number) => (
+                <View key={i} style={st.pagoRow}>
+                  <View style={{ flex: 1 }}>
+                    <Text style={st.pagoLabel}>
+                      {etiquetaPago(i)} · ${Number(p.amount).toLocaleString('es-MX', { minimumFractionDigits: 2 })}
+                    </Text>
+                    {!!p.transferred_at && (
+                      <Text style={st.pagoFecha}>{fechaCorta(p.transferred_at)}</Text>
+                    )}
+                  </View>
+                  {p.receipt_path && onViewAdvanceReceipt && (
+                    <Pressable
+                      style={({ pressed }: any) => [st.pagoBtn, pressed && { opacity: 0.6 }]}
+                      onPress={(e: any) => { e.stopPropagation?.(); onViewAdvanceReceipt(p.receipt_path); }}
+                    >
+                      <Text style={st.pagoBtnText}>Ver comprobante</Text>
+                    </Pressable>
+                  )}
+                </View>
+              ))}
+            </>
+          ) : esAnticipo ? (
+            <>
+              <Text style={[st.efvoTitle, { color: COLORS.orange }]}>Espera tu anticipo de Daricefy</Text>
+              <Text style={st.efvoText}>
+                Tu evento ya quedó confirmado. En cuanto te transfiramos tu parte del anticipo te avisamos, y aquí mismo queda el comprobante.
+              </Text>
+            </>
           ) : null}
         </View>
-        {isLive && (
-          <View style={st.liveBtn}>
-            <PlayCircle size={14} color={COLORS.green} />
-            <Text style={st.liveBtnText}>🔴 Evento en curso — Ver en vivo</Text>
-          </View>
-        )}
-        {/* «Aceptada» por sí sola no dice si al cliente ya se le cobró o
-            sigue debiendo el anticipo — es el mismo texto para ambos casos.
-            Esta línea aclara eso sin tocar el badge (lo pidió el usuario al
-            probar el flujo de anticipo 2026-12-21). */}
-        {r.status === 'accepted' && !isPaid && !isNoShow && (
-          <View style={st.countdownRow}>
-            <Clock size={11} color={COLORS.orange} />
-            <Text style={[st.countdownText, { color: COLORS.orange }]}>Esperando que el cliente pague el anticipo</Text>
-          </View>
-        )}
-        {showCountdown && countdown ? (
-          <View style={st.countdownRow}>
-            <Clock size={11} color={COLORS.green} />
-            <Text style={st.countdownText}>Inicia en: {countdown}</Text>
-          </View>
-        ) : null}
-        {isNoShow && (
-          <View style={st.noShowRow}>
-            <Text style={st.noShowText}>El grupo no se presentó — Admin revisará el pago</Text>
-          </View>
-        )}
-        {isCompleted && (
-          <>
-            {/* 🕐 Registro de horarios (petición del usuario 2026-09-10) —
-                para que quede constancia de cuándo inició y terminó cada
-                evento, sea cual sea la categoría (temporizador o código). */}
-            {r.event_started_at && r.event_ended_at && (
-              <View style={st.metaRow}>
-                <Clock size={11} color={COLORS.muted} />
-                <Text style={st.metaText}>
-                  Inició: {new Date(r.event_started_at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}
-                  {' · '}
-                  Terminó: {new Date(r.event_ended_at).toLocaleTimeString('es-MX', { hour: 'numeric', minute: '2-digit' })}
+      )}
+      {/* sql/775 — resto en efectivo del evento (sólo si se pagó con anticipo).
+          Mismo bloque que group/ReservationsScreen.tsx:580, para que se vea
+          aquí también y no solo en esa pantalla aparte. */}
+      {esAnticipo && (
+        <View style={st.efvoBox}>
+          {cashCollected ? (
+            /* Quien cobró importa: decirle "cobraste" cuando el efectivo lo
+               recogió Daricefy es falso, y le hace creer que ese dinero ya
+               está en su mano (2026-12-22). */
+            cashCollected.collected_by_role === 'admin' ? (
+              <>
+                <Text style={st.efvoDone}>
+                  ✓ Daricefy cobró ${Number(cashCollected.amount ?? restoEfvo).toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo} en efectivo
                 </Text>
-              </View>
-            )}
-            <Pressable
-              style={st.earningsBtn}
-              onPress={(e) => {
-                e.stopPropagation?.();
-                navigation.navigate('EventPayouts', { reservationId: r.id, reservation: r });
-              }}
-            >
-              <TrendingUp size={13} color={COLORS.green} />
-              <Text style={st.earningsBtnText}>Ver detalles de ganancias</Text>
-            </Pressable>
-          </>
+                <Text style={st.efvoText}>
+                  {restoYaTransferido
+                    ? 'Ya te lo transferimos — el comprobante está arriba.'
+                    : 'En cuanto te lo transfiramos te avisamos, y aquí mismo queda el comprobante.'}
+                </Text>
+              </>
+            ) : (
+              <Text style={st.efvoDone}>
+                ✓ Cobraste ${Number(cashCollected.amount ?? restoEfvo).toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo} en efectivo
+              </Text>
+            )
+          ) : cashCollector === 'admin' ? (
+            <>
+              <Text style={st.efvoTitle}>Daricefy cobra el resto</Text>
+              <Text style={st.efvoText}>
+                Va un representante al evento a cobrarle al cliente. Después te
+                transfiere lo que te toca.
+              </Text>
+            </>
+          ) : (
+            <>
+              <Text style={st.efvoTitle}>
+                Cobras ${restoEfvo.toLocaleString('es-MX', { minimumFractionDigits: 2 })} {monedaEfvo} en efectivo
+              </Text>
+              <Text style={st.efvoText}>
+                Al terminar el evento le cobras al cliente. Ese dinero es tuyo
+                completo.
+              </Text>
+              {yaTermino && onRegisterCash && (
+                <Pressable
+                  style={({ pressed }: any) => [st.efvoBtn, (pressed || cashSaving) && { opacity: 0.6 }]}
+                  onPress={(e: any) => { e.stopPropagation?.(); onRegisterCash(); }}
+                  disabled={cashSaving}
+                >
+                  <Text style={st.efvoBtnText}>
+                    {cashSaving ? 'Guardando…' : 'Ya me pagó en efectivo'}
+                  </Text>
+                </Pressable>
+              )}
+            </>
+          )}
+        </View>
+      )}
+      {isNoShow && (
+        <View style={st.noShowRow}>
+          <Text style={st.noShowText}>El grupo no se presentó. Administración revisará el pago.</Text>
+        </View>
+      )}
+      {isCompleted && r.event_started_at && r.event_ended_at && (
+        <Text style={st.recordedHours}>
+          Inició {new Date(r.event_started_at).toLocaleTimeString('es-MX', {hour:'numeric',minute:'2-digit'})}
+          {' · Terminó '}{new Date(r.event_ended_at).toLocaleTimeString('es-MX', {hour:'numeric',minute:'2-digit'})}
+        </Text>
+      )}
+      <View style={st.eventActions}>
+        <View style={st.eventAction}>
+          {isLive && <PlayCircle size={16} color={COLORS.green} />}
+          <Text style={st.eventActionText}>{isLive ? 'Ver en vivo' : 'Ver evento'}</Text>
+          <ChevronRight size={15} color={COLORS.green} />
+        </View>
+        {isCompleted && (
+          <Pressable
+            accessibilityRole="button"
+            style={st.eventAction}
+            onPress={e => {
+              e.stopPropagation();
+              onLeaveDay?.();
+              navigation.navigate('EventPayouts', {reservationId:r.id, reservation:r});
+            }}>
+            <TrendingUp size={15} color={COLORS.green} />
+            <Text style={st.eventActionText}>Ver ganancias</Text>
+          </Pressable>
         )}
-      </View>
-
-      <ChevronRight size={16} color={COLORS.muted} />
       </View>
     </Pressable>
   );
@@ -316,7 +438,7 @@ function EventCard({ reservation: r, navigation, showMap = false, userLocation =
 
 // ─── QuoteCard ────────────────────────────────────────────────────────────────
 
-function QuoteCard({ quote: q, navigation, showMap = false, userLocation = null, groupPhotoUrl = null, onViewProfile = null }: any) {
+function QuoteCard({ quote: q, navigation, showMap = false, userLocation = null, groupPhotoUrl = null, groupGenre = null, onViewProfile = null }: any) {
   const cfg  = QUOTE_STATUS_CFG[q.status] ?? QUOTE_STATUS_CFG.pending;
   const parts = q.event_date?.split('-') ?? [];
   const day   = parts[2] ?? '—';
@@ -333,7 +455,7 @@ function QuoteCard({ quote: q, navigation, showMap = false, userLocation = null,
       {mapCenter && (
         <RequestZoneMap
           mapId={`q-${q.id}`} center={mapCenter} typeLabel="📅 Programada"
-          userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
+          userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} genre={groupGenre}
         />
       )}
       <View style={st.cardRow}>
@@ -400,7 +522,7 @@ function QuoteCard({ quote: q, navigation, showMap = false, userLocation = null,
 
 // ─── ProposalCard — Express proposal awaiting client response ────────────────
 
-function ProposalCard({ proposal: p, showMap = false, userLocation = null, groupPhotoUrl = null, onViewProfile = null }: any) {
+function ProposalCard({ proposal: p, showMap = false, userLocation = null, groupPhotoUrl = null, groupGenre = null, onViewProfile = null }: any) {
   const req    = p.request ?? {};
   const data   = p.proposal_data ?? {};
   const parts  = req.event_date?.split('-') ?? [];
@@ -416,7 +538,7 @@ function ProposalCard({ proposal: p, showMap = false, userLocation = null, group
       {mapCenter && (
         <RequestZoneMap
           mapId={`p-${req.id}`} center={mapCenter} typeLabel="📩 Propuesta enviada"
-          userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
+          userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} genre={req.genre || groupGenre}
         />
       )}
       <View style={st.cardRow}>
@@ -484,8 +606,23 @@ export default function GroupEventsScreen({ navigation }: any) {
   const [proposals,    setProposals]    = useState<any[]>([]); // Express proposals sent by this group
   // GPS + foto del grupo → ruta con instrumentos en las tarjetas (como ExpressCard)
   const [userLocation,  setUserLocation]  = useState<{ latitude: number; longitude: number } | null>(null);
+  const [groupGenre, setGroupGenre] = useState<string | null>(null);
   const [groupPhotoUrl, setGroupPhotoUrl] = useState<string | null>(null);
   const [profileClientId, setProfileClientId] = useState<string | null>(null);
+  // sql/775 — quién cobra el resto en efectivo de una reserva pagada con
+  // anticipo, y si ya se cobró. Mismo patrón que group/ReservationsScreen.tsx.
+  const [cashPlans, setCashPlans] = useState<Record<string, string>>({});
+  const [cashDone,  setCashDone]  = useState<Record<string, any>>({});
+  const [cashSaving, setCashSaving] = useState<string | null>(null);
+  // admin_register_group_payment kind='advance': si ya existe, el Admin YA
+  // le transfirió de verdad su parte del anticipo (con comprobante). Sin
+  // esto, el grupo no tenía forma de saber que le tocaba algo del anticipo —
+  // solo veía la notificación, que se puede perder entre otras — y antes de
+  // que el Admin transfiera de verdad, no hay que decirle que ya se lo dio.
+  // Son VARIOS pagos por evento (anticipo y después el resto), cada uno con su
+  // comprobante — por eso es una lista y no uno solo: guardarlo como uno solo
+  // hacía que el segundo pago borrara el comprobante del primero (2026-12-22).
+  const [depositCredited, setDepositCredited] = useState<Record<string, Array<{ amount: number; receipt_path: string | null; transferred_at: string | null }>>>({});
 
   useEffect(() => {
     (async () => {
@@ -504,8 +641,9 @@ export default function GroupEventsScreen({ navigation }: any) {
     })();
     supabase.auth.getUser().then(({ data }) => {
       if (!data.user) return;
-      supabase.from('groups').select('id, profile_image').eq('owner_id', data.user.id).limit(1).maybeSingle()
+      supabase.from('groups').select('id, profile_image, genre').eq('owner_id', data.user.id).limit(1).maybeSingle()
         .then(({ data: g }) => {
+          if (g?.genre) setGroupGenre(g.genre);
           if (g?.profile_image) setGroupPhotoUrl(g.profile_image);
           if (g?.id) {
             setMyGroupId(g.id);
@@ -520,6 +658,11 @@ export default function GroupEventsScreen({ navigation }: any) {
   const [myGroupId,    setMyGroupId]    = useState<string | null>(null);
   const [blockedDates, setBlockedDates] = useState<Set<string>>(new Set());
   const [dayModal,     setDayModal]     = useState<string | null>(null);   // fecha con eventos abierta
+  // Pedido 2026-12-22: "este mes" tiene que seguir al mes que el grupo está
+  // viendo en el calendario, no quedarse fijo en el mes de hoy — si avanza a
+  // otro mes, el número de "este mes" debe cambiar con él.
+  const todayYm = (() => { const n = new Date(); return `${n.getFullYear()}-${String(n.getMonth() + 1).padStart(2, '0')}`; })();
+  const [visibleYm, setVisibleYm] = useState(todayYm);
   const [loading,      setLoading]      = useState(true);
   const [refreshing,   setRefreshing]   = useState(false);
   const [unreadCount,  setUnreadCount]  = useState(0);
@@ -587,7 +730,8 @@ export default function GroupEventsScreen({ navigation }: any) {
       const { data: grpRaw } = await supabase.rpc('get_my_group').maybeSingle();
       if (!grpRaw) { setLoading(false); setRefreshing(false); return; }
 
-      const grp = grpRaw as { id: string; name: string };
+      const grp = grpRaw as { id: string; name: string; genre?: string };
+      if (grp.genre) setGroupGenre(grp.genre);
       setGroupName(grp.name);
 
       // Backend floor: no cargar eventos de hace más de 1 año
@@ -605,7 +749,7 @@ export default function GroupEventsScreen({ navigation }: any) {
       // quote_id nulo sin excluirlas. packages fue eliminada de la DB.
       const { data: resData, error: resError } = await supabase
         .from('reservations')
-        .select('id,client_id,group_id,event_date,event_time,address,status,payment_status,total_price,quote_id,event_started_at,event_ended_at,group_arrived_at,break_type,notes,folio,created_at,hours_count,event_request_id,cancellation_type,cancel_reason,cancelled_at,latitude,longitude,event_lat,event_lng,quote:quotes!left(duration_hours,overtime_1h_price,overtime_2h_price,overtime_3h_price,event_type,latitude,longitude),event_request:event_requests!event_request_id(latitude,longitude,event_lat,event_lng)')
+        .select('id,client_id,group_id,event_date,event_time,address,status,payment_status,total_price,quote_id,event_started_at,event_ended_at,group_arrived_at,break_type,notes,folio,created_at,hours_count,event_request_id,cancellation_type,cancel_reason,cancelled_at,latitude,longitude,event_lat,event_lng,payment_provider,deposit_amount,currency_code,quote:quotes!left(group_id,preset_package_name,preset_package_price,package_options,category_details,duration_hours,overtime_1h_price,overtime_2h_price,overtime_3h_price,event_type,latitude,longitude),event_request:event_requests!event_request_id(latitude,longitude,event_lat,event_lng)')
         .eq('group_id', grp.id)
         .or('payment_status.eq.paid,payment_status.eq.deposit_paid,payment_status.eq.fully_paid,status.eq.in_progress,status.eq.accepted,status.eq.confirmed,status.eq.completed')
         .gte('event_date', floorDate)
@@ -649,7 +793,7 @@ export default function GroupEventsScreen({ navigation }: any) {
           event_date:     q.event_date,
           event_time:     q.event_time ?? null,
           status:         'accepted',
-          payment_status: 'paid',
+          payment_status: null,
           address:        [q.event_municipio, q.event_estado].filter(Boolean).join(', ') || null,
           latitude:       q.latitude ?? null,
           longitude:      q.longitude ?? null,
@@ -663,6 +807,75 @@ export default function GroupEventsScreen({ navigation }: any) {
       setReservations([...mergedRes, ...quoteEvents].sort((a: any, b: any) =>
         (a.event_date ?? '').localeCompare(b.event_date ?? '')
       ));
+
+      // sql/775 — sólo para las reservas pagadas con anticipo. Mismo patrón
+      // que group/ReservationsScreen.tsx: ahí ya existía, aquí faltaba.
+      const depositIds = mergedRes
+        .filter((r: any) => r.payment_provider === 'bank_transfer')
+        .map((r: any) => r.id);
+      // admin_register_group_payment (kind='advance') NO es exclusivo del
+      // anticipo por transferencia — el Admin puede dársela a CUALQUIER
+      // reserva ya pagada (tarjeta, meses, SPEI, OXXO) para asegurar al
+      // grupo, a su criterio (Finanzas › Transferencias › "Próximos eventos
+      // pagados"). Pedido 2026-12-22: por eso esta lista es más amplia que
+      // depositIds — "ya pagado" aquí, sin importar el método.
+      const paidIds = [...new Set([
+        ...mergedRes.filter((r: any) =>
+          ['paid', 'deposit_paid', 'fully_paid'].includes(r.payment_status)).map((r: any) => r.id),
+        ...depositIds,
+      ])];
+      if (depositIds.length > 0 || paidIds.length > 0) {
+        const [{ data: planes }, { data: cobros }, { data: avances }] = await Promise.all([
+          depositIds.length > 0
+            ? supabase.from('event_remaining_plan')
+                .select('reservation_id, collector').in('reservation_id', depositIds)
+            : Promise.resolve({ data: [] as any[] }),
+          depositIds.length > 0
+            ? supabase.from('event_cash_collections')
+                .select('reservation_id, amount, currency_code, collected_by_role, created_at')
+                .in('reservation_id', depositIds)
+            : Promise.resolve({ data: [] as any[] }),
+          // admin_register_group_payment (kind='advance', ya existía — el
+          // Admin la usa desde Finanzas › Transferencias › "Registrar
+          // anticipo") es la transferencia REAL al grupo, con comprobante.
+          // sql/773 solo deja el dinero anotado en pending_balance; hasta que
+          // esta fila exista, el Admin NO le ha dado nada todavía de verdad.
+          paidIds.length > 0
+            ? supabase.from('group_reservation_payments')
+                .select('reservation_id, amount, receipt_path, transferred_at, created_at')
+                .eq('kind', 'advance')
+                .in('reservation_id', paidIds)
+                .order('created_at', { ascending: true })
+            : Promise.resolve({ data: [] as any[] }),
+        ]);
+        if (planes) {
+          setCashPlans(prev => {
+            const next = { ...prev };
+            planes.forEach((p: any) => { next[p.reservation_id] = p.collector; });
+            return next;
+          });
+        }
+        if (cobros) {
+          setCashDone(prev => {
+            const next = { ...prev };
+            cobros.forEach((c: any) => { next[c.reservation_id] = c; });
+            return next;
+          });
+        }
+        if (avances) {
+          // Se reconstruye desde cero (no se acumula sobre lo anterior) para
+          // que al recargar no se dupliquen los pagos ya listados.
+          const porReserva: Record<string, Array<{ amount: number; receipt_path: string | null; transferred_at: string | null }>> = {};
+          avances.forEach((a: any) => {
+            (porReserva[a.reservation_id] ||= []).push({
+              amount: Number(a.amount),
+              receipt_path: a.receipt_path,
+              transferred_at: a.transferred_at ?? a.created_at ?? null,
+            });
+          });
+          setDepositCredited(porReserva);
+        }
+      }
 
       // ── Cotizaciones pendientes ─────────────────────────────
       const { data: quoteData } = await supabase
@@ -704,6 +917,67 @@ export default function GroupEventsScreen({ navigation }: any) {
   };
 
   const onRefresh = () => { setRefreshing(true); fetchAll(); };
+
+  // sql/775 — el proveedor registra que YA cobró el resto en efectivo al
+  // cliente. Ese dinero es suyo completo: la comisión de Daricefy ya salió
+  // del anticipo. Mismo patrón que group/ReservationsScreen.tsx:297.
+  // Comprobante de la transferencia REAL del anticipo (admin_register_group_
+  // payment kind='advance', sube a refund-receipts/{group_id}/advance_...).
+  const verComprobanteAnticipo = async (path: string) => {
+    const { data, error } = await supabase.storage
+      .from('refund-receipts')
+      .createSignedUrl(path, 3600);
+    if (error || !data?.signedUrl) {
+      Alert.alert('No se pudo abrir', error?.message ?? 'Intenta de nuevo.');
+      return;
+    }
+    await WebBrowser.openBrowserAsync(data.signedUrl);
+  };
+
+  const registrarCobroEfectivo = (r: any) => {
+    const restante = Math.round(((r.total_price ?? 0) - (r.deposit_amount ?? 0)) * 100) / 100;
+    const moneda = (r.currency_code ?? 'MXN').toUpperCase();
+    Alert.alert(
+      '¿Ya cobraste el efectivo?',
+      `Confirma que el cliente te pagó $${restante.toLocaleString('es-MX', { minimumFractionDigits: 2 })} ${moneda} en efectivo al terminar el evento.\n\nEse dinero es tuyo completo, no se descuenta nada.`,
+      [
+        { text: 'Todavía no', style: 'cancel' },
+        {
+          text: 'Sí, ya me pagó',
+          onPress: async () => {
+            setCashSaving(r.id);
+            try {
+              const { data, error } = await supabase.rpc('register_event_cash_collection', {
+                p_reservation_id: r.id,
+                p_amount: restante,
+                p_collected_by_role: 'group',
+                p_note: null,
+              });
+              if (error || (data as any)?.ok === false) {
+                const err = (data as any)?.error ?? error?.message;
+                const msg = err === 'already_collected'        ? 'Ese cobro ya estaba registrado.'
+                  : err === 'event_not_finished'               ? 'El evento todavía no termina.'
+                  : err === 'amount_must_equal_remaining'      ? 'El monto no coincide. Desliza para actualizar y vuelve a intentar.'
+                  : err === 'not_a_deposit_reservation'        ? 'Ese evento no se pagó con anticipo.'
+                  : err === 'payout_blocked'                   ? 'Ese evento tiene el pago detenido. Contacta a Daricefy.'
+                  : err ?? 'No se pudo registrar.';
+                throw new Error(msg);
+              }
+              setCashDone(prev => ({
+                ...prev,
+                [r.id]: { amount: restante, currency_code: moneda, collected_by_role: 'group' },
+              }));
+              Alert.alert('Listo', 'Quedó registrado que cobraste el efectivo.');
+            } catch (e: any) {
+              Alert.alert('No se pudo', e.message ?? 'Error desconocido');
+            } finally {
+              setCashSaving(null);
+            }
+          },
+        },
+      ],
+    );
+  };
 
   // Derived arrays — memoized so filters run once per reservations change,
   // not on every render. nowMs is computed once per memo pass (not N times).
@@ -749,11 +1023,25 @@ export default function GroupEventsScreen({ navigation }: any) {
     return m;
   }, [liveEvents, upcoming, completedEvts, historyEvts]);
 
+  // Pedido 2026-12-22: cuántos eventos tiene en total y cuántos este mes,
+  // bien a la vista arriba del calendario. calDayInfo ya trae future+past
+  // por día — nada más se suman.
+  const eventStats = useMemo(() => {
+    let total = 0, thisMonth = 0;
+    Object.entries(calDayInfo).forEach(([date, info]) => {
+      const count = info.future + info.past;
+      total += count;
+      if (date.startsWith(visibleYm)) thisMonth += count;
+    });
+    return { total, thisMonth };
+  }, [calDayInfo, visibleYm]);
+
   // Eventos de un día (para el modal al tocar la fecha)
   const eventsOfDay = useCallback((ds: string) =>
     reservations.filter((r: any) => r.event_date === ds &&
-      !['cancelled', 'rejected', 'expired'].includes(r.status)),
+      !['cancelled', 'rejected', 'expired'].includes(r.status)).sort(byStartTime),
   [reservations]);
+  const dayEvents = dayModal ? eventsOfDay(dayModal) : [];
 
   // Tocar un día: con eventos → abrirlos; sin eventos futuros → tachar/destachar
   const onCalDayPress = useCallback(async (ds: string) => {
@@ -899,19 +1187,35 @@ export default function GroupEventsScreen({ navigation }: any) {
                   <>
                     <Text style={[st.sectionTitle, { color: '#EF5350' }]}>🔴 En curso · {liveEvents.length}</Text>
                     {liveEvents.map(r => (
-                      <EventCard key={r.id} reservation={r} navigation={navigation} showMap userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
-                        onViewProfile={r.client_id ? () => setProfileClientId(r.client_id) : null} />
+                      <EventCard key={r.id} reservation={r} navigation={navigation} showMap userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} groupGenre={groupGenre}
+                        onViewProfile={r.client_id ? () => setProfileClientId(r.client_id) : null}
+                        cashCollector={cashPlans[r.id] ?? 'group'} cashCollected={cashDone[r.id] ?? null}
+                        cashSaving={cashSaving === r.id} onRegisterCash={() => registrarCobroEfectivo(r)}
+                        depositCredited={depositCredited[r.id] ?? null} onViewAdvanceReceipt={verComprobanteAnticipo} />
                     ))}
                   </>
                 )}
                 {/* 📅 Calendario del mes SIEMPRE abierto: eventos por día + tachar fechas.
-                    Los eventos se ven solo al tocar una fecha (sheet del día). */}
-                <Text style={[st.sectionTitle, { marginTop: liveEvents.length > 0 ? 20 : 0 }]}>
-                  📅 Calendario y disponibilidad{upcoming.length > 0 ? ` · ${upcoming.length}` : ''}
-                </Text>
+                    Los eventos se ven solo al tocar una fecha (sheet del día).
+                    Pedido 2026-12-22: cuántos eventos tiene, bien a la vista
+                    — total y de este mes, no solo los "próximos". */}
+                <View style={[st.calStatsRow, { marginTop: liveEvents.length > 0 ? 20 : 0 }]}>
+                  <Text style={[st.sectionTitle, { marginBottom: 8 }]}>📅 Calendario y disponibilidad</Text>
+                  <View style={st.calStatsChips}>
+                    <View style={st.calStatChip}>
+                      <Text style={st.calStatChipNum}>{eventStats.thisMonth}</Text>
+                      <Text style={st.calStatChipLbl}>este mes</Text>
+                    </View>
+                    <View style={st.calStatChip}>
+                      <Text style={st.calStatChipNum}>{eventStats.total}</Text>
+                      <Text style={st.calStatChipLbl}>total</Text>
+                    </View>
+                  </View>
+                </View>
                 <View style={st.monthCalWrap}>
                         <Calendar
                           firstDay={1}
+                          onMonthChange={(m: any) => setVisibleYm(`${m.year}-${String(m.month).padStart(2, '0')}`)}
                           theme={{
                             backgroundColor: COLORS.card, calendarBackground: COLORS.card,
                             monthTextColor: COLORS.text, arrowColor: COLORS.green,
@@ -981,7 +1285,7 @@ export default function GroupEventsScreen({ navigation }: any) {
                   <>
                     <Text style={st.sectionTitle}>Propuestas enviadas · {proposals.length}</Text>
                     {proposals.map((p: any, idx: number) => (
-                      <ProposalCard key={p.request_id} proposal={p} showMap={idx < 4} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
+                      <ProposalCard key={p.request_id} proposal={p} showMap={idx < 4} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} groupGenre={groupGenre}
                         onViewProfile={p.request?.client_id ? () => setProfileClientId(p.request.client_id) : null} />
                     ))}
                   </>
@@ -992,7 +1296,7 @@ export default function GroupEventsScreen({ navigation }: any) {
                       Solicitudes · {quotes.length}
                     </Text>
                     {quotes.map((q, idx) => (
-                      <QuoteCard key={q.id} quote={q} navigation={navigation} showMap={idx < 6} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
+                      <QuoteCard key={q.id} quote={q} navigation={navigation} showMap={idx < 6} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} groupGenre={groupGenre}
                         onViewProfile={q.client_id ? () => setProfileClientId(q.client_id) : null} />
                     ))}
                   </>
@@ -1017,7 +1321,10 @@ export default function GroupEventsScreen({ navigation }: any) {
                       ✅ Finalizados · {completedEvts.length}
                     </Text>
                     {completedEvts.map(r => (
-                      <EventCard key={r.id} reservation={r} navigation={navigation} />
+                      <EventCard key={r.id} reservation={r} navigation={navigation}
+                        cashCollector={cashPlans[r.id] ?? 'group'} cashCollected={cashDone[r.id] ?? null}
+                        cashSaving={cashSaving === r.id} onRegisterCash={() => registrarCobroEfectivo(r)}
+                        depositCredited={depositCredited[r.id] ?? null} onViewAdvanceReceipt={verComprobanteAnticipo} />
                     ))}
                   </>
                 )}
@@ -1027,7 +1334,10 @@ export default function GroupEventsScreen({ navigation }: any) {
                       Sin cerrar · {historyEvts.length}
                     </Text>
                     {historyEvts.map(r => (
-                      <EventCard key={r.id} reservation={r} navigation={navigation} />
+                      <EventCard key={r.id} reservation={r} navigation={navigation}
+                        cashCollector={cashPlans[r.id] ?? 'group'} cashCollected={cashDone[r.id] ?? null}
+                        cashSaving={cashSaving === r.id} onRegisterCash={() => registrarCobroEfectivo(r)}
+                        depositCredited={depositCredited[r.id] ?? null} onViewAdvanceReceipt={verComprobanteAnticipo} />
                     ))}
                   </>
                 )}
@@ -1077,22 +1387,31 @@ export default function GroupEventsScreen({ navigation }: any) {
       <Modal visible={!!dayModal} transparent animationType="slide" onRequestClose={() => setDayModal(null)}>
         <Pressable style={st.dayModalBackdrop} onPress={() => setDayModal(null)} />
         <View style={st.dayModalSheet}>
+          <View style={st.dayHandle} />
           <View style={st.dayModalHead}>
-            <Text style={st.dayModalTitle}>
-              {dayModal
-                ? new Date(dayModal + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })
-                : ''}
-            </Text>
-            <Pressable onPress={() => setDayModal(null)} hitSlop={10}>
-              <Text style={{ color: COLORS.muted2, fontSize: 18 }}>✕</Text>
+            <View style={{flex:1}}>
+              <Text style={st.dayCount}>{dayEvents.length === 1 ? '1 EVENTO' : `${dayEvents.length} EVENTOS`}</Text>
+              <Text style={st.dayModalTitle}>
+                {dayModal
+                  ? new Date(dayModal + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })
+                  : ''}
+              </Text>
+            </View>
+            <Pressable style={st.dayClose} accessibilityRole="button" accessibilityLabel="Cerrar agenda del día"
+              onPress={() => setDayModal(null)} hitSlop={8}>
+              <X size={18} color={COLORS.text} />
             </Pressable>
           </View>
-          <ScrollView style={{ maxHeight: 520 }} showsVerticalScrollIndicator={false}>
-            {(dayModal ? eventsOfDay(dayModal) : []).map((r: any) => (
+          <ScrollView style={{flexShrink:1}} contentContainerStyle={{gap:16, paddingBottom:10}} showsVerticalScrollIndicator>
+            {dayEvents.map((r: any) => (
               <EventCard
+                onLeaveDay={() => setDayModal(null)}
                 key={r.id} reservation={r} navigation={navigation} showMap
-                userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
+                userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} groupGenre={groupGenre}
                 onViewProfile={r.client_id ? () => { setDayModal(null); setProfileClientId(r.client_id); } : null}
+                cashCollector={cashPlans[r.id] ?? 'group'} cashCollected={cashDone[r.id] ?? null}
+                cashSaving={cashSaving === r.id} onRegisterCash={() => registrarCobroEfectivo(r)}
+                depositCredited={depositCredited[r.id] ?? null} onViewAdvanceReceipt={verComprobanteAnticipo}
               />
             ))}
           </ScrollView>
@@ -1150,6 +1469,16 @@ const st = StyleSheet.create({
     fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.muted2,
     textTransform: 'uppercase', letterSpacing: 0.6, marginBottom: 4,
   },
+  // Pedido 2026-12-22: cuántos eventos tiene, a la vista arriba del calendario.
+  calStatsRow:    { flexDirection: 'column' },
+  calStatsChips:  { flexDirection: 'row', gap: 8 },
+  calStatChip:    {
+    flex: 1, flexDirection: 'row', alignItems: 'baseline', justifyContent: 'center', gap: 4,
+    backgroundColor: 'rgba(0,230,118,0.10)', borderWidth: 1, borderColor: 'rgba(0,230,118,0.28)',
+    borderRadius: RADIUS.md, paddingVertical: 8,
+  },
+  calStatChipNum: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.green },
+  calStatChipLbl: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.muted2 },
   supportFooter:     { alignSelf: 'center', marginTop: 24, marginBottom: 8, paddingVertical: 8, paddingHorizontal: 14 },
   supportFooterText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, textDecorationLine: 'underline' },
   policyFooter:      { alignSelf: 'center', marginBottom: 12, paddingVertical: 4, paddingHorizontal: 14 },
@@ -1168,9 +1497,6 @@ const st = StyleSheet.create({
     backgroundColor: 'rgba(0,230,118,0.10)', borderRadius: 20,
     paddingHorizontal: 7, paddingVertical: 3,
     borderWidth: 1, borderColor: 'rgba(0,230,118,0.30)',
-  },
-  originBadgeExpress: {
-    backgroundColor: 'rgba(255,179,0,0.1)', borderColor: 'rgba(255,179,0,0.3)',
   },
   originBadgeText: { fontFamily: FONTS.bodyMedium, fontSize: 10, color: COLORS.green },
   viewProfileBtn: {
@@ -1207,17 +1533,6 @@ const st = StyleSheet.create({
   },
   metaText:   { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.muted2 },
 
-  liveBtn: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    marginTop: 10, backgroundColor: 'rgba(0,230,118,0.10)',
-    borderTopWidth: 1, borderTopColor: 'rgba(0,230,118,0.25)',
-    paddingVertical: 10, paddingHorizontal: 14, borderRadius: 0,
-    marginHorizontal: -14, marginBottom: -14,
-    borderBottomLeftRadius: RADIUS.lg, borderBottomRightRadius: RADIUS.lg,
-  },
-  liveBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
-  countdownRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 3 },
-  countdownText: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.green },
 
   quotePill: {
     paddingHorizontal: 8, paddingVertical: 3, borderRadius: 20, borderWidth: 1,
@@ -1274,12 +1589,20 @@ const st = StyleSheet.create({
 
   // Modal de eventos del día
   dayModalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)' },
+  eventActions: {flexDirection:'row', flexWrap:'wrap', borderTopWidth:1, borderColor:COLORS.border, backgroundColor:'rgba(0,230,118,0.045)'},
+  eventAction: {flexGrow:1, flexDirection:'row', gap:5, alignItems:'center', justifyContent:'center', minHeight:46, paddingHorizontal:10},
+  eventActionText: {fontFamily:FONTS.bodySemiBold, fontSize:14, color:COLORS.green, flexShrink:1},
+  recordedHours: {fontFamily:FONTS.bodyMedium, fontSize:13, color:COLORS.muted2, paddingHorizontal:15, paddingBottom:14},
+  dayHandle: {alignSelf:'center', width:38, height:4, borderRadius:2, backgroundColor:COLORS.border, marginBottom:14},
+  dayClose: {width:36, height:36, borderRadius:18, alignItems:'center', justifyContent:'center', backgroundColor:COLORS.surfaceLight},
+  dayCount: {fontFamily:FONTS.bodySemiBold, fontSize:11, letterSpacing:1, color:COLORS.green, marginBottom:4},
   dayModalSheet: {
+    maxHeight:'90%',
     backgroundColor: COLORS.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20,
-    paddingHorizontal: SPACING.xl, paddingTop: 16, paddingBottom: 30,
+    paddingHorizontal: 16, paddingTop: 10, paddingBottom: 30,
   },
   dayModalHead: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
-  dayModalTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text, textTransform: 'capitalize' },
+  dayModalTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 19, color: COLORS.text, textTransform: 'capitalize' },
 
   walletWidget: {
     flexDirection: 'row', alignItems: 'center', gap: 12,
@@ -1297,7 +1620,6 @@ const st = StyleSheet.create({
     borderColor: `${COLORS.green}40`,
   },
   cardCompleted: {
-    opacity: 0.85,
     borderColor: 'rgba(255,255,255,0.10)',   // historial sobrio, sin borde verde
   },
   cardNoShow: {
@@ -1305,20 +1627,39 @@ const st = StyleSheet.create({
     borderColor: '#4B5563',
   },
   noShowRow: {
-    marginTop: 4,
+    marginHorizontal:15, marginBottom:12,
   },
   noShowText: {
     fontFamily: FONTS.body, fontSize: 11, color: COLORS.red,
   },
-  earningsBtn: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    marginTop: 10, backgroundColor: 'rgba(0,230,118,0.06)',
-    borderTopWidth: 1, borderTopColor: '#1c1c1c',
-    paddingVertical: 11, paddingHorizontal: 14,
-    marginHorizontal: -14, marginBottom: -14,
-    borderBottomLeftRadius: 20, borderBottomRightRadius: 20,
+  // sql/775 — quién cobra el resto en efectivo. Mismos estilos que
+  // group/ReservationsScreen.tsx:765.
+  efvoBox: {
+    marginHorizontal: 15, marginBottom: 12, padding: 10, borderRadius: RADIUS.md,
+    backgroundColor: 'rgba(0,230,118,0.06)',
+    borderWidth: 1, borderColor: 'rgba(0,230,118,0.22)',
   },
-  earningsBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
+  efvoTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
+  efvoText:  { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 3, lineHeight: 16 },
+  efvoDone:  { fontFamily: FONTS.bodySemiBold, fontSize: 12.5, color: COLORS.green },
+  efvoBtn: {
+    marginTop: 8, backgroundColor: COLORS.green, borderRadius: RADIUS.full,
+    paddingVertical: 9, alignItems: 'center',
+  },
+  efvoBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.bg },
+  // Un renglón por transferencia del Admin, con su propio comprobante.
+  pagoRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 8,
+    marginTop: 8, paddingTop: 8,
+    borderTopWidth: 1, borderTopColor: 'rgba(0,230,118,0.15)',
+  },
+  pagoLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.text },
+  pagoFecha: { fontFamily: FONTS.body, fontSize: 10.5, color: COLORS.muted2, marginTop: 1 },
+  pagoBtn: {
+    backgroundColor: COLORS.green, borderRadius: RADIUS.full,
+    paddingVertical: 7, paddingHorizontal: 12,
+  },
+  pagoBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 11.5, color: COLORS.bg },
 
   clientAvatar: {
     width: 40, height: 40, borderRadius: 20,

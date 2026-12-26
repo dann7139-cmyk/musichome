@@ -129,6 +129,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   // Evitar setState después de unmount
   const mountedRef = useRef(true);
+  const authVersion = useRef(0);
+  const latestSession = useRef<Session | null>(null);
   useEffect(() => {
     mountedRef.current = true;
     return () => { mountedRef.current = false; };
@@ -141,7 +143,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // ── Carga el perfil desde la tabla profiles usando el user.id ──────────────
-  const fetchProfile = useCallback(async (userId: string): Promise<void> => {
+  const fetchProfile = useCallback(async (userId: string, version = authVersion.current): Promise<void> => {
     console.log('[AuthContext] fetchProfile → userId:', userId);
 
     // Timeout de 12 s para evitar que la app quede bloqueada si Supabase no responde
@@ -154,6 +156,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       timeout,
     ]);
 
+    if (version !== authVersion.current || latestSession.current?.user.id !== userId) return;
     // Log del resultado crudo para depuración
     console.log('[AuthContext] profiles query result →', { data, error });
 
@@ -220,8 +223,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     });
   }, [patch]);
 
+  const clearLocalState = useCallback(() => {
+    authVersion.current++;
+    latestSession.current = null;
+    patch({
+      session: null, user: null, profile: null, role: null, loading: false, error: null,
+      passwordRecovery: false, needsOnboarding: false,
+      detectedCity: null, detectedState: null, detectedCountry: null,
+    });
+  }, [patch]);
+
   // ── Maneja cualquier cambio de sesión (login, logout, refresh token) ────────
-  const handleSession = useCallback(async (session: Session | null, event?: string) => {
+  const handleSession = useCallback(async (session: Session, event: string, version: number) => {
     console.log('[AuthContext] handleSession → session:', session ? 'presente' : 'null', '| event:', event);
 
     // 🔑 Recuperar contraseña (2026-09-05): el link del correo establece
@@ -232,28 +245,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     if (event === 'PASSWORD_RECOVERY') {
       console.log('[AuthContext] PASSWORD_RECOVERY — sesión especial, no se carga el perfil');
       patch({ session, user: session?.user ?? null, passwordRecovery: true, loading: false, error: null });
-      return;
-    }
-
-    if (!session) {
-      // Signed out — limpia todo
-      console.log('[AuthContext] Sin sesión → limpiando estado');
-      patch({
-        session: null,
-        user: null,
-        profile: null,
-        role: null,
-        loading: false,
-        error: null,
-        passwordRecovery: false,
-        needsOnboarding: false,
-      });
-      return;
-    }
-
-    // TOKEN_REFRESHED / USER_UPDATED ocurren en segundo plano — solo actualizar la sesión silenciosamente.
-    if (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED') {
-      patch({ session, user: session.user });
       return;
     }
 
@@ -271,65 +262,70 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       getUserTimeout,
     ]);
 
+    if (version !== authVersion.current) return;
+    const current = latestSession.current;
+    if (!current || current.user.id !== session.user.id) return;
     if (userError) {
       if ((userError as any).status === 0) {
         // Timeout — confiamos en la sesión local y continuamos
         console.warn('[AuthContext] getUser() timeout — usando sesión local');
-        patch({ session, user: session.user });
-        await fetchProfile(session.user.id);
+        patch({ session: current, user: current.user });
+        await fetchProfile(current.user.id, version);
         return;
       }
-      console.error('[AuthContext] getUser() falló:', {
-        message: userError.message,
-        status:  (userError as any).status,
-      });
-      // Token inválido o expirado — forzar sign out
-      await supabase.auth.signOut();
-      patch({
-        session: null,
-        user: null,
-        profile: null,
-        role: null,
-        loading: false,
-        error: null,
-      });
-      return;
     }
 
-    if (!user) {
-      console.error('[AuthContext] getUser() devolvió null sin error — sesión inconsistente');
-      await supabase.auth.signOut();
-      patch({
-        session: null,
-        user: null,
-        profile: null,
-        role: null,
-        loading: false,
-        error: null,
-      });
+    if (userError || !user || user.id !== current.user.id) {
+      // Auth elimina el refresh rechazado. No revocar otras sesiones por un fallo de validación.
+      clearLocalState();
       return;
     }
 
     // Paso 2: sesión confirmada → ahora sí buscar el perfil
     console.log('[AuthContext] JWT válido → user.id:', user.id, '| email:', user.email);
-    patch({ session, user });
+    patch({ session: current, user });
 
-    await fetchProfile(user.id);
-  }, [patch, fetchProfile]);
+    await fetchProfile(user.id, version);
+  }, [patch, fetchProfile, clearLocalState]);
 
   // ── Suscripción única a cambios de auth ────────────────────────────────────
   useEffect(() => {
     const { data: { subscription } } = supabase.auth.onAuthStateChange(
-      async (event, session) => {
+      (event, session) => {
         console.log('[AuthContext] onAuthStateChange →', event,
           '| session:', session ? session.user?.id : 'null');
         if (!mountedRef.current) return;
-        await handleSession(session, event);
+        if (!session) {
+          clearLocalState();
+          return;
+        }
+        const sameAccount = latestSession.current?.user.id === session.user.id;
+        latestSession.current = session;
+        if (sameAccount && (event === 'TOKEN_REFRESHED' || event === 'USER_UPDATED')) {
+          patch({ session, user: session.user });
+          return;
+        }
+        const version = ++authVersion.current;
+        if (event === 'PASSWORD_RECOVERY') {
+          void handleSession(session, event, version);
+          return;
+        }
+        // Dejar terminar la notificación del SDK antes de consultar auth o profiles.
+        setTimeout(() => {
+          if (version !== authVersion.current) return;
+          void handleSession(session, event, version).catch(() => {
+            if (version !== authVersion.current) return;
+            clearLocalState();
+          });
+        }, 0);
       }
     );
 
-    return () => subscription.unsubscribe();
-  }, [handleSession]);
+    return () => {
+      authVersion.current++;
+      subscription.unsubscribe();
+    };
+  }, [handleSession, patch, clearLocalState]);
 
   // ── Link de "recuperar contraseña" (daricefy://reset-password) ────────────
   // React Native (Hermes) NO trae URLSearchParams/URL por default y este
@@ -379,7 +375,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, [patch]);
 
   useEffect(() => {
-    Linking.getInitialURL().then(handleRecoveryUrl);
+    // getInitialURL ahora puede resolver a undefined (RN 0.88), y
+    // handleRecoveryUrl declara string | null. Los dos entran por su primera
+    // comprobación (`if (!url …) return`), así que normalizar a null no cambia
+    // nada: solo deja de mentirle al tipo.
+    Linking.getInitialURL().then((url) => handleRecoveryUrl(url ?? null));
     const sub = Linking.addEventListener('url', ({ url }) => { handleRecoveryUrl(url); });
     return () => sub.remove();
   }, [handleRecoveryUrl]);
@@ -448,33 +448,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const signOut = useCallback(async () => {
     // Limpiar estado inmediatamente sin esperar onAuthStateChange
-    patch({
-      session: null,
-      user: null,
-      profile: null,
-      role: null,
-      loading: false,
-      error: null,
-      passwordRecovery: false,
-      needsOnboarding: false,
-    });
+    clearLocalState();
     await supabase.auth.signOut();
-  }, [patch]);
+  }, [clearLocalState]);
 
   // Cierra la sesión especial de recuperación y regresa al login normal.
   const clearPasswordRecovery = useCallback(async () => {
-    patch({
-      session: null,
-      user: null,
-      profile: null,
-      role: null,
-      loading: false,
-      error: null,
-      passwordRecovery: false,
-      needsOnboarding: false,
-    });
+    clearLocalState();
     await supabase.auth.signOut();
-  }, [patch]);
+  }, [clearLocalState]);
 
   const refetchProfile = useCallback(async () => {
     if (state.user?.id) {

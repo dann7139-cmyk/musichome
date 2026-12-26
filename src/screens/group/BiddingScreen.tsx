@@ -114,7 +114,11 @@ export default function BiddingScreen({ navigation, route }: any) {
   const preBidAmountRef      = useRef<number>(0);
   const preBidEndsAtRef      = useRef<string | null>(null);
   const preBidOrderAmountRef = useRef<number>(0);  // monto esperado de la orden
-  const appStateRef          = useRef(AppState.currentState);
+  // AppState.currentState arranca en null si el modulo nativo no esta
+  // disponible (RN 0.88). 'active' es el valor correcto por defecto: la
+  // pantalla acaba de montarse, asi que esta en primer plano, y con el el
+  // primer evento no dispara el refresco de "regreso" que no corresponde.
+  const appStateRef          = useRef(AppState.currentState ?? 'active');
   const retentionShownRef    = useRef(false);
 
   useEffect(() => { fetchData(); }, []);
@@ -506,6 +510,10 @@ export default function BiddingScreen({ navigation, route }: any) {
 
       // Paso 3: Inicializar PaymentSheet
       const { error: initErr } = await initPaymentSheet({
+      // Sin returnURL, Stripe esconde del Payment Sheet los metodos que
+      // salen de la app y regresan (3D Secure del banco, entre otros).
+      // El esquema es el de app.json -> expo.scheme.
+      returnURL: 'daricefy://stripe-redirect',
         paymentIntentClientSecret: clientSecret,
         merchantDisplayName:       'Daricefy',
         style:                     'alwaysDark',

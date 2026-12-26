@@ -1,3 +1,5 @@
+import { dispatchSavedRequest } from '../../utils/requestDispatch';
+import { eventRegion } from '../../utils/requestVisibility';
 /**
  * GuidedRequestScreen — Solicitud guiada paso a paso.
  *
@@ -7,7 +9,7 @@
  *   Paso 3 → Lugar + enviar (dirección, techo, tamaño, sonido)
  *
  * Reutiliza los mismos campos de event_requests que OpenRequestScreen.
- * Al insertar, llama notify_wave_1 para alertar grupos cercanos.
+ * Primero asigna Express y solo usa la ola general si no hubo asignaciones.
  */
 import * as Location from 'expo-location';
 import { LinearGradient } from 'expo-linear-gradient';
@@ -212,11 +214,17 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
     setStep(next);
   };
 
+  const clearPin = () => {
+    setLatitude(null);
+    setLongitude(null);
+  };
+
   const onConfirmAddress = (result: AddressResult) => {
     setAddress(result.address);
     setMunicipio(result.municipio);
-    if (!city.trim())   setCity(result.city);
-    if (!estado.trim()) setEstado(result.estado);
+    const region = eventRegion(result, city, estado);
+    setCity(region.city);
+    setEstado(region.state);
     setLatitude(result.latitude);
     setLongitude(result.longitude);
     setMapPickerOpen(false);
@@ -227,7 +235,24 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
   const step2Valid = !!genre && !!city.trim() && !!estado.trim() && !!guestCount && parseInt(guestCount) > 0 && !!hours;
   const step3Valid = !!address.trim() && !!venueCovered && !!venueSize && !!needsSound;
 
+  const submitting = useRef(false);
+  const saved = useRef(false);
   const handleSubmit = async () => {
+    if (submitting.current || saved.current) return;
+    submitting.current = true;
+    setLoading(true);
+    try {
+      await submitRequest();
+    } catch {
+      Alert.alert(t('guidedRequestScreen.alerts.error'), t('guidedRequestScreen.alerts.checkRequests'),
+        [{text: t('guidedRequestScreen.alerts.viewRequests'), onPress: () => navigation.replace('OpenRequest', {tab:'mine'})}]);
+    } finally {
+      submitting.current = false;
+      setLoading(false);
+    }
+  };
+
+  const submitRequest = async () => {
     if (!step3Valid) {
       Alert.alert(t('guidedRequestScreen.alerts.incompleteFieldsTitle'), t('guidedRequestScreen.alerts.incompleteFieldsBody'));
       return;
@@ -240,8 +265,6 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
 
     const { data: { user } } = await supabase.auth.getUser();
     if (!user) { Alert.alert(t('guidedRequestScreen.alerts.error'), t('guidedRequestScreen.alerts.sessionNotFound')); return; }
-
-    setLoading(true);
 
     const { data: inserted, error } = await supabase
       .from('event_requests')
@@ -269,43 +292,18 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
       .single();
 
     if (error || !inserted) {
-      setLoading(false);
       Alert.alert(t('guidedRequestScreen.alerts.error'), error?.message ?? t('guidedRequestScreen.alerts.submitFailed'));
       return;
     }
 
-    // GPS para ordenar grupos por proximidad
-    let eventLat: number | null = null;
-    let eventLng: number | null = null;
-    try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status === 'granted') {
-        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        eventLat = pos.coords.latitude;
-        eventLng = pos.coords.longitude;
-      }
-    } catch (_) {}
-
-    // Notificar grupos — ola 1 (in-app notifications)
-    const { data: rpcResult } = await supabase.rpc('notify_wave_1', {
-      p_request_id: inserted.id,
-      p_event_lat:  eventLat,
-      p_event_lng:  eventLng,
-      p_radius_km:  50,
-    });
-
-    // Dispatch express → crea express_dispatches → trigger envía push type='express_dispatch'
-    // para que AppNavigator lleve al grupo al dashboard con el carousel Uber-style
-    await supabase.rpc('dispatch_express_request', {
-      p_request_id: inserted.id,
-    });
-
-    setLoading(false);
-
-    const notified = rpcResult?.notified ?? 0;
+    saved.current = true;
+    const notified = await dispatchSavedRequest(
+      (name, args) => supabase.rpc(name, args), inserted,
+    );
     Alert.alert(
       t('guidedRequestScreen.alerts.sentTitle'),
-      t('guidedRequestScreen.alerts.sentBody', { count: notified, genre }),
+      notified != null && notified > 0 ? t('guidedRequestScreen.alerts.sentBody', { count: notified, genre })
+        : t('guidedRequestScreen.alerts.savedBody'),
       [{ text: t('guidedRequestScreen.alerts.viewRequests'), onPress: () => navigation.replace('OpenRequest', { tab: 'mine' }) }],
     );
   };
@@ -406,7 +404,7 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
                       <TextInput
                         style={s.input}
                         value={city}
-                        onChangeText={setCity}
+                        onChangeText={v => { clearPin(); setCity(v); }}
                         placeholder={t('guidedRequestScreen.step2.cityPlaceholder')}
                         placeholderTextColor={COLORS.muted}
                       />
@@ -415,7 +413,7 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
                       <TextInput
                         style={s.input}
                         value={estado}
-                        onChangeText={setEstado}
+                        onChangeText={v => { clearPin(); setEstado(v); }}
                         placeholder={t('guidedRequestScreen.step2.statePlaceholder')}
                         placeholderTextColor={COLORS.muted}
                       />
@@ -485,14 +483,14 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
                     <TextInput
                       style={s.input}
                       value={address}
-                      onChangeText={setAddress}
+                      onChangeText={v => { clearPin(); setAddress(v); }}
                       placeholder={t('guidedRequestScreen.step3.streetPlaceholder')}
                       placeholderTextColor={COLORS.muted}
                     />
                     <TextInput
                       style={[s.input, { marginTop: 8 }]}
                       value={municipio}
-                      onChangeText={setMunicipio}
+                      onChangeText={v => { clearPin(); setMunicipio(v); }}
                       placeholder={t('guidedRequestScreen.step3.municipioPlaceholder')}
                       placeholderTextColor={COLORS.muted}
                     />
@@ -592,9 +590,9 @@ export default function GuidedRequestScreen({ navigation, route }: any) {
 
                 {/* Botón enviar */}
                 <Pressable
-                  style={[s.submitBtn, (!step3Valid || loading) && s.submitBtnDisabled]}
+                  style={[s.submitBtn, (!step3Valid || loading || saved.current) && s.submitBtnDisabled]}
                   onPress={handleSubmit}
-                  disabled={!step3Valid || loading}
+                  disabled={!step3Valid || loading || saved.current}
                 >
                   {loading
                     ? <ActivityIndicator color={COLORS.bg} />

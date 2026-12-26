@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { AppState, AppStateStatus } from 'react-native';
+import { AppState } from 'react-native';
 import {
   startBackgroundLocation,
   stopBackgroundLocation,
@@ -16,7 +16,16 @@ import {
 export function useBackgroundLocation() {
   const [gpsActive, setGpsActive]   = useState(false);
   const [requested, setRequested]   = useState(false);
-  const appStateRef = useRef<AppStateStatus>(AppState.currentState);
+  // AppState.currentState arranca en null si el modulo nativo no esta
+  // disponible (RN 0.88). 'active' es el valor correcto por defecto: el hook
+  // acaba de montarse, asi que la app esta en primer plano, y con el el
+  // primer evento no dispara el refresco de "regreso" que no corresponde.
+  //
+  // Se deja que el tipo se deduzca en vez de anotarlo: RN ahora declara
+  // currentState como `string`, no como `AppStateStatus`, asi que mantener la
+  // anotacion exigiria una asercion de tipo que aqui no aporta nada —este ref
+  // solo se lee con .match() y se escribe con el estado del evento.
+  const appStateRef = useRef(AppState.currentState ?? 'active');
 
   useEffect(() => {
     let mounted = true;

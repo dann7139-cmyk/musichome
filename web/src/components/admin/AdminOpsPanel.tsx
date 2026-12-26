@@ -983,6 +983,22 @@ Te queda limpio: $${Number(limpio).toLocaleString("es-MX")}` +
         const lockedByOther = !!c && !c.is_mine;
         return (
           <div key={item.quote_id} className="space-y-2 rounded-2xl border border-brand-border bg-brand-card p-4">
+            {/* Pedido 2026-12-22: saber que la cotización es de un "Arma mi
+                fiesta" ANTES de ponerle precio — el cliente no ve ni un peso
+                hasta que todos los servicios coticen, así que este precio
+                frena a los demás (sql/791 trae el contexto). */}
+            {item.party_event_id && (
+              <div className="rounded-xl border border-brand-green/25 bg-brand-green/10 p-3">
+                <p className="text-sm font-semibold text-brand-green">
+                  🎉 Arma mi fiesta{item.party_total ? ` · faltan ${item.party_pending ?? 0} de ${item.party_total}` : ""}
+                </p>
+                <p className="mt-1 text-xs text-brand-muted">
+                  {Number(item.party_pending ?? 0) > 1
+                    ? "El cliente no ve ningún precio hasta que todos los servicios coticen."
+                    : "Eres el último: en cuanto pongas este precio, el cliente ve el total de su fiesta."}
+                </p>
+              </div>
+            )}
             <div className="flex items-center justify-between">
               <p className="font-semibold text-white">{item.group_name}</p>
               <p className="text-xs text-brand-muted">{item.group_genre} · {item.country}</p>

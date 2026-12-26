@@ -1,3 +1,4 @@
+import { activeDispatch } from '../utils/requestVisibility';
 import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { AppState } from 'react-native';
 import * as Haptics from 'expo-haptics';
@@ -66,6 +67,8 @@ const OPEN_REQUEST_STATUSES = ['open', 'en_negociacion', 'negotiating'];
 interface ExpressCtx {
   dispatches:   ExpressDispatch[];
   hasDismissed: boolean;
+  minimized: boolean;
+  minimize: () => void;
   dismiss:      (id: string) => void;
   expire:       (id: string) => void;
   reviveAll:    () => Promise<void>;
@@ -74,6 +77,8 @@ interface ExpressCtx {
 const ExpressContext = createContext<ExpressCtx>({
   dispatches:   [],
   hasDismissed: false,
+  minimized: false,
+  minimize: () => {},
   dismiss:      () => {},
   expire:       () => {},
   reviveAll:    async () => {},
@@ -87,6 +92,8 @@ export function ExpressProvider({
   groupId: string | null;
 }) {
   const [dispatches,   setDispatches]   = useState<ExpressDispatch[]>([]);
+  const [minimized, setMinimized] = useState(false);
+  const minimize = useCallback(() => setMinimized(true), []);
   const [hasDismissed, setHasDismissed] = useState(false);
 
   useEffect(() => {
@@ -100,15 +107,24 @@ export function ExpressProvider({
   const removingRef     = useRef(new Set<string>());
   const groupGenreRef   = useRef<string | null>(null);
   dispatchesRef.current = dispatches;
+  const currentGroup = useRef(groupId);
+  currentGroup.current = groupId;
+  useEffect(() => {
+    setDispatches([]);
+    setMinimized(false);
+    dismissedIdsRef.current.clear();
+    setHasDismissed(false);
+    groupGenreRef.current = null;
+  }, [groupId]);
 
   const remove = useCallback((id: string) => {
     setDispatches(prev => prev.filter(d => d.id !== id));
   }, []);
 
   const add = useCallback((dispatch: ExpressDispatch, silent = false) => {
+    if (!dispatch.request || !activeDispatch(dispatch) || dispatch.group_id !== currentGroup.current) return;
     if (dismissedIdsRef.current.has(dispatch.id)) return;
     if (dispatchesRef.current.some(d => d.id === dispatch.id)) return;
-    if (dispatchesRef.current.length >= 5) return;
     // La solicitud ya no está abierta (aceptada/pagada/cancelada/expirada) →
     // no mostrar aunque el dispatch siga 'pending_broadcast'
     const reqStatus = dispatch.request?.status;
@@ -121,11 +137,11 @@ export function ExpressProvider({
       if (!genreMatches(grpGenre, dispatch.request.genre)) return;
     }
 
+    setMinimized(false);
     const isFirst = dispatchesRef.current.length === 0;
 
     setDispatches(prev => {
       if (prev.some(d => d.id === dispatch.id)) return prev;
-      if (prev.length >= 5) return prev;
       return [...prev, dispatch];
     });
 
@@ -138,7 +154,17 @@ export function ExpressProvider({
         Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => {});
       }
     }
-  }, []);
+  }, [groupId]);
+
+  // Las tarjetas fuera de pantalla no tienen contador montado.
+  useEffect(() => {
+    if (!dispatches.length) return;
+    const nearest = Math.min(...dispatches.map(d => Date.parse(d.expires_at!)));
+    const timer = setTimeout(() => {
+      setDispatches(prev => prev.filter(d => activeDispatch(d)));
+    }, Math.min(2147483647, Math.max(0, nearest - Date.now()) + 50));
+    return () => clearTimeout(timer);
+  }, [dispatches]);
 
   const loadPending = useCallback(async (gid: string, silent = false) => {
     const { data: rows } = await supabase
@@ -253,6 +279,7 @@ export function ExpressProvider({
 
   const reviveAll = useCallback(async () => {
     if (!groupId) return;
+    setMinimized(false);
     dismissedIdsRef.current.clear();
     // hasDismissed stays true while network request is in-flight so the banner
     // remains visible. We clear it only after dispatches are added, so the user
@@ -271,11 +298,13 @@ export function ExpressProvider({
   useEffect(() => {
     if (!groupId) return;
     _reviveDispatch = async (id: string) => {
+      setMinimized(false);
       dismissedIdsRef.current.delete(id);
       const { data } = await supabase
         .from('express_dispatches')
         .select('*, request:event_requests(id,client_id,event_type,genre,event_date,event_time,hours,guest_count,location_city,location_municipio,location_estado,latitude,longitude,event_lat,event_lng,venue_covered,venue_size,needs_sound,comments,status)')
         .eq('id', id)
+        .eq('group_id', groupId)
         .in('status', ['pending_broadcast', 'quoting', 'ignored'])
         .single();
       if (data) add({ ...data, request: (data as any).request ?? undefined }, true);
@@ -291,7 +320,7 @@ export function ExpressProvider({
   }, [groupId, add, reviveAll, remove]);
 
   return (
-    <ExpressContext.Provider value={{ dispatches, hasDismissed, dismiss, expire, reviveAll }}>
+    <ExpressContext.Provider value={{ dispatches, hasDismissed, minimized, minimize, dismiss, expire, reviveAll }}>
       {children}
     </ExpressContext.Provider>
   );

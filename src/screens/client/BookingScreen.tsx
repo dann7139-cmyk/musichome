@@ -27,19 +27,24 @@ import Input from '../../components/ui/Input';
 import Particles from '../../components/ui/Particles';
 import PolicyModal, { hasPoliciesAccepted } from '../../components/ui/PolicyModal';
 import TimePickerModal from '../../components/ui/TimePickerModal';
+// Música vs descansos: un solo componente para las dos pantallas que lo
+// explican, y una sola aritmética (resumirDescansos -> generateBreakSchedule).
+import BreakSummary from '../../components/ui/BreakSummary';
+import { categoryKeyForGenre } from '../../constants/providerCategories';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import {
   AnticipationAdj,
   BREAK_SURCHARGE_FIXED,
-  SERVICE_FEE_RATE,
+  round2,
   calcDaysUntilEvent,
   calcMsiFee,
   calcMonthlyMsi,
-  calcServiceFee,
+
   getAnticipationAdj,
 } from '../../utils/calculations';
 import { analyzeMessage } from '../../utils/phoneFilter';
+import { usePricingConfig } from '../../hooks/usePricingConfig';
 import { checkGroupLogistics, currencyForCountry } from '../../utils/logistics';
 import { buildGroupCalendarMarks } from '../../utils/groupCalendarAvailability';
 import { getClientActiveEvents, resolveEventContext } from '../../utils/eventBuilder';
@@ -137,8 +142,9 @@ export default function BookingScreen({ route, navigation }: any) {
     setAdjustedPrice(pkg.price + breakSurcharge + anticipationDelta);
   };
 
-  const serviceFee  = calcServiceFee(adjustedPrice);
-  const clientPrice = adjustedPrice;
+  const bookingPricing = usePricingConfig(currencyForCountry(eventCountry));
+  const serviceFee = round2(adjustedPrice * bookingPricing.markupRate);
+  const clientPrice = round2(adjustedPrice + serviceFee);
   const msiFeeAmount  = calcMsiFee(clientPrice, selectedMSI.months);
   const clientTotal   = clientPrice + msiFeeAmount;             // lo que cobra Stripe
   const monthlyAmount = calcMonthlyMsi(clientPrice, selectedMSI.months);
@@ -276,6 +282,7 @@ export default function BookingScreen({ route, navigation }: any) {
     // Validar precio con backend
     const { data: priceData } = await supabase.rpc('calculate_final_price', {
       p_base_price: adjustedPrice,
+      p_currency: currencyForCountry(eventCountry),
       p_is_express: expressMode,
       p_state:      safeState ?? undefined,
     });
@@ -283,7 +290,7 @@ export default function BookingScreen({ route, navigation }: any) {
     const backendOk  = priceData?.ok === true;
     const finalPrice = backendOk ? priceData.final_price       : clientPrice;
     const commission = backendOk ? priceData.commission_amount  : serviceFee;
-    const rate       = backendOk ? priceData.commission_rate    : Math.round(SERVICE_FEE_RATE * 100);
+    const rate       = backendOk ? priceData.commission_rate    : Math.round(bookingPricing.markupRate * 100);
     const multiplier = backendOk ? (priceData.multiplier ?? 1.0) : 1.0;
 
     if (backendOk) setDemandMultiplier(multiplier);
@@ -503,7 +510,7 @@ export default function BookingScreen({ route, navigation }: any) {
               {hasSurcharge && (
                 <Text style={styles.pkgBasePrice}>${pkg.price?.toLocaleString()} {currencyForCountry(eventCountry)}</Text>
               )}
-              <Text style={styles.pkgPrice}>${adjustedPrice?.toLocaleString()} {currencyForCountry(eventCountry)}</Text>
+              <Text style={styles.pkgPrice}>${clientPrice.toLocaleString()} {currencyForCountry(eventCountry)}</Text>
             </View>
           </View>
 
@@ -715,6 +722,23 @@ export default function BookingScreen({ route, navigation }: any) {
               </Text>
             )}
           </View>
+
+          {/* ── MÚSICA Y DESCANSOS (T1) ────────────────────────────────────
+              El selector sigue oculto: quien elige el tipo de descanso es el
+              grupo, en EventTimerScreen. Lo que faltaba era que el cliente
+              supiera qué está contratando ANTES de pagar — «3 h» con el tipo
+              por defecto son 2 h 15 de música. Esto solo INFORMA: no cambia
+              quién decide, no escribe nada y no toca el precio (los recargos
+              por descanso están en 0 para A, B y D).
+              `breakType` es el estado de esta pantalla, que arranca en 'A'
+              igual que el DEFAULT de la columna; el bloque lo marca como
+              pendiente de confirmar porque nadie lo ha acordado todavía. */}
+          <BreakSummary
+            contractHours={pkg?.duration_hours ?? null}
+            breakType={breakType}
+            categoryKey={categoryKeyForGenre(group?.genre)}
+            confirmado={false}
+          />
 
           {/* TIPO DE DESCANSO — oculto: el grupo elige en EventTimerScreen */}
           {false && (<>

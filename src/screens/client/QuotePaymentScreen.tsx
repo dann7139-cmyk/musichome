@@ -38,11 +38,12 @@ import * as ImagePicker from 'expo-image-picker';
 import * as ImageManipulator from 'expo-image-manipulator';
 import {
   ArrowLeft, BadgeCheck, Calendar, CheckCircle, ChevronDown, Copy, Lock,
-  MapPin, Music2, RotateCcw, Shield, Wallet,
+  MapPin, Music2, RotateCcw, Shield, Wallet, ImagePlus, X, Trash2,
 } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import { useStripe } from '@stripe/stripe-react-native';
 import { useTranslation } from 'react-i18next';
+import { hasTransferOffer } from '../../components/quote/TransferSavings';
 import type { TFunction } from 'i18next';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
@@ -58,12 +59,9 @@ const toYmd = (d: Date): string => {
   return `${d.getFullYear()}-${mm}-${dd}`;
 };
 
-const MSI_MIN_AMOUNT = 300; // MXN mínimo para pagar a meses
-
-// Descuento por pagar con SPEI. Sale del MARGEN de la plataforma, NUNCA de
-// group_earnings (el grupo cobra completo). Configurable en un solo lugar.
-// ⚠️ Debe coincidir con SPEI_DISCOUNT de create-conekta-order (autoritativo).
-const SPEI_DISCOUNT = 100; // MXN
+// Mínimo de Stripe para meses sin intereses: $100 MXN por cada mes del plazo
+// (3 → $300, 6 → $600, 9 → $900, 12 → $1,200).
+const msiMinimoMxn = (months: number) => months * 100;
 
 // Meses ofrecidos en "Pagar a meses" (tasas reales desde PUBLIC_MSI_FEE_RATES).
 const MSI_MONTHS = [3, 6, 9, 12];
@@ -107,7 +105,7 @@ const getPaymentMethods = (t: TFunction): PayMethodDef[] => [
   },
   {
     key: 'spei', enabled: true, emoji: '🏦', title: t('quotePaymentScreen.methods.spei.title'),
-    tag: t('quotePaymentScreen.methods.spei.tag'), recommended: true,
+    tag: t('quotePaymentScreen.methods.spei.tag'),
     lines: [
       t('quotePaymentScreen.methods.spei.line1'),
       t('quotePaymentScreen.methods.spei.line2'),
@@ -142,7 +140,7 @@ const getPaymentMethods = (t: TFunction): PayMethodDef[] => [
 ];
 
 export default function QuotePaymentScreen({ route, navigation }: any) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const { quote, reservation: existingRes } = route.params as { quote?: any; reservation?: any };
   const { initPaymentSheet, presentPaymentSheet } = useStripe();
   const PAYMENT_METHODS = getPaymentMethods(t);
@@ -182,11 +180,21 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
   // Solo aplica cuando la reserva YA existe (modo `existingRes`): la RPC pide
   // un reservation_id, y en el modo cotización la reserva todavía no se creó.
   const [transferInfo, setTransferInfo]     = useState<any | null>(null);
+  const transferOffer = hasTransferOffer(transferInfo);
   const [transferOpen, setTransferOpen]     = useState(false);
   const [transferAmount, setTransferAmount] = useState('');
   const [transferRef, setTransferRef]       = useState('');
   const [transferUri, setTransferUri]       = useState<string | null>(null);
   const [transferSaving, setTransferSaving] = useState(false);
+  const [pickingReceipt, setPickingReceipt] = useState(false);
+  const [receiptReady, setReceiptReady] = useState(false);
+  const receiptLoading = pickingReceipt || (!!transferUri && !receiptReady);
+  const receiptBusy = receiptLoading || transferSaving;
+
+  const removeReceipt = () => {
+    setTransferUri(null);
+    setReceiptReady(false);
+  };
   // Fecha REAL en que el cliente hizo la transferencia, que no tiene por qué
   // ser hoy: puede haber transferido ayer y subir el comprobante después. El
   // admin la coteja contra su banco, así que importa que sea la verdadera.
@@ -207,7 +215,7 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
     (async () => {
       const { data, error } = await supabase.rpc('client_get_deposit_instructions', {
         p_reservation_id: existingRes.id,
-      });
+      }).setHeader('x-daricefy-pricing', 'transfer100');
       if (!alive) return;
       if (error || !(data as any)?.ok) {
         // Silencioso a propósito: si la RPC no está aplicada todavía, la
@@ -222,19 +230,32 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
   }, [existingRes?.id]);
 
   const pickTransferReceipt = async () => {
-    const res = await ImagePicker.launchImageLibraryAsync({
-      mediaTypes: ['images'], quality: 0.8, allowsEditing: false,
-    });
-    if (res.canceled || !res.assets?.[0]?.uri) return;
+    if (receiptBusy) return;
+    setPickingReceipt(true);
     try {
-      const small = await ImageManipulator.manipulateAsync(
-        res.assets[0].uri,
-        [{ resize: { width: 1200 } }],
-        { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG },
-      );
-      setTransferUri(small.uri);
+      const res = await ImagePicker.launchImageLibraryAsync({
+        mediaTypes: ['images'], quality: 0.8, allowsEditing: false,
+      });
+      if (res.canceled) return;
+      if (!res.assets?.[0]?.uri) {
+        Alert.alert(t('quotePaymentScreen.transfer.receiptError'));
+        return;
+      }
+      setReceiptReady(false);
+      try {
+        const small = await ImageManipulator.manipulateAsync(
+          res.assets[0].uri,
+          [{ resize: { width: 1200 } }],
+          { compress: 0.7, format: ImageManipulator.SaveFormat.JPEG },
+        );
+        setTransferUri(small.uri);
+      } catch {
+        setTransferUri(res.assets[0].uri);
+      }
     } catch {
-      setTransferUri(res.assets[0].uri);
+      Alert.alert(t('quotePaymentScreen.transfer.receiptError'));
+    } finally {
+      setPickingReceipt(false);
     }
   };
 
@@ -245,6 +266,12 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
     const monto = parseFloat(transferAmount);
     if (!transferAmount || isNaN(monto) || monto <= 0) {
       Alert.alert(t('quotePaymentScreen.transfer.invalidAmountTitle'), t('quotePaymentScreen.transfer.invalidAmountMsg'));
+      return;
+    }
+    if (transferOffer && (monto < Number(transferInfo.minimo) || monto > Number(transferInfo.transfer_total))) {
+      Alert.alert(t('quotePaymentScreen.transfer.invalidAmountTitle'), i18n.language.startsWith('en')
+        ? 'The amount is outside the discounted payment range. If you already transferred, contact support before paying again.'
+        : 'El importe está fuera del rango con descuento. Si ya transferiste, contacta a soporte antes de volver a pagar.');
       return;
     }
     if (!transferUri) {
@@ -272,11 +299,14 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
         p_declared_amount: monto,
         p_transferred_at: transferDate.toISOString(),
         p_transfer_reference: transferRef.trim() || null,
-        p_note: null,
-      });
+        p_note: transferOffer ? 'daricefy:transfer100' : null,
+      }).setHeader('x-daricefy-pricing', 'transfer100');
       if (error || (data as any)?.ok === false) {
         const err = (data as any)?.error ?? error?.message;
         const msg = err === 'proof_already_pending' ? t('quotePaymentScreen.transfer.errAlreadyPending')
+          : err === 'transfer_terms_changed' ? (i18n.language.startsWith('en')
+            ? 'The offer changed. Keep your receipt and contact support before paying again.'
+            : 'La oferta cambió. Conserva tu comprobante y contacta a soporte antes de volver a pagar.')
           : err === 'already_paid'        ? t('quotePaymentScreen.transfer.errAlreadyPaid')
           : err === 'amount_above_total'  ? t('quotePaymentScreen.transfer.errAboveTotal')
           : err === 'receipt_file_not_found' ? t('quotePaymentScreen.transfer.errReceiptLost')
@@ -323,7 +353,6 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
 
   // Monto que cobraría cada método (para display). group_earnings nunca cambia.
   const chargeFor = (method: ConektaMethod, months = 1): number => {
-    if (method === 'spei') return Math.max(baseTotal - SPEI_DISCOUNT, 0);
     if (method === 'msi')  return calculateFinancedPrice(baseTotal, months);
     return baseTotal;
   };
@@ -339,13 +368,20 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
   const pay = async (method: ConektaMethod, months = 1) => {
     if (loading) return;
 
-    // Monto mínimo solo aplica a "pagar a meses"
-    if (method === 'msi' && calculateFinancedPrice(baseTotal, months) < MSI_MIN_AMOUNT) {
-      Alert.alert(
-        t('quotePaymentScreen.errors.insufficientAmountTitle'),
-        t('quotePaymentScreen.errors.insufficientAmountMessage', { minAmount: MSI_MIN_AMOUNT }),
-      );
-      return;
+    // Monto mínimo solo aplica a "pagar a meses", y es POR PLAZO: Stripe pide
+    // $300 a 3 meses, $600 a 6, $900 a 9 y $1,200 a 12
+    // (docs.stripe.com/payments/mx-installments). Antes aquí había un mínimo
+    // plano de $300 para todos: un cobro de $500 a 12 meses pasaba este filtro
+    // y Stripe lo rechazaba con un error crudo (revisado 2026-12-26).
+    if (method === 'msi') {
+      const minimoDelPlazo = msiMinimoMxn(months);
+      if (calculateFinancedPrice(baseTotal, months) < minimoDelPlazo) {
+        Alert.alert(
+          t('quotePaymentScreen.errors.insufficientAmountTitle'),
+          t('quotePaymentScreen.errors.insufficientAmountMessage', { minAmount: minimoDelPlazo }),
+        );
+        return;
+      }
     }
 
     setBusyKey(method === 'msi' ? `msi-${months}` : method);
@@ -431,7 +467,7 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
       //     && method !== 'card'` y listo.
       //   PAY_MX_WITH_CONEKTA=false → todo cae a Stripe (fallback US/rollback).
       if (PAY_MX_WITH_CONEKTA && method !== 'msi' && method !== 'card') {
-        const result = await startConektaCheckout(reservationId, method);
+        const result = await startConektaCheckout(reservationId, method, baseTotal);
         if (result.status === 'paid') {
           setPaidAmount(chargeFor(method, months));
           setPaidResId(reservationId);
@@ -478,7 +514,21 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
         headers: { Authorization: `Bearer ${sd.session?.access_token}` },
       });
 
-      if (piErr) throw new Error(t('quotePaymentScreen.errors.paymentErrorPrefix', { message: piErr.message }));
+      if (piErr) {
+        // supabase-js solo dice "Edge Function returned a non-2xx status code".
+        // El motivo REAL viene en el cuerpo de la respuesta, dentro de
+        // `context`. Sin esto, el cliente (y nosotros) veíamos un mensaje que
+        // no dice nada: el 26-dic-2026 el error real era
+        // "No such customer: cus_…" y quedó escondido tras esa frase.
+        let detalle = piErr.message;
+        try {
+          const cuerpo = await (piErr as any)?.context?.json?.();
+          if (cuerpo?.error) detalle = String(cuerpo.error);
+        } catch {
+          // Si el cuerpo no es JSON legible se queda el mensaje genérico.
+        }
+        throw new Error(t('quotePaymentScreen.errors.paymentErrorPrefix', { message: detalle }));
+      }
       if (!piData) throw new Error(t('quotePaymentScreen.errors.noServerResponse'));
       if (piData.error) {
         // Traducciones de errores Stripe a mensajes amigables
@@ -494,10 +544,17 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
       if (!piData.client_secret) throw new Error(t('quotePaymentScreen.errors.noPaymentToken'));
 
       // Inicializar Payment Sheet
+      //
+      // `returnURL` usa el esquema de la app (app.json → expo.scheme). Sin él,
+      // Stripe avisa en consola y ESCONDE del Payment Sheet todo método que
+      // necesite salir de la app y volver — y ahí es donde vuelven los pagos
+      // que pasan por 3D Secure del banco. Con tarjetas mexicanas y meses sin
+      // intereses el banco pide 3DS muy seguido, así que esto no es cosmético.
       const { error: initError } = await initPaymentSheet({
         paymentIntentClientSecret: piData.client_secret,
         merchantDisplayName: 'Daricefy',
         style: 'alwaysDark',
+        returnURL: 'daricefy://stripe-redirect',
       });
       if (initError) throw new Error(initError.message);
 
@@ -753,7 +810,8 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                   <Text style={s.methodTitle}>{t('quotePaymentScreen.transfer.cardTitle')}</Text>
                   <View style={s.methodTag}>
                     <Text style={s.methodTagText}>
-                      {t('quotePaymentScreen.transfer.cardTag', { percent: Number(transferInfo?.porcentaje_minimo ?? 50) })}
+                      {transferOffer ? (i18n.language.startsWith('en') ? 'Save $100 MXN' : 'Ahorra $100 MXN')
+                        : t('quotePaymentScreen.transfer.cardTag', { percent: Number(transferInfo?.porcentaje_minimo ?? 50) })}
                     </Text>
                   </View>
                   <Animated.View style={[s.recPill, { transform: [{ scale: recPulse }] }]}>
@@ -762,6 +820,21 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                 </View>
                 <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.cardLine1')}</Text>
                 <Text style={s.methodLine}>· {t('quotePaymentScreen.transfer.cardLine2')}</Text>
+                {transferOffer && (
+                  // Bug real encontrado de paso: `savingsText` es texto BLANCO
+                  // (#FFFFFF) dibujado suelto sobre esta tarjeta, que es
+                  // BLANCA — invisible. `savingsPill` ya existía con fondo
+                  // verde para esto mismo y no se usaba en ningún lado. Hoy
+                  // esta rama no corre porque falta aplicar
+                  // sql/event_transfer_discount_mxn.sql (`transferOffer` no
+                  // puede ser true todavía), pero el bug estaba listo para
+                  // morder en cuanto se aplicara.
+                  <View style={s.savingsPill}>
+                    <Text style={s.savingsText}>
+                      {i18n.language.startsWith('en') ? 'New total' : 'Total con descuento'} · ${Number(transferInfo.transfer_total).toLocaleString()} MXN
+                    </Text>
+                  </View>
+                )}
               </View>
               <View style={s.methodRight}>
                 <Text style={s.methodAmt}>
@@ -829,11 +902,6 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                     <Text key={i} style={s.methodLine}>· {l}</Text>
                   ))}
 
-                  {m.key === 'spei' ? (
-                    <View style={s.savingsPill}>
-                      <Text style={s.savingsText}>{t('quotePaymentScreen.methods.spei.savings', { amount: SPEI_DISCOUNT })}</Text>
-                    </View>
-                  ) : null}
                 </View>
 
                 <View style={s.methodRight}>
@@ -845,11 +913,6 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                       color={COLORS.muted2}
                       style={mesesOpen ? { transform: [{ rotate: '180deg' }] } : undefined}
                     />
-                  ) : m.key === 'spei' ? (
-                    <>
-                      <Text style={s.methodAmtStrike}>${baseTotal.toLocaleString()}</Text>
-                      <Text style={s.methodAmt}>${chargeFor('spei').toLocaleString()}</Text>
-                    </>
                   ) : (
                     <Text style={s.methodAmt}>${baseTotal.toLocaleString()}</Text>
                   )}
@@ -932,30 +995,32 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
           <View style={s.trSheet}>
             <View style={s.trHead}>
               <Text style={s.trTitle}>{t('quotePaymentScreen.transfer.modalTitle')}</Text>
-              <Pressable onPress={() => setTransferOpen(false)} hitSlop={8}>
-                <Text style={s.trClose}>✕</Text>
+              <Pressable style={s.trClose} accessibilityRole="button" accessibilityLabel={t('quotePaymentScreen.transfer.close')}
+                onPress={() => setTransferOpen(false)} hitSlop={8}>
+                <X size={19} color={COLORS.text} />
               </Pressable>
             </View>
 
             <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
-              <Text style={s.trStep}>{t('quotePaymentScreen.transfer.step1')}</Text>
+              <DepositSummary terms={transferInfo} />
+              <DepositStep number={1} title={t('quotePaymentScreen.transfer.step1')} />
               <View style={s.trBankCard}>
                 <Text style={s.trBankLabel}>{t('quotePaymentScreen.transfer.bank')}</Text>
                 <Text style={s.trBankValue}>{transferInfo?.banco ?? '—'}</Text>
+                <Text style={[s.trBankLabel, { marginTop: 10 }]}>{t('quotePaymentScreen.transfer.holder')}</Text>
+                <Text style={s.trBankValue}>{transferInfo?.titular ?? '—'}</Text>
+
                 <Text style={[s.trBankLabel, { marginTop: 10 }]}>{t('quotePaymentScreen.transfer.clabe')}</Text>
-                <Pressable
+                <Pressable style={s.trCopyBox} accessibilityRole="button"
                   onPress={async () => {
                     if (!transferInfo?.clabe) return;
                     await Clipboard.setStringAsync(String(transferInfo.clabe));
                     Alert.alert(t('quotePaymentScreen.transfer.copiedTitle'), t('quotePaymentScreen.transfer.copiedMsg'));
                   }}
                 >
-                  <Text style={s.trClabe}>{transferInfo?.clabe ?? '—'}</Text>
-                  <Text style={s.trCopyHint}>{t('quotePaymentScreen.transfer.tapToCopy')}</Text>
+                  <Text style={s.trClabe} numberOfLines={1} adjustsFontSizeToFit>{transferInfo?.clabe ?? '—'}</Text>
+                  <CopyHint />
                 </Pressable>
-                <Text style={[s.trBankLabel, { marginTop: 10 }]}>{t('quotePaymentScreen.transfer.holder')}</Text>
-                <Text style={s.trBankValue}>{transferInfo?.titular ?? '—'}</Text>
-
                 {/* sql/779 — Referencia de pago: el folio de la reserva, que ya
                     viene generado desde que la reserva nace (trigger
                     trg_generate_folio). Sin esto el Admin no podía cotejar el
@@ -968,7 +1033,7 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                     <Text style={[s.trBankLabel, { marginTop: 10 }]}>
                       {t('quotePaymentScreen.transfer.concept')}
                     </Text>
-                    <Pressable
+                    <Pressable style={s.trCopyBox} accessibilityRole="button"
                       onPress={async () => {
                         await Clipboard.setStringAsync(String(transferInfo.folio));
                         Alert.alert(
@@ -978,32 +1043,62 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                       }}
                     >
                       <Text style={s.trClabe}>{transferInfo.folio}</Text>
-                      <Text style={s.trCopyHint}>{t('quotePaymentScreen.transfer.tapToCopy')}</Text>
+                      <CopyHint />
                     </Pressable>
                     <Text style={s.trNotes}>{t('quotePaymentScreen.transfer.conceptHint')}</Text>
                   </>
                 ) : null}
 
-                <View style={s.trAmountRow}>
-                  <Text style={s.trAmountLabel}>{t('quotePaymentScreen.transfer.minimum')}</Text>
-                  <Text style={s.trAmountValue}>
-                    ${Number(transferInfo?.minimo ?? 0).toLocaleString()} {transferInfo?.currency ?? 'MXN'}
-                  </Text>
-                </View>
                 {transferInfo?.notas ? (
                   <Text style={s.trNotes}>{transferInfo.notas}</Text>
                 ) : null}
               </View>
 
-              <Text style={s.trStep}>{t('quotePaymentScreen.transfer.step2')}</Text>
-              <Pressable style={s.trPick} onPress={pickTransferReceipt}>
-                {transferUri ? (
-                  <Image source={{ uri: transferUri }} style={s.trPickImg} resizeMode="cover" />
-                ) : (
+              <DepositStep number={2} title={t('quotePaymentScreen.transfer.step2')} />
+              {receiptBusy || transferUri ? (
+                <View style={[s.trPick, s.trSelected]}>
+                  <View style={s.trStatus} accessibilityLiveRegion="polite" accessibilityState={{ busy: receiptBusy }}>
+                    {receiptBusy
+                      ? <ActivityIndicator color={COLORS.green} size="small" />
+                      : <CheckCircle color={COLORS.green} size={19} />}
+                    <Text style={s.trStatusText}>
+                      {transferSaving ? t('quotePaymentScreen.transfer.sendingReceipt')
+                        : receiptLoading ? t('quotePaymentScreen.transfer.loadingReceipt')
+                        : t('quotePaymentScreen.transfer.readyReceipt')}
+                    </Text>
+                  </View>
+                  {!!transferUri && !pickingReceipt && (
+                    <Image key={transferUri} source={{ uri: transferUri }} resizeMode="contain"
+                      style={receiptReady ? s.trPickImg : s.trPendingImg}
+                      onLoad={() => setReceiptReady(true)}
+                      onError={() => {
+                        removeReceipt();
+                        Alert.alert(t('quotePaymentScreen.transfer.receiptError'));
+                      }}
+                    />
+                  )}
+                  {!receiptBusy && (
+                    <View style={s.trActions}>
+                      <Pressable accessibilityRole="button" style={s.trAction} onPress={pickTransferReceipt}>
+                        <ImagePlus size={16} color={COLORS.green} />
+                        <Text style={s.trActionText}>{t('quotePaymentScreen.transfer.replaceReceipt')}</Text>
+                      </Pressable>
+                      <Pressable accessibilityRole="button" style={s.trAction} onPress={removeReceipt}>
+                        <Trash2 size={16} color="#FF9999" />
+                        <Text style={[s.trActionText, { color: '#FF9999' }]}>{t('quotePaymentScreen.transfer.removeReceipt')}</Text>
+                      </Pressable>
+                    </View>
+                  )}
+                </View>
+              ) : (
+                <Pressable style={s.trPick} onPress={pickTransferReceipt} accessibilityRole="button">
+                  <ImagePlus size={28} color={COLORS.green} />
                   <Text style={s.trPickText}>{t('quotePaymentScreen.transfer.pickReceipt')}</Text>
-                )}
-              </Pressable>
+                  <Text style={s.trPickHint}>{t('quotePaymentScreen.transfer.receiptHint')}</Text>
+                </Pressable>
+              )}
 
+              <DepositStep number={3} title={t('quotePaymentScreen.transfer.step3')} />
               <Text style={s.trLabel}>{t('quotePaymentScreen.transfer.amountLabel')}</Text>
               <TextInput
                 style={s.trInput}
@@ -1011,12 +1106,13 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                 onChangeText={setTransferAmount}
                 keyboardType="decimal-pad"
                 placeholder={String(transferInfo?.minimo ?? '')}
-                placeholderTextColor={COLORS.muted}
+                placeholderTextColor="#959D9A"
               />
 
               <Text style={s.trLabel}>{t('quotePaymentScreen.transfer.dateLabel')}</Text>
               <Pressable
-                style={s.trInput}
+                style={[s.trInput, s.trDate]}
+                accessibilityRole="button"
                 onPress={() => {
                   // Los límites se calculan AQUÍ, en el manejador del toque, no
                   // en el render ni en un efecto: un handler sí puede leer la
@@ -1029,10 +1125,11 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                 }}
               >
                 <Text style={s.trInputText}>
-                  {transferDate.toLocaleDateString('es-MX', {
+                  {transferDate.toLocaleDateString(i18n.language.startsWith('en') ? 'en-US' : 'es-MX', {
                     weekday: 'long', day: '2-digit', month: 'long', year: 'numeric',
                   })}
                 </Text>
+                <Calendar size={18} color={COLORS.green} />
               </Pressable>
               <Text style={s.trHint}>{t('quotePaymentScreen.transfer.dateHint')}</Text>
 
@@ -1072,14 +1169,15 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
                 value={transferRef}
                 onChangeText={setTransferRef}
                 placeholder={t('quotePaymentScreen.transfer.refPlaceholder')}
-                placeholderTextColor={COLORS.muted}
+                placeholderTextColor="#959D9A"
               />
 
               <Pressable
-                style={[s.trSubmit, transferSaving && { opacity: 0.5 }]}
+                style={[s.trSubmit, receiptBusy && { opacity: 0.6 }]}
                 onPress={submitTransferProof}
-                disabled={transferSaving}
+                disabled={receiptBusy}
               >
+                {transferSaving && <ActivityIndicator size="small" color={COLORS.bg} />}
                 <Text style={s.trSubmitText}>
                   {transferSaving
                     ? t('quotePaymentScreen.transfer.sending')
@@ -1093,6 +1191,59 @@ export default function QuotePaymentScreen({ route, navigation }: any) {
           </View>
         </KeyboardAvoidingView>
       </Modal>
+    </View>
+  );
+}
+
+function DepositStep({ number, title }: { number: number; title: string }) {
+  return (
+    <View style={s.trStepRow}>
+      <View style={s.trBadge}><Text style={s.trNumber}>{number}</Text></View>
+      <Text style={s.trStep}>{title}</Text>
+    </View>
+  );
+}
+
+function CopyHint() {
+  const { t } = useTranslation();
+  return (
+    <View style={s.trCopyRow}>
+      <Copy size={14} color={COLORS.green} />
+      <Text style={s.trCopyHint}>{t('quotePaymentScreen.transfer.tapToCopy')}</Text>
+    </View>
+  );
+}
+
+function DepositSummary({ terms }: { terms: Parameters<typeof hasTransferOffer>[0] }) {
+  const { t, i18n } = useTranslation();
+  const minimum = Number(terms?.minimo);
+  const amount = (value: number) => '$' + value.toLocaleString(i18n.language.startsWith('en') ? 'en-US' : 'es-MX', {
+    minimumFractionDigits: 2, maximumFractionDigits: 2,
+  });
+  const total = Number(terms?.transfer_total);
+  return (
+    <View style={s.trSummary}>
+      <Text style={s.trAmountLabel}>{t('quotePaymentScreen.transfer.minimum')}</Text>
+      <Text style={s.trAmountValue} adjustsFontSizeToFit numberOfLines={1}>
+        {Number.isFinite(minimum) && minimum > 0 ? amount(minimum) : '—'}
+        <Text style={s.trCurrency}>{'\u00a0'}{terms?.currency ?? 'MXN'}</Text>
+      </Text>
+      {hasTransferOffer(terms) && (
+        <View style={s.trBreakdown}>
+          {[
+            [t('quotePaymentScreen.transfer.originalPrice'), amount(Number(terms?.total_price))],
+            [t('quotePaymentScreen.transfer.discount'), '−' + amount(Number(terms?.transfer_discount))],
+            [t('quotePaymentScreen.transfer.newTotal'), amount(total)],
+            [t('quotePaymentScreen.transfer.dueLater'), amount(total - minimum)],
+          ].map(([label, value]) => (
+            <View key={label} style={s.trLine}>
+              <Text style={s.trDetail}>{label}</Text>
+              <Text style={s.trValue}>{value}</Text>
+            </View>
+          ))}
+          <Text style={s.trHint}>{t('quotePaymentScreen.transfer.conditions')}</Text>
+        </View>
+      )}
     </View>
   );
 }
@@ -1310,56 +1461,62 @@ const s = StyleSheet.create({
   trOverlay: { flex: 1, backgroundColor: 'rgba(0,0,0,0.72)', justifyContent: 'flex-end' },
   trSheet: {
     backgroundColor: COLORS.card, borderTopLeftRadius: 22, borderTopRightRadius: 22,
-    paddingHorizontal: SPACING.xl, paddingTop: 18, maxHeight: '88%',
+    paddingHorizontal: 18, paddingTop: 18, maxHeight: '92%', width: '100%', maxWidth: 540, alignSelf: 'center',
   },
   trHead: {
     flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between',
     marginBottom: 14,
   },
-  trTitle: { fontFamily: FONTS.title, fontSize: 19, color: COLORS.text, flex: 1 },
-  trClose: { fontFamily: FONTS.bodySemiBold, fontSize: 18, color: COLORS.muted2, paddingHorizontal: 6 },
-  trStep: {
-    fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green,
-    marginBottom: 8, marginTop: 6,
+  trTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 16, lineHeight: 22, marginRight: 8, color: COLORS.text, flex: 1 },
+  trClose: { width: 36, height: 36, borderRadius: 18, backgroundColor: COLORS.card2, alignItems: 'center', justifyContent: 'center' },
+  trSummary: { borderRadius: 18, backgroundColor: '#10221C', borderWidth: 1, borderColor: '#234D3C', padding: 16 },
+  trAmountLabel: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: '#C3DCD1' },
+  trAmountValue: {
+    fontFamily: FONTS.bodySemiBold, fontSize: 27, color: COLORS.green, marginTop: 3,
+    fontVariant: ['tabular-nums'], includeFontPadding: false,
   },
-  trBankCard: {
-    backgroundColor: COLORS.card2, borderRadius: RADIUS.lg, padding: 16,
-    borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)',
-  },
-  trBankLabel: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
-  trBankValue: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text, marginTop: 2 },
-  trClabe: {
-    fontFamily: FONTS.bodySemiBold, fontSize: 19, color: COLORS.text,
-    letterSpacing: 1.2, marginTop: 2,
-  },
-  trCopyHint: { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.green, marginTop: 3 },
-  trAmountRow: {
-    flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
-    marginTop: 14, paddingTop: 12,
-    borderTopWidth: 1, borderTopColor: 'rgba(255,255,255,0.08)',
-  },
-  trAmountLabel: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2 },
-  trAmountValue: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.green },
-  trNotes: {
-    fontFamily: FONTS.body, fontSize: 12.5, color: COLORS.muted2,
-    marginTop: 10, lineHeight: 18,
-  },
+  trCurrency: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: '#C3DCD1' },
+  trBreakdown: { marginTop: 12, paddingTop: 12, borderTopWidth: 1, borderTopColor: '#29453B', gap: 6 },
+  trLine: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'space-between', gap: 5 },
+  trDetail: { fontFamily: FONTS.body, fontSize: 13, color: '#C3D2CC' },
+  trValue: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.text, fontVariant: ['tabular-nums'] },
+  trStepRow: { flexDirection: 'row', alignItems: 'center', gap: 10, marginTop: 22, marginBottom: 10 },
+  trBadge: { width: 26, height: 26, borderRadius: 13, backgroundColor: COLORS.greenMuted, alignItems: 'center', justifyContent: 'center' },
+  trNumber: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.green },
+  trStep: { fontFamily: FONTS.title, fontSize: 16, color: COLORS.text, flex: 1 },
+  trBankCard: { backgroundColor: COLORS.card2, borderRadius: RADIUS.lg, padding: 15, borderWidth: 1, borderColor: '#2B2D2D' },
+  trBankLabel: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: '#ADB5B3' },
+  trBankValue: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text, marginTop: 3 },
+  trCopyBox: { backgroundColor: COLORS.card, padding: 11, gap: 7, borderRadius: 12, marginTop: 6 },
+  trClabe: { fontFamily: FONTS.bodySemiBold, fontSize: 17, color: COLORS.text, fontVariant: ['tabular-nums'] },
+  trCopyRow: { flexDirection: 'row', gap: 6, alignItems: 'center' },
+  trCopyHint: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.green, flexShrink: 1 },
+  trNotes: { fontFamily: FONTS.body, fontSize: 13, color: '#B8BFBD', marginTop: 9, lineHeight: 19 },
   trPick: {
-    height: 128, borderRadius: RADIUS.lg, borderWidth: 1, borderStyle: 'dashed',
-    borderColor: 'rgba(255,255,255,0.22)', alignItems: 'center', justifyContent: 'center',
-    overflow: 'hidden', backgroundColor: COLORS.card2,
+    borderRadius: 16, borderWidth: 1, borderStyle: 'dashed', borderColor: '#509579',
+    alignItems: 'center', padding: 18, backgroundColor: '#101B17', gap: 8,
   },
-  trPickImg:  { width: '100%', height: '100%' },
-  trPickText: { fontFamily: FONTS.body, fontSize: 13.5, color: COLORS.muted2, textAlign: 'center', paddingHorizontal: 16 },
-  trLabel: { fontFamily: FONTS.body, fontSize: 12.5, color: COLORS.muted2, marginTop: 14, marginBottom: 6 },
+  trSelected: { borderStyle: 'solid', padding: 12, backgroundColor: COLORS.card2 },
+  trStatus: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 8, minHeight: 40 },
+  trStatusText: { fontFamily: FONTS.bodySemiBold, color: COLORS.text, fontSize: 14, flexShrink: 1 },
+  trPendingImg: { position: 'absolute', width: '100%', height: 200, opacity: 0 },
+  trActions: { flexDirection: 'row', flexWrap: 'wrap', gap: 8, alignSelf: 'stretch', marginTop: 4 },
+  trAction: {
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6, flexGrow: 1,
+    minHeight: 44, paddingHorizontal: 8, paddingVertical: 8, borderRadius: 12, backgroundColor: COLORS.card,
+  },
+  trActionText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green, flexShrink: 1 },
+  trPickImg: { width: '100%', height: 200 },
+  trPickText: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.green, textAlign: 'center' },
+  trPickHint: { fontFamily: FONTS.body, fontSize: 13, lineHeight: 19, color: '#B8BFBD', textAlign: 'center' },
+  trLabel: { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text, marginTop: 10, marginBottom: 7 },
   trInput: {
-    backgroundColor: COLORS.card2, borderRadius: RADIUS.md,
-    paddingHorizontal: 14, paddingVertical: 12,
-    fontFamily: FONTS.body, fontSize: 15, color: COLORS.text,
-    borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)',
+    backgroundColor: COLORS.card2, borderRadius: RADIUS.md, paddingHorizontal: 14, paddingVertical: 13,
+    fontFamily: FONTS.body, fontSize: 16, color: COLORS.text, borderWidth: 1, borderColor: '#353937',
   },
-  trInputText: { fontFamily: FONTS.body, fontSize: 15, color: COLORS.text },
-  trHint: { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 5 },
+  trDate: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  trInputText: { fontFamily: FONTS.body, fontSize: 15, color: COLORS.text, flex: 1 },
+  trHint: { fontFamily: FONTS.body, fontSize: 12, lineHeight: 18, color: '#ADB5B3', marginTop: 6 },
   trCalWrap: {
     marginTop: 10, borderRadius: RADIUS.lg, overflow: 'hidden',
     borderWidth: 1, borderColor: 'rgba(255,255,255,0.08)',
@@ -1373,12 +1530,13 @@ const s = StyleSheet.create({
     fontFamily: FONTS.body, fontSize: 13, color: COLORS.orange, lineHeight: 19,
   },
   trSubmit: {
+    flexDirection: 'row', justifyContent: 'center', gap: 8,
     backgroundColor: COLORS.green, borderRadius: RADIUS.full,
     paddingVertical: 16, alignItems: 'center', marginTop: 18,
   },
   trSubmitText: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.bg },
   trDisclaimer: {
-    fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2,
-    textAlign: 'center', lineHeight: 18, marginTop: 12,
+    fontFamily: FONTS.body, fontSize: 13, color: '#B8BFBD',
+    textAlign: 'center', lineHeight: 19, marginTop: 12,
   },
 });

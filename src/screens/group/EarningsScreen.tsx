@@ -1,3 +1,4 @@
+import { isPaid } from '../../utils/calculations';
 import { ArrowLeft, Calendar, DollarSign, TrendingUp } from 'lucide-react-native';
 import React, { useEffect, useState } from 'react';
 import {
@@ -137,7 +138,7 @@ export default function GroupEarningsScreen({ navigation }: any) {
                     <Text style={styles.rowClient}>{r.client?.full_name ?? t('groupEarningsScreen.defaultClient')}</Text>
                     <Text style={styles.rowPkg}>{r.quote?.event_type ?? '—'}</Text>
                     <Text style={styles.rowDate}>{r.event_date} {r.event_time ? `· ${r.event_time}` : ''}</Text>
-                    {r.address ? <Text style={styles.rowAddr} numberOfLines={1}>{r.address}</Text> : null}
+                    {isPaid(r.payment_status) && r.address ? <Text style={styles.rowAddr} numberOfLines={1}>{r.address}</Text> : null}
                   </View>
                 </View>
                 <View style={styles.rowRight}>

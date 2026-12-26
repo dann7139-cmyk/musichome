@@ -1,3 +1,4 @@
+import { activeDispatch } from '../../utils/requestVisibility';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
@@ -96,7 +97,7 @@ export function setExpressCarouselCollapsed(collapsed: boolean) {
 
 // ── Main carousel ─────────────────────────────────────────────────────────────
 export default function ExpressCarousel() {
-  const { dispatches, dismiss, expire } = useExpress();
+  const { dispatches, dismiss, expire, minimized, minimize } = useExpress();
   const navigation = useNavigation<any>();
 
   // Hide the carousel entirely while IncomingExpress is covering the screen.
@@ -165,13 +166,6 @@ export default function ExpressCarousel() {
   const dimAnim         = useRef(new Animated.Value(0)).current;
   const prevCount       = useRef(0);
   const flatListRef     = useRef<FlatList<ExpressDispatch>>(null);
-  const scrollOffsetRef = useRef(0);
-
-  // Track JS-thread scroll offset for partial auto-scroll calculations
-  useEffect(() => {
-    const id = scrollX.addListener(({ value }) => { scrollOffsetRef.current = value; });
-    return () => scrollX.removeListener(id);
-  }, [scrollX]);
 
   // Clamp focusedIndex when cards are removed
   useEffect(() => {
@@ -187,6 +181,7 @@ export default function ExpressCarousel() {
     if (was === 0 && now > 0) {
       setVisible(true);
       setFocusedIndex(0);
+      scrollX.setValue(0);
       slideAnim.setValue(SHEET_HEIGHT);
       Animated.parallel([
         Animated.spring(slideAnim, { toValue: 0, tension: 65, friction: 11, useNativeDriver: true }),
@@ -198,17 +193,8 @@ export default function ExpressCarousel() {
         Animated.timing(slideAnim, { toValue: SHEET_HEIGHT, duration: 340, easing: Easing.in(Easing.cubic), useNativeDriver: true }),
         Animated.timing(dimAnim,   { toValue: 0, duration: 280, useNativeDriver: true }),
       ]).start(() => setVisible(false));
-    } else if (now > was && was > 0) {
-      // New card arrived — scroll 65% toward it (Uber-style, non-aggressive)
-      const newIdx  = now - 1;
-      const target  = newIdx * SNAP_INTERVAL;
-      const current = scrollOffsetRef.current;
-      const partial = Math.round(current + (target - current) * 0.65);
-      setTimeout(() => {
-        flatListRef.current?.scrollToOffset({ offset: partial, animated: true });
-      }, 180);
     }
-
+    // No desplazar la tarjeta que se está leyendo al recibir otra.
     prevCount.current = now;
   }, [dispatches.length]);
 
@@ -221,17 +207,22 @@ export default function ExpressCarousel() {
 
   // ── Callbacks ───────────────────────────────────────────────────────────
   const handleCotizar = useCallback((id: string) => {
-    setQuotingId(id);
     const d = dispatches.find(x => x.id === id);
-    navigation.navigate('ProposeRequest', { dispatchId: id, request: d?.request });
-  }, [navigation, dispatches]);
+    if (!d?.request || d.status === 'taken') return;
+    if (!activeDispatch(d)) { expire(id); return; }
+    setQuotingId(id);
+    navigation.navigate('ProposeRequest', { dispatchId: id, request: d.request });
+  }, [navigation, dispatches, expire]);
 
-  // X de la tarjeta: cierra el carrusel completo (mismo mecanismo que Ignorar
-  // por tarjeta — recuperable desde el banner ⚡ del dashboard)
-  const handleCloseAll = useCallback(() => {
-    dispatches.forEach(d => dismiss(d.id));
-  }, [dispatches, dismiss]);
+  // Volver del formulario sin cotizar no debe bloquear las otras tarjetas.
+  useEffect(() => navigation.addListener('focus', () => setQuotingId(null)), [navigation]);
 
+  useEffect(() => {
+    if (collapsed || minimized || isExpressScreenOpen) {
+      setFocusedIndex(0);
+      scrollX.setValue(0);
+    }
+  }, [collapsed, minimized, isExpressScreenOpen, scrollX]);
 
   // Update focused card when scroll settles on a snap point
   const handleMomentumScrollEnd = useCallback((e: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -263,7 +254,7 @@ export default function ExpressCarousel() {
     index,
   }), []);
 
-  if (isExpressScreenOpen || reshowBlocked || collapsed) return null;
+  if (isExpressScreenOpen || reshowBlocked || collapsed || minimized) return null;
   if (!visible && dispatches.length === 0) return null;
 
   const count = dispatches.length;
@@ -288,12 +279,13 @@ export default function ExpressCarousel() {
           <View style={st.headerLeft}>
             <LiveDot />
             <Text style={st.headerTx}>
-              {count === 1 ? '1 solicitud express' : `${count} solicitudes express`}
+              {count === 1 ? '1 solicitud Express' : `${count} solicitudes Express · ${focusedIndex + 1}/${count}`}
             </Text>
           </View>
           {/* X: cierra el carrusel (recuperable desde el banner ⚡ del dashboard) */}
           <Pressable
-            onPress={handleCloseAll}
+            onPress={minimize}
+            accessibilityLabel="Minimizar solicitudes"
             hitSlop={10}
             style={({ pressed }) => [st.headerX, pressed && { opacity: 0.6 }]}
           >
@@ -315,7 +307,8 @@ export default function ExpressCarousel() {
           snapToAlignment="start"
           decelerationRate="fast"
           windowSize={3}
-          removeClippedSubviews={Platform.OS === 'android'}
+          removeClippedSubviews={false}
+          initialNumToRender={3}
           onScroll={Animated.event(
             [{ nativeEvent: { contentOffset: { x: scrollX } } }],
             { useNativeDriver: true }

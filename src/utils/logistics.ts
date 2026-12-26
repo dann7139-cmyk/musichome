@@ -74,12 +74,13 @@ export async function maxExtraHoursAfter(params: {
   groupId:        string;
   eventDate:      string;          // 'YYYY-MM-DD'
   eventTime?:     string | null;   // 'HH:MM' o 'HH:MM:SS'
+  preciseCapacity?: boolean;
   durationHours?: number | null;   // horas contratadas (default 3)
 }): Promise<number> {
   try {
-    if (!params.groupId || !params.eventDate || !params.eventTime) return Infinity;
+    if (!params.groupId || !params.eventDate || !params.eventTime) return params.preciseCapacity ? 0 : Infinity;
     const [h, m] = String(params.eventTime).split(':').map(Number);
-    if (!Number.isFinite(h)) return Infinity;
+    if (!Number.isFinite(h)) return params.preciseCapacity ? 0 : Infinity;
     const start = h + (m || 0) / 60;
     const end   = start + (Number(params.durationHours) || 3);
 
@@ -88,7 +89,7 @@ export async function maxExtraHoursAfter(params: {
       p_from:     params.eventDate,
       p_to:       params.eventDate,
     });
-    if (error || !Array.isArray(data)) return Infinity;
+    if (error || !Array.isArray(data)) return params.preciseCapacity ? 0 : Infinity;
 
     let cap = Infinity;
     for (const row of data as any[]) {
@@ -98,9 +99,10 @@ export async function maxExtraHoursAfter(params: {
       if (bs <= start + 0.01) continue;          // el propio evento o uno anterior
       cap = Math.min(cap, bs - 2 - end);         // 2h de traslado obligatorias
     }
+    if (params.preciseCapacity) return Math.max(0, cap);
     return cap === Infinity ? Infinity : Math.max(0, Math.floor(cap + 1e-9));
   } catch {
-    return Infinity;
+    return params.preciseCapacity ? 0 : Infinity;
   }
 }
 

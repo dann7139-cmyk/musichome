@@ -1,8 +1,13 @@
-import { BarChart2, Bell, ChevronRight, Clock, ExternalLink, MapPin, Navigation, PlayCircle } from 'lucide-react-native';
-import React, { useEffect, useMemo, useState } from 'react';
+import RequestZoneMap from '../../components/requests/RequestZoneMap';
+import { eventCardCenter, approxGroupLocation } from '../../utils/mapUtils';
+import { BarChart2, Bell, ChevronRight, Clock, ExternalLink, MapPin, Navigation, PlayCircle, X } from 'lucide-react-native';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
+  Alert,
+  Image,
   Linking,
+  Modal,
   Pressable,
   RefreshControl,
   ScrollView,
@@ -10,54 +15,15 @@ import {
   Text,
   View,
 } from 'react-native';
+import { Calendar } from 'react-native-calendars';
+import { byStartTime, paymentCaption } from '../../utils/eventCardDetails';
+import EventCardSummary from '../../components/EventCardSummary';
 
-const CAL_DAY_NAMES = ['Dom', 'Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb'];
-
-function CalendarStrip({ events }: { events: any[] }) {
-  const today = new Date();
-  const todayStr = today.toISOString().split('T')[0];
-  const eventDays = new Set(events.map((e: any) => e.event_date).filter(Boolean));
-  const days = Array.from({ length: 30 }, (_, i) => {
-    const d = new Date(today);
-    d.setDate(today.getDate() + i);
-    return d;
-  });
-
-  return (
-    <ScrollView
-      horizontal
-      showsHorizontalScrollIndicator={false}
-      contentContainerStyle={{ paddingHorizontal: SPACING.xl, paddingVertical: 6, gap: 8 }}
-      style={{ marginBottom: 10 }}
-    >
-      {days.map((d) => {
-        const dateStr = d.toISOString().split('T')[0];
-        const hasEvent = eventDays.has(dateStr);
-        const isToday  = dateStr === todayStr;
-        return (
-          <View key={dateStr} style={[
-            styles.calDay,
-            isToday  && styles.calDayToday,
-            hasEvent && styles.calDayEvent,
-          ]}>
-            <Text style={[styles.calDayName, (isToday || hasEvent) && { color: COLORS.green }]}>
-              {CAL_DAY_NAMES[d.getDay()]}
-            </Text>
-            <Text style={[styles.calDayNum, hasEvent && { color: COLORS.text, fontFamily: FONTS.bodySemiBold }]}>
-              {d.getDate()}
-            </Text>
-            {hasEvent && <View style={styles.calDot} />}
-          </View>
-        );
-      })}
-    </ScrollView>
-  );
-}
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { isUpcoming, snapshotNow } from '../../utils/eventFilter';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
-import Badge from '../../components/ui/Badge';
+// Badge ya no se importa aquí: la insignia de estado la pinta EventCardSummary.
 import Particles from '../../components/ui/Particles';
 
 const STATUS_MAP: Record<string, { label: string; variant: any; color: string }> = {
@@ -73,6 +39,44 @@ const STATUS_MAP: Record<string, { label: string; variant: any; color: string }>
 
 const MONTH_SHORT = ['ENE','FEB','MAR','ABR','MAY','JUN','JUL','AGO','SEP','OCT','NOV','DIC'];
 
+// Mismo avatar y misma insignia de cliente frecuente que en la tarjeta del
+// grupo, para que el integrante vea la tarjeta idéntica (pedido 2026-12-22).
+const TIER_CFG: Record<string, { emoji: string; label: string; color: string }> = {
+  bronze: { emoji: '🥉', label: 'Bronce', color: '#CD7F32' },
+  silver: { emoji: '🥈', label: 'Plata',  color: '#B0BEC5' },
+  gold:   { emoji: '🥇', label: 'Oro',    color: '#FFD700' },
+  vip:    { emoji: '💎', label: 'VIP',    color: '#00E5FF' },
+};
+
+function ClientAvatar({ client }: { client: any }) {
+  const initial   = client?.full_name?.charAt(0)?.toUpperCase() ?? '?';
+  const avatarUrl = client?.avatar_url ?? null;
+  const tier      = client?.loyalty_tier ? TIER_CFG[client.loyalty_tier] : null;
+
+  return (
+    <View style={{ alignItems: 'center', gap: 4 }}>
+      <View style={styles.clientAvatar}>
+        {avatarUrl ? (
+          <Image source={{ uri: avatarUrl }} style={styles.clientAvatarImg} />
+        ) : (
+          <Text style={styles.clientAvatarInitial}>{initial}</Text>
+        )}
+      </View>
+      {tier && (
+        <View style={[styles.tierBadge, { borderColor: tier.color + '70', backgroundColor: tier.color + '18' }]}>
+          <Text style={[styles.tierText, { color: tier.color }]}>{tier.emoji} {tier.label}</Text>
+        </View>
+      )}
+    </View>
+  );
+}
+
+// Fecha LOCAL en YYYY-MM-DD (toISOString daría el día de UTC, que en México
+// cambia de día a las 6 pm). Igual que group/GroupEventsScreen.tsx.
+function localDate(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
 export default function MemberEventsScreen({ navigation }: any) {
   const [reservations,    setReservations]    = useState<any[]>([]);
   const [pendingQuotesList, setPendingQuotesList] = useState<any[]>([]);
@@ -82,6 +86,14 @@ export default function MemberEventsScreen({ navigation }: any) {
   const [noGroup,         setNoGroup]         = useState(false);
   const [unreadCount,     setUnreadCount]     = useState(0);
   const [activeTab,       setActiveTab]       = useState<'proximos' | 'pendientes'>('proximos');
+  // 📅 Mismo calendario del mes que ve el dueño del grupo (pedido 2026-12-22).
+  // Los días tachados se LEEN (group_unavailability es de lectura pública) pero
+  // no se pueden tachar desde aquí: esa fecha bloquea las cotizaciones de TODO
+  // el grupo, así que es decisión del dueño — y la RLS solo deja escribir a él.
+  const [blockedDates, setBlockedDates] = useState<Set<string>>(new Set());
+  const [dayModal,     setDayModal]     = useState<string | null>(null);
+  const todayYm = localDate(new Date()).slice(0, 7);
+  const [visibleYm, setVisibleYm] = useState(todayYm);
 
   useEffect(() => { fetchEvents(); }, []);
 
@@ -136,21 +148,31 @@ export default function MemberEventsScreen({ navigation }: any) {
         return;
       }
 
-      const grp = grpRaw as { id: string; name: string };
+      const grp = grpRaw as { id: string; name: string; genre?: string; city?: string; state?: string; profile_image?: string };
       setGroupName(grp.name);
       setNoGroup(false);
+
+      // Días que el dueño tachó: el integrante los ve igual que él, para saber
+      // en qué fechas el grupo no acepta eventos.
+      const { data: bloqueados } = await supabase
+        .from('group_unavailability').select('date').eq('group_id', grp.id);
+      setBlockedDates(new Set((bloqueados ?? []).map((b: any) => b.date)));
 
       // ── Reservas del grupo (join directo a profiles para evitar bloqueos RLS) ──
       const { data: resData, error: resErr } = await supabase
         .from('reservations')
-        .select('id,client_id,group_id,event_date,event_time,address,status,payment_status,total_price,quote_id,event_started_at,break_type,group_arrived_at,notes,created_at,event_request_id,hours_count,client:profiles!client_id(full_name)')
+        // latitude/longitude son las coordenadas PROPIAS de la reserva: sin
+        // ellas el mapa solo salía en eventos venidos de cotización o express,
+        // y en los demás no aparecía nada (mismo arreglo que ba61a73 en la
+        // pantalla del grupo).
+        .select('id,client_id,group_id,event_date,event_time,address,status,payment_status,total_price,quote_id,event_started_at,break_type,group_arrived_at,notes,folio,created_at,event_request_id,hours_count,latitude,longitude,event_lat,event_lng,client:profiles!client_id(full_name,avatar_url,loyalty_tier)')
         .eq('group_id', grp.id)
         .order('event_date', { ascending: true });
 
       // ── Cotizaciones aceptadas (eventos sin reserva creada aún) ─
       const { data: quoteData } = await supabase
         .from('quotes')
-        .select('*, client:profiles!client_id(full_name)')
+        .select('*, client:profiles!client_id(full_name,avatar_url,loyalty_tier)')
         .eq('group_id', grp.id)
         .in('status', ['accepted', 'in_progress', 'completed'])
         .order('event_date', { ascending: true });
@@ -158,7 +180,7 @@ export default function MemberEventsScreen({ navigation }: any) {
       // ── Cotizaciones pendientes (tab Pendientes) ────────────────
       const { data: pendingData } = await supabase
         .from('quotes')
-        .select('*, client:profiles!client_id(full_name)')
+        .select('*, client:profiles!client_id(full_name,avatar_url,loyalty_tier)')
         .eq('group_id', grp.id)
         .in('status', ['pending', 'quoted'])
         .order('created_at', { ascending: false });
@@ -167,7 +189,20 @@ export default function MemberEventsScreen({ navigation }: any) {
       // Si resErr (ej. RLS), continuar con array vacío para mostrar cotizaciones
       const resRows = resErr ? [] : (resData ?? []);
 
-      const merged = resRows.map((r: any) => ({ ...r }));
+      const requestIds = resRows.map(r => r.event_request_id).filter(Boolean);
+      const {data: requests} = requestIds.length
+        ? await supabase.from('event_requests').select('id,latitude,longitude,event_lat,event_lng,genre').in('id', requestIds)
+        : {data: []};
+      const merged = resRows.map((r: any) => {
+        const request = requests?.find(req => req.id === r.event_request_id);
+        const quote = quoteData?.find(q => q.id === r.quote_id);
+        // Se le pasa la reserva COMPLETA: eventCardCenter busca primero sus
+        // propias coordenadas y solo después las de la cotización o la
+        // solicitud express. Antes solo se le daban esas dos, así que una
+        // reserva normal se quedaba sin mapa.
+        return {...r, mapGroup: grp, mapGenre: request?.genre ?? grp.genre,
+          mapCenter: eventCardCenter({...r, quote, event_request: request})};
+      });
 
       // ── Convertir cotizaciones aceptadas a formato unificado ───
       // Solo mostramos las que aún NO tienen una reserva asociada (quote_id match)
@@ -187,6 +222,7 @@ export default function MemberEventsScreen({ navigation }: any) {
           package:    { name: `Cotización · ${q.duration_hours}h`, duration_hours: q.duration_hours },
           _isQuote:   true,
           _quoteData: q,
+          mapGroup: grp, mapGenre: grp.genre, mapCenter: eventCardCenter(q),
         }));
 
       // Ordenar todo por event_date
@@ -222,6 +258,47 @@ export default function MemberEventsScreen({ navigation }: any) {
       historyEvts:   reservations.filter(r => activeSet.has(r.status) && !isUpcoming(r.event_date, r.event_time, nowMs)),
     };
   }, [reservations]);
+
+  // 📅 Cuántos eventos hay por día (futuros / pasados), igual que el grupo.
+  const calDayInfo = useMemo(() => {
+    const m: Record<string, { future: number; past: number }> = {};
+    [...liveEvents, ...upcoming].forEach((r: any) => {
+      if (r.event_date) { (m[r.event_date] ??= { future: 0, past: 0 }).future++; }
+    });
+    [...completedEvts, ...historyEvts].forEach((r: any) => {
+      if (r.event_date) { (m[r.event_date] ??= { future: 0, past: 0 }).past++; }
+    });
+    return m;
+  }, [liveEvents, upcoming, completedEvts, historyEvts]);
+
+  // "este mes" sigue al mes que se está viendo en el calendario, no al actual.
+  const eventStats = useMemo(() => {
+    let total = 0, thisMonth = 0;
+    Object.entries(calDayInfo).forEach(([date, info]) => {
+      const count = info.future + info.past;
+      total += count;
+      if (date.startsWith(visibleYm)) thisMonth += count;
+    });
+    return { total, thisMonth };
+  }, [calDayInfo, visibleYm]);
+
+  const eventsOfDay = useCallback((ds: string) =>
+    reservations.filter((r: any) => r.event_date === ds &&
+      !['cancelled', 'rejected', 'expired'].includes(r.status)).sort(byStartTime),
+  [reservations]);
+  const dayEvents = dayModal ? eventsOfDay(dayModal) : [];
+
+  // Con eventos → abrirlos. Día tachado → explicar quién lo tachó, en vez de
+  // dejar al integrante tocando sin respuesta (o fallar contra la RLS).
+  const onCalDayPress = useCallback((ds: string) => {
+    if (eventsOfDay(ds).length > 0) { setDayModal(ds); return; }
+    if (blockedDates.has(ds)) {
+      Alert.alert(
+        'Día tachado',
+        'El dueño del grupo marcó esta fecha como no disponible: los clientes no pueden cotizar al grupo ese día. Solo él puede quitarla.',
+      );
+    }
+  }, [eventsOfDay, blockedDates]);
 
   if (loading) {
     return (
@@ -310,14 +387,16 @@ export default function MemberEventsScreen({ navigation }: any) {
 
           {/* ── Tab: Próximos eventos ── */}
           {activeTab === 'proximos' && (
-            reservations.length === 0 ? (
-              <View style={styles.emptyState}>
-                <Text style={styles.emptyIcon}>📅</Text>
-                <Text style={styles.emptyTitle}>Sin eventos todavía</Text>
-                <Text style={styles.emptyText}>Los eventos confirmados de tu grupo aparecerán aquí</Text>
-              </View>
-            ) : (
               <>
+                {/* Sin eventos el calendario SÍ se queda: ahí se ven los días
+                    que el dueño tachó, que existen aunque no haya reservas. */}
+                {reservations.length === 0 && (
+                  <View style={styles.emptyState}>
+                    <Text style={styles.emptyIcon}>📅</Text>
+                    <Text style={styles.emptyTitle}>Sin eventos todavía</Text>
+                    <Text style={styles.emptyText}>Los eventos confirmados de tu grupo aparecerán aquí</Text>
+                  </View>
+                )}
                 {/* En curso */}
                 {liveEvents.length > 0 && (
                   <>
@@ -327,40 +406,96 @@ export default function MemberEventsScreen({ navigation }: any) {
                     ))}
                   </>
                 )}
+                {/* 📅 Calendario del mes — el mismo que ve el dueño del grupo:
+                    eventos por día al tocar la fecha y los días tachados a la
+                    vista. Tachar queda solo del lado del dueño. */}
+                <View style={[styles.calStatsRow, { marginTop: liveEvents.length > 0 ? 20 : 0 }]}>
+                  <Text style={[styles.sectionTitle, { marginBottom: 8 }]}>📅 Calendario del grupo</Text>
+                  <View style={styles.calStatsChips}>
+                    <View style={styles.calStatChip}>
+                      <Text style={styles.calStatChipNum}>{eventStats.thisMonth}</Text>
+                      <Text style={styles.calStatChipLbl}>este mes</Text>
+                    </View>
+                    <View style={styles.calStatChip}>
+                      <Text style={styles.calStatChipNum}>{eventStats.total}</Text>
+                      <Text style={styles.calStatChipLbl}>total</Text>
+                    </View>
+                  </View>
+                </View>
+                <View style={styles.monthCalWrap}>
+                  <Calendar
+                    firstDay={1}
+                    onMonthChange={(m: any) => setVisibleYm(`${m.year}-${String(m.month).padStart(2, '0')}`)}
+                    theme={{
+                      backgroundColor: COLORS.card, calendarBackground: COLORS.card,
+                      monthTextColor: COLORS.text, arrowColor: COLORS.green,
+                      textSectionTitleColor: COLORS.muted2,
+                    }}
+                    dayComponent={({ date, state }: any) => {
+                      const ds = date?.dateString ?? '';
+                      const info = calDayInfo[ds];
+                      const blocked = blockedDates.has(ds);
+                      const count = (info?.future ?? 0) + (info?.past ?? 0);
+                      const hasFuture = (info?.future ?? 0) > 0;
+                      return (
+                        <Pressable onPress={() => onCalDayPress(ds)} style={[
+                          styles.mcDay,
+                          hasFuture && styles.mcDayFuture,
+                          !hasFuture && (info?.past ?? 0) > 0 && styles.mcDayPast,
+                          blocked && styles.mcDayBlocked,
+                        ]}>
+                          {count > 0 && (
+                            <View style={[styles.mcBadge, !hasFuture && { backgroundColor: COLORS.muted }]}>
+                              <Text style={styles.mcBadgeTx}>{count}</Text>
+                            </View>
+                          )}
+                          <Text style={[
+                            styles.mcDayTx,
+                            state === 'disabled' && { color: COLORS.muted },
+                            !hasFuture && (info?.past ?? 0) > 0 && { color: COLORS.muted2 },
+                            hasFuture && { color: COLORS.green, fontFamily: FONTS.bodySemiBold },
+                            blocked && styles.mcDayTxBlocked,
+                          ]}>{date?.day}</Text>
+                        </Pressable>
+                      );
+                    }}
+                  />
+                  <View style={styles.mcLegend}>
+                    <View style={styles.mcLegendItem}>
+                      <View style={[styles.mcLegendDot, { backgroundColor: COLORS.green }]} />
+                      <Text style={styles.mcLegendTx}>evento próximo</Text>
+                    </View>
+                    <View style={styles.mcLegendItem}>
+                      <View style={[styles.mcLegendDot, { backgroundColor: COLORS.muted }]} />
+                      <Text style={styles.mcLegendTx}>evento pasado</Text>
+                    </View>
+                    <View style={styles.mcLegendItem}>
+                      <Text style={[styles.mcLegendTx, { color: '#EF5350', textDecorationLine: 'line-through' }]}>15</Text>
+                      <Text style={styles.mcLegendTx}> tachado (no disponible)</Text>
+                    </View>
+                  </View>
+                </View>
+                <Text style={styles.calHint}>
+                  Toca una fecha con número para ver sus eventos · los días tachados los marca el dueño del grupo
+                </Text>
                 {/* Próximos */}
                 {upcoming.length > 0 && (
                   <>
-                    <Text style={[styles.sectionTitle, { marginTop: liveEvents.length > 0 ? 20 : 0 }]}>
+                    <Text style={[styles.sectionTitle, { marginTop: 4 }]}>
                       Próximos · {upcoming.length}
                     </Text>
-                    <CalendarStrip events={upcoming} />
                     {upcoming.map(r => (
                       <EventCard key={r.id} reservation={r} navigation={navigation} />
                     ))}
                   </>
                 )}
-                {/* Historial */}
-                {historyEvts.length > 0 && (
-                  <>
-                    <Text style={[styles.sectionTitle, { marginTop: 20 }]}>Historial · {historyEvts.length}</Text>
-                    {historyEvts.map(r => (
-                      <EventCard key={r.id} reservation={r} navigation={navigation} isPast />
-                    ))}
-                  </>
-                )}
-                {/* Finalizados */}
-                {completedEvts.length > 0 && (
-                  <>
-                    <Text style={[styles.sectionTitle, { marginTop: 20, color: COLORS.green }]}>
-                      ✅ Finalizados · {completedEvts.length}
-                    </Text>
-                    {completedEvts.map(r => (
-                      <EventCard key={r.id} reservation={r} navigation={navigation} />
-                    ))}
-                  </>
-                )}
+                {/* Las listas de "Historial" y "Finalizados" se quitaron
+                    (pedido 2026-12-22): los eventos pasados ya se ven en el
+                    calendario, en gris y con su número, y al tocar el día se
+                    abren igual. Tener la misma lista dos veces solo alargaba
+                    la pantalla. historyEvts/completedEvts siguen contándose
+                    arriba para pintar esos días. */}
               </>
-            )
           )}
 
           {/* ── Tab: Pendientes ── */}
@@ -382,6 +517,34 @@ export default function MemberEventsScreen({ navigation }: any) {
           )}
         </ScrollView>
       </SafeAreaView>
+
+      {/* 📅 Eventos del día que se tocó en el calendario */}
+      <Modal visible={!!dayModal} transparent animationType="slide" onRequestClose={() => setDayModal(null)}>
+        <Pressable style={styles.dayModalBackdrop} onPress={() => setDayModal(null)} />
+        <View style={styles.dayModalSheet}>
+          <View style={styles.dayHandle} />
+          <View style={styles.dayModalHead}>
+            <View style={{ flex: 1 }}>
+              <Text style={styles.dayCount}>{dayEvents.length === 1 ? '1 EVENTO' : `${dayEvents.length} EVENTOS`}</Text>
+              <Text style={styles.dayModalTitle}>
+                {dayModal
+                  ? new Date(dayModal + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'long', day: 'numeric', month: 'long' })
+                  : ''}
+              </Text>
+            </View>
+            <Pressable style={styles.dayClose} accessibilityRole="button" accessibilityLabel="Cerrar agenda del día"
+              onPress={() => setDayModal(null)} hitSlop={8}>
+              <X size={18} color={COLORS.text} />
+            </Pressable>
+          </View>
+          <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ gap: 12, paddingBottom: 10 }} showsVerticalScrollIndicator>
+            {dayEvents.map((r: any) => (
+              <EventCard key={r.id} reservation={r} navigation={navigation}
+                onLeaveDay={() => setDayModal(null)} />
+            ))}
+          </ScrollView>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -417,13 +580,10 @@ function useCountdown(eventDate: string | null, eventTime: string | null) {
   return countdown;
 }
 
-function EventCard({ reservation: r, navigation, isPast }: any) {
+function EventCard({ reservation: r, navigation, isPast, onLeaveDay }: any) {
+  // La fecha ya la arma EventCardSummary; la burbuja de día/mes era de la
+  // tarjeta vieja (la de cotizaciones pendientes la conserva).
   const s       = STATUS_MAP[r.status] ?? STATUS_MAP.pending;
-  const parts   = r.event_date?.split('-') ?? [];
-  const day     = parts[2] ?? '—';
-  const monthIdx = parts[1] ? parseInt(parts[1], 10) - 1 : -1;
-  const month   = monthIdx >= 0 ? MONTH_SHORT[monthIdx] : '—';
-
   const isPaid = r.payment_status === 'paid' || r.payment_status === 'deposit_paid' || r.payment_status === 'fully_paid';
   const isLive = r.status === 'in_progress';
   const isAccepted = r.status === 'accepted' || r.status === 'in_progress' || r.status === 'confirmed' || r.status === 'completed';
@@ -432,6 +592,9 @@ function EventCard({ reservation: r, navigation, isPast }: any) {
   const isExpress = !!r.event_request_id;
 
   const handlePress = async () => {
+    // Cerrar el panel del día antes de navegar: si no, al volver queda abierto
+    // encima de la pantalla.
+    onLeaveDay?.();
     if (r._isQuote) {
       if (isAccepted) {
         // Buscar la reserva real por quote_id para navegar al temporizador
@@ -457,7 +620,7 @@ function EventCard({ reservation: r, navigation, isPast }: any) {
               break_type: null,
               group_arrived_at: null,
               quote: r._quoteData,
-              payment_status: 'paid',
+              payment_status: null,
             },
             readOnly: true,
             userRole: 'talent',
@@ -473,77 +636,71 @@ function EventCard({ reservation: r, navigation, isPast }: any) {
     }
   };
 
+  // Misma tarjeta que ve el dueño del grupo (pedido 2026-12-22): mapa arriba y
+  // EventCardSummary abajo — el MISMO componente, para que no se vuelvan a
+  // separar los diseños con el tiempo. Lo único propio del integrante son los
+  // botones de abajo (ver en vivo / cómo llegar).
   return (
     <Pressable
-      style={[styles.card, r._isQuote && styles.cardQuote, isLive && styles.cardLive, isPast && { opacity: 0.5 }]}
+      style={[
+        styles.evCard,
+        isLive              && styles.evCardLive,
+        isExpress && !isLive && styles.evCardExpress,
+        r.status === 'completed' && styles.evCardCompleted,
+        isPast && { opacity: 0.5 },
+      ]}
       onPress={handlePress}
     >
-      {/* Fecha */}
-      <View style={[styles.dateBubble, { backgroundColor: `${s.color}18`, borderColor: `${s.color}40` }]}>
-        <Text style={[styles.dateDay, { color: s.color }]}>{day}</Text>
-        <Text style={[styles.dateMon, { color: s.color }]}>{month}</Text>
-      </View>
-
-      {/* Contenido */}
-      <View style={styles.cardBody}>
-        <View style={styles.cardTop}>
-          <Text style={styles.clientName} numberOfLines={1}>
-            {r.client?.full_name ?? 'Cliente'}
-          </Text>
-          <View style={{ alignItems: 'flex-end', gap: 4 }}>
-            <Badge label={s.label} variant={s.variant} dot />
-            {isExpress && (
-              <View style={styles.expressBadge}>
-                <Text style={styles.expressBadgeText}>⚡ Express</Text>
-              </View>
-            )}
-          </View>
-        </View>
-        <Text style={styles.pkgName} numberOfLines={1}>
-          {isExpress ? 'Solicitud express' : '—'}
-          {r.hours_count ? ` · ${r.hours_count}h` : ''}
-        </Text>
-        <View style={styles.metaRow}>
-          {r.event_time && (
-            <View style={styles.metaItem}>
-              <Clock size={11} color={COLORS.muted} />
-              <Text style={styles.metaText}>{fmtTime(r.event_time)}</Text>
-            </View>
-          )}
-          {r.address && (
-            <View style={styles.metaItem}>
-              <MapPin size={11} color={COLORS.muted} />
-              <Text style={styles.metaText} numberOfLines={1}>{r.address}</Text>
-            </View>
-          )}
-        </View>
+      {r.mapCenter && (
+        /* centerPhotoUrl = foto del cliente en el punto del evento, igual que
+           en la tarjeta del grupo. */
+        <RequestZoneMap mapId={String(r.id)} center={r.mapCenter} genre={r.mapGenre}
+          typeLabel={isExpress ? '⚡ Express' : '📅 Programada'}
+          groupPhotoUrl={r.mapGroup.profile_image}
+          centerPhotoUrl={r.client?.avatar_url ?? null}
+          userLocation={approxGroupLocation(r.mapGroup.id, r.mapGroup.city, r.mapGroup.state, r.mapCenter)} />
+      )}
+      <EventCardSummary
+        avatar={<ClientAvatar client={r.client} />}
+        name={r.client?.full_name || 'Cliente'}
+        status={{ label: s.label, variant: s.variant }}
+        kind={r._quoteData?.event_type ?? (r._isQuote ? 'Cotización' : null)}
+        origin={!r.mapCenter ? (isExpress ? 'Express' : 'Programada') : undefined}
+        date={r.event_date} time={r.event_time}
+        hours={r._quoteData?.duration_hours ?? r.hours_count}
+        address={isPaid || r._isQuote ? r.address : null}
+        folio={r.folio}
+        countdown={showCountdown ? countdown : null}
+        /* Si el cliente ya pagó o no — sin cantidades (nunca `price`): al
+           integrante le sirve saber que el evento está firme, el dinero lo
+           arregla con el dueño del grupo. */
+        payment={paymentCaption(r.payment_status)
+          || (r.status === 'accepted' ? 'En espera del pago del cliente' : null)}
+        pending={!isPaid}
+      />
+      <View style={styles.evCardFoot}>
         {isLive && (
           <View style={styles.liveBtn}>
             <PlayCircle size={14} color={COLORS.green} />
             <Text style={styles.liveBtnText}>🔴 Evento en curso — Ver en vivo</Text>
           </View>
         )}
-        {showCountdown && countdown ? (
-          <View style={styles.countdownRow}>
-            <Clock size={11} color={COLORS.green} />
-            <Text style={styles.countdownText}>Inicia en: {countdown}</Text>
-          </View>
-        ) : null}
         {isPaid && r.address ? (
           <Pressable
             style={styles.navBtn}
-            onPress={() => Linking.openURL(
-              `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(r.address)}`
-            )}
+            onPress={(e: any) => {
+              e.stopPropagation?.();
+              Linking.openURL(
+                `https://www.google.com/maps/dir/?api=1&destination=${encodeURIComponent(r.address)}`
+              );
+            }}
           >
             <Navigation size={11} color={COLORS.green} />
-            <Text style={styles.navBtnText} numberOfLines={1}>{r.address}</Text>
+            <Text style={styles.navBtnText} numberOfLines={1}>Cómo llegar</Text>
             <ExternalLink size={10} color={COLORS.green} />
           </Pressable>
         ) : null}
       </View>
-
-      <ChevronRight size={16} color={COLORS.muted} />
     </Pressable>
   );
 }
@@ -697,8 +854,8 @@ const styles = StyleSheet.create({
     borderBottomLeftRadius: RADIUS.lg, borderBottomRightRadius: RADIUS.lg,
   },
   liveBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
-  countdownRow: { flexDirection: 'row', alignItems: 'center', gap: 4, marginTop: 4 },
-  countdownText: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.green },
+  // La cuenta regresiva ahora la pinta EventCardSummary ("Inicia en …"), igual
+  // que en la tarjeta del grupo; estos dos estilos ya no se usaban.
 
   expressBadge: {
     backgroundColor: 'rgba(255,179,0,0.15)', borderRadius: 20,
@@ -726,25 +883,81 @@ const styles = StyleSheet.create({
   tabText:       { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2 },
   tabTextActive: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.bg },
 
-  // ── Calendar strip ────────────────────────────────────────
-  calDay: {
-    width: 44, alignItems: 'center' as const, paddingVertical: 8, borderRadius: RADIUS.md,
-    borderWidth: 1, borderColor: 'transparent',
+  // ── Calendario del mes (mismos estilos que group/GroupEventsScreen.tsx) ──
+  // Tarjeta de evento: mismos estilos que group/GroupEventsScreen.tsx (mapa
+  // arriba + resumen abajo). `card`/`cardQuote` se quedan para la tarjeta de
+  // cotizaciones pendientes, que sí es la fila horizontal de siempre.
+  evCard: {
+    backgroundColor: '#060c06', borderRadius: 20, overflow: 'hidden',
+    borderWidth: 1, borderColor: 'rgba(0,230,118,0.35)',
   },
-  calDayToday: {
-    borderColor: `${COLORS.green}50`,
-    backgroundColor: `${COLORS.green}0A`,
+  evCardLive:      { borderColor: `${COLORS.green}60`, backgroundColor: 'rgba(0,230,118,0.06)' },
+  evCardExpress:   { borderColor: `${COLORS.green}40` },
+  evCardCompleted: { borderColor: 'rgba(255,255,255,0.10)' },
+  evCardFoot:      { gap: 8, paddingHorizontal: 15, paddingBottom: 15 },
+  clientAvatar: {
+    width: 40, height: 40, borderRadius: 20,
+    backgroundColor: '#1a1a1a', borderWidth: 1, borderColor: '#2a2a2a',
+    alignItems: 'center', justifyContent: 'center', overflow: 'hidden',
   },
-  calDayEvent: {
-    borderColor: COLORS.green,
-    backgroundColor: `${COLORS.green}15`,
+  clientAvatarImg:     { width: 40, height: 40, borderRadius: 20 },
+  clientAvatarInitial: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.muted2 },
+  tierBadge: {
+    paddingHorizontal: 6, paddingVertical: 2, borderRadius: 20,
+    borderWidth: 1, alignItems: 'center',
   },
-  calDayName: { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted, marginBottom: 4 },
-  calDayNum:  { fontFamily: FONTS.bodyMedium, fontSize: 16, color: COLORS.muted2 },
-  calDot: {
-    width: 5, height: 5, borderRadius: 3,
-    backgroundColor: COLORS.green, marginTop: 4,
+  tierText: { fontFamily: FONTS.bodySemiBold, fontSize: 8.5 },
+
+  calStatsRow:    { flexDirection: 'column' },
+  calStatsChips:  { flexDirection: 'row', gap: 8 },
+  calStatChip:    {
+    flex: 1, flexDirection: 'row', alignItems: 'baseline', justifyContent: 'center', gap: 4,
+    backgroundColor: 'rgba(0,230,118,0.10)', borderWidth: 1, borderColor: 'rgba(0,230,118,0.28)',
+    borderRadius: RADIUS.md, paddingVertical: 8,
   },
+  calStatChipNum: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.green },
+  calStatChipLbl: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.muted2 },
+  monthCalWrap: {
+    backgroundColor: COLORS.card, borderRadius: RADIUS.lg,
+    borderWidth: 1, borderColor: COLORS.border,
+    paddingBottom: 10, marginTop: 10, marginBottom: 14, overflow: 'hidden',
+  },
+  mcDay: {
+    width: 40, height: 40, borderRadius: RADIUS.md,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  mcDayFuture:  { backgroundColor: 'rgba(0,230,118,0.10)', borderWidth: 1, borderColor: 'rgba(0,230,118,0.4)' },
+  mcDayPast:    { backgroundColor: 'rgba(255,255,255,0.05)' },
+  mcDayBlocked: { backgroundColor: 'rgba(239,83,80,0.12)', borderWidth: 1, borderColor: 'rgba(239,83,80,0.4)' },
+  mcDayTx:        { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.text },
+  mcDayTxBlocked: { color: '#EF5350', textDecorationLine: 'line-through' },
+  mcBadge: {
+    position: 'absolute', top: 1, right: 1, zIndex: 2,
+    minWidth: 15, height: 15, borderRadius: 8, paddingHorizontal: 3,
+    backgroundColor: COLORS.green, alignItems: 'center', justifyContent: 'center',
+  },
+  mcBadgeTx:    { fontFamily: FONTS.bodySemiBold, fontSize: 9, color: '#000' },
+  mcLegend:     { flexDirection: 'row', flexWrap: 'wrap', gap: 12, paddingHorizontal: 14, paddingTop: 8, alignItems: 'center' },
+  mcLegendItem: { flexDirection: 'row', alignItems: 'center', gap: 5 },
+  mcLegendDot:  { width: 8, height: 8, borderRadius: 4 },
+  mcLegendTx:   { fontFamily: FONTS.body, fontSize: 10.5, color: COLORS.muted2 },
+  calHint: {
+    fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2,
+    textAlign: 'center', marginBottom: 16,
+  },
+
+  // Panel de los eventos de un día
+  dayModalBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.6)' },
+  dayModalSheet: {
+    maxHeight: '90%',
+    backgroundColor: COLORS.bg, borderTopLeftRadius: 20, borderTopRightRadius: 20,
+    paddingHorizontal: 16, paddingTop: 10, paddingBottom: 30,
+  },
+  dayModalHead:  { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 12 },
+  dayModalTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 19, color: COLORS.text, textTransform: 'capitalize' },
+  dayHandle: { alignSelf: 'center', width: 38, height: 4, borderRadius: 2, backgroundColor: COLORS.border, marginBottom: 14 },
+  dayClose:  { width: 36, height: 36, borderRadius: 18, alignItems: 'center', justifyContent: 'center', backgroundColor: COLORS.card2 },
+  dayCount:  { fontFamily: FONTS.bodySemiBold, fontSize: 11, letterSpacing: 1, color: COLORS.green, marginBottom: 4 },
 
   // Nota de pagos externos
   paymentNote: {

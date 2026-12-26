@@ -7,18 +7,20 @@
  * servidor.
  *
  * Tres bloques, en el orden en que se usan:
- *   1. Tu cuenta para recibir anticipos. Mientras esté incompleta, el cliente
+ *   3. Tu cuenta para recibir anticipos. Mientras esté incompleta, el cliente
  *      no ve siquiera la opción de pagar por transferencia.
- *   2. Comprobantes por revisar, con el desglose de cuánto te quedas y cuánto
+ *   1. Comprobantes por revisar, con el desglose de cuánto te quedas y cuánto
  *      le das al proveedor. Ese desglose SOLO lo ve el admin.
- *   3. Efectivo del evento: quién lo cobra y el registro del cobro.
+ *   2. Efectivo del evento: quién lo cobra y el registro del cobro.
  *
  * MODELO, porque de aquí sale todo lo demás: la comisión se cobra COMPLETA del
  * anticipo, así que lo que se cobre en el evento es ÍNTEGRO del proveedor y el
  * proveedor nunca queda debiendo comisión.
  */
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { depositDate, depositLimit, depositPage, proofWarnings, recentCashFirst, reviewSummary } from "@/shared/adminDeposits";
+import FieldTeam from "@/components/FieldTeam";
 import { supabase } from "@/lib/supabase";
 import { Spinner, EmptyBox, Modal, inputCls, labelCls } from "./ui";
 
@@ -31,6 +33,7 @@ interface Proof {
   group_name: string | null; event_date: string | null;
   total_price: number; currency: string; declared_amount: number;
   minimo_requerido: number; cubre_el_minimo: boolean;
+  transfer_discount?: number; original_total?: number;
   ganancia_proveedor: number | null; mi_comision: number;
   me_quedo: number; le_doy: number; resto_por_cobrar: number;
   anticipo_cubre_comision: boolean; falta_ganancia_registrada: boolean;
@@ -52,10 +55,15 @@ interface BankInfo {
 const money = (n: number | null | undefined, currency = "MXN") =>
   `$${Number(n ?? 0).toLocaleString("es-MX", { minimumFractionDigits: 2 })} ${currency}`;
 
-const fecha = (d: string | null) =>
-  d ? new Date(d).toLocaleDateString("es-MX", { day: "2-digit", month: "short", year: "numeric" }) : "—";
-
-export default function DepositsManager() {
+export default function DepositsManager({ onCount }: { onCount: (count: number) => void }) {
+  const [showCash, setShowCash] = useState(false);
+  const [query, setQuery] = useState("");
+  const [pageNumber, setPageNumber] = useState(1);
+  const queueRef = useRef<HTMLElement>(null);
+  const changePage = (next: number) => {
+    setPageNumber(next);
+    queueRef.current?.scrollIntoView({ block: "start" });
+  };
   const [loading, setLoading] = useState(true);
   const [bank, setBank] = useState<BankInfo | null>(null);
   const [proofs, setProofs] = useState<Proof[]>([]);
@@ -72,6 +80,8 @@ export default function DepositsManager() {
   const [bSaving, setBSaving] = useState(false);
 
   // Modal de revisión del comprobante
+  const [recentCash, setRecentCash] = useState<string | null>(null);
+  const [reviewNotice, setReviewNotice] = useState("");
   const [proofModal, setProofModal] = useState<Proof | null>(null);
   const [verificado, setVerificado] = useState("");
   const [nota, setNota] = useState("");
@@ -84,13 +94,15 @@ export default function DepositsManager() {
   const load = useCallback(async () => {
     const [b, p, c] = await Promise.all([
       supabase.rpc("admin_get_deposit_bank_details"),
-      supabase.rpc("admin_get_pending_deposit_proofs", { p_limit: 50 }),
-      supabase.rpc("admin_get_pending_cash_collections", { p_limit: 50 }),
+      supabase.rpc("admin_get_pending_deposit_proofs", { p_limit: depositLimit }),
+      supabase.rpc("admin_get_pending_cash_collections", { p_limit: depositLimit }),
     ]);
     if ((b.data as { ok?: boolean })?.ok) setBank(b.data as BankInfo);
     if ((p.data as { ok?: boolean })?.ok) setProofs(((p.data as { items?: Proof[] }).items) ?? []);
-    if ((c.data as { ok?: boolean })?.ok) setCash(((c.data as { items?: CashItem[] }).items) ?? []);
+    const items = (c.data as { ok?: boolean })?.ok ? (c.data as { items?: CashItem[] }).items ?? [] : null;
+    if (items) setCash(items);
     setLoading(false);
+    return items;
   }, []);
 
   useEffect(() => { void load(); }, [load]);
@@ -162,7 +174,31 @@ export default function DepositsManager() {
         );
       }
       setProofModal(null); setVerificado(""); setNota("");
-      await load();
+      setRecentCash(null);
+      setReviewNotice("");
+      const items = await load().catch(() => null);
+      if (decision === "approve") {
+        const result = data as { remaining?: number; platform_credited?: number; group_credited?: number };
+        const details = [
+          "Anticipo aprobado.",
+          result.platform_credited != null && "Daricefy conserva " + money(result.platform_credited, proofModal.currency) + ".",
+          result.group_credited != null && "Del anticipo, al proveedor le corresponden " + money(result.group_credited, proofModal.currency) + ".",
+        ];
+        if (result.remaining != null && Number(result.remaining) === 0) {
+          details.push("El cliente ya no debe nada.");
+        } else if (items?.some(it => it.reservation_id === proofModal.reservation_id && it.restante > 0)) {
+          setRecentCash(proofModal.reservation_id);
+          setQuery("");
+          setShowCash(true);
+          details.push("Elige quién cobra el saldo en la reserva destacada.");
+        } else {
+          details.push("Actualiza Efectivo para consultar el saldo pendiente.");
+        }
+        setReviewNotice(details.filter(Boolean).join(" "));
+        changePage(1);
+      } else if (!items) {
+        setReviewNotice("Comprobante rechazado. Actualiza la lista de pendientes.");
+      }
     } catch (e) {
       alert(e instanceof Error ? e.message : "Error desconocido");
     } finally {
@@ -221,10 +257,137 @@ export default function DepositsManager() {
     }
   };
 
+  useEffect(() => {
+    if (!loading) onCount(proofs.length + cash.length);
+  }, [onCount, loading, proofs.length, cash.length]);
+
   if (loading) return <Spinner />;
+  const proofPage = depositPage(proofs, query, pageNumber);
+  const summary = proofModal ? reviewSummary(proofModal, verificado) : null;
+  const cashPage = depositPage(recentCashFirst(cash, recentCash), query, pageNumber);
+  const page = showCash ? cashPage : proofPage;
+  const count = showCash ? cash.length : proofs.length;
 
   return (
     <div className="space-y-6">
+      <section ref={queueRef} className="min-w-0 scroll-mt-24 space-y-3">
+        <div className="grid grid-cols-2 gap-1 rounded-xl border border-brand-border bg-brand-card p-1">
+          {[false, true].map(isCash => (
+            <button key={String(isCash)} aria-pressed={isCash === showCash}
+              onClick={() => { setRecentCash(null); setReviewNotice(""); setShowCash(isCash); setPageNumber(1); setQuery(""); }}
+              className={`min-h-11 rounded-lg px-2 text-sm font-semibold ${isCash === showCash ? "bg-brand-green/10 text-brand-green" : "text-brand-muted hover:text-white"}`}>
+              {isCash ? "Efectivo" : "Por revisar"} · {isCash ? cash.length : proofs.length}
+            </button>
+          ))}
+        </div>
+        {reviewNotice && <p role="status" className="rounded-xl bg-brand-green/10 p-3 text-sm text-white">{reviewNotice}</p>}
+        <p className="text-sm text-brand-muted">{showCash
+          ? "Elige quién cobrará el efectivo del proveedor. Registra el cobro al terminar el evento."
+          : "Comprobantes pendientes de verificación bancaria."}</p>
+        {count > 0 && (
+          <input type="search" aria-label="Buscar pendientes" className={inputCls} value={query}
+            placeholder={showCash ? "Cliente, proveedor o fecha" : "Cliente, proveedor, folio o fecha"}
+            onChange={event => { setQuery(event.target.value); setPageNumber(1); }} />
+        )}
+        {count >= depositLimit && <p className="text-xs text-brand-muted">Se muestran los primeros {depositLimit} pendientes. Actualiza después de revisarlos.</p>}
+        {page.count === 0 ? (
+          <EmptyBox icon="🧾" text={count ? "Sin coincidencias" : showCash ? "Sin efectivo pendiente por cobrar" : "Sin comprobantes por revisar"} />
+        ) : !showCash ? (
+          <div className="divide-y divide-brand-border overflow-hidden rounded-2xl border border-brand-border bg-brand-card">
+            {proofPage.rows.map(d => (
+              <button key={d.proof_id}
+                onClick={() => { setProofModal(d); setVerificado(String(d.declared_amount)); setNota(""); }}
+                className="flex w-full items-center gap-3 px-3 py-3 text-left hover:bg-brand-green/5 sm:px-4">
+                <span className="grid min-w-0 flex-1 gap-1 sm:grid-cols-2 sm:items-center">
+                  <span className="min-w-0">
+                    <span className="block truncate text-sm font-semibold text-white">{d.client_name || "Cliente"}</span>
+                    <span className="block truncate text-xs text-brand-muted">{d.group_name || "Proveedor"}</span>
+                  </span>
+                  <span className="break-words text-xs text-brand-muted">
+                    {depositDate(d.event_date)}{d.folio && " · " + d.folio}
+                    {proofWarnings(d).length > 0 && <span className="block text-yellow-400">Con observaciones</span>}
+                  </span>
+                </span>
+                <span className="shrink-0 rounded-lg bg-brand-green/10 px-3 py-2 text-xs font-semibold text-brand-green">Revisar</span>
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="grid gap-3 lg:grid-cols-2">
+            {cashPage.rows.map((it) => (
+              <div key={it.reservation_id} className={`min-w-0 space-y-2 rounded-2xl border bg-brand-card p-4 ${recentCash === it.reservation_id ? "border-brand-green" : "border-brand-border"}`}>
+                {recentCash === it.reservation_id && <p className="text-xs font-semibold text-brand-green">Anticipo aprobado</p>}
+                <div className="flex items-center justify-between">
+                  <p className="font-semibold text-white">{it.group_name ?? "Proveedor"}</p>
+                  <span className="text-xs text-brand-muted">{depositDate(it.event_date)}</span>
+                </div>
+                <p className="text-xs text-brand-muted">{it.client_name ?? "Cliente"}</p>
+                <p className="text-lg font-bold text-brand-green">Falta cobrar · {money(it.restante, it.currency)}</p>
+                <p className="text-xs text-brand-muted">{it.collector === "admin"
+                  ? "Cobra Daricefy. Entrega todo el efectivo al proveedor."
+                  : "El proveedor cobra el saldo y se queda con todo el efectivo."}</p>
+                <p className="text-xs text-brand-muted">
+                  Total {money(it.total_price, it.currency)} · anticipo {money(it.deposit_amount, it.currency)}
+                </p>
+
+                <div className="flex gap-2">
+                  <button
+                    onClick={() => void marcarCobrador(it, "group")}
+                    disabled={busyId === it.reservation_id}
+                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${it.collector !== "admin" ? "bg-brand-green text-black" : "border border-brand-border text-brand-muted"}`}
+                  >
+                    Cobra el proveedor
+                  </button>
+                  <button
+                    onClick={() => {
+                      if (it.collector !== "admin" || window.confirm("¿Vas a cobrar personalmente? Si hay un trabajador asignado, perderá el encargo.")) {
+                        void marcarCobrador(it, "admin");
+                      }
+                    }}
+                    disabled={busyId === it.reservation_id}
+                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${it.collector === "admin" ? "bg-brand-green/10 text-brand-green" : "border border-brand-border text-brand-muted"}`}
+                  >
+                    Voy yo
+                  </button>
+                </div>
+
+                <FieldTeam mode="cash" revision={it} key={it.collector} reservation={it.reservation_id}
+                  refresh={async () => { await load(); }} />
+                {it.ya_termino ? (
+                  <div className="flex gap-2 pt-1">
+                    <button
+                      onClick={() => void registrarCobro(it, "admin")}
+                      disabled={busyId === it.reservation_id}
+                      className="flex-1 rounded-lg bg-brand-green px-3 py-1.5 text-xs font-bold text-black disabled:opacity-50"
+                    >
+                      Lo cobré yo
+                    </button>
+                    <button
+                      onClick={() => void registrarCobro(it, "group")}
+                      disabled={busyId === it.reservation_id}
+                      className="flex-1 rounded-lg border border-brand-border px-3 py-1.5 text-xs font-medium text-brand-muted disabled:opacity-50"
+                    >
+                      Lo cobró el proveedor
+                    </button>
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-brand-muted">
+                    El cobro se registra cuando el evento termine
+                  </p>
+                )}
+              </div>
+            ))}
+          </div>
+        )}
+        {page.pages > 1 && (
+          <div className="flex items-center justify-between text-sm">
+            <button disabled={page.page === 1} onClick={() => changePage(page.page - 1)} className="py-3 text-brand-green disabled:opacity-40">Anterior</button>
+            <span className="text-brand-muted">{page.page} / {page.pages}</span>
+            <button disabled={page.page === page.pages} onClick={() => changePage(page.page + 1)} className="py-3 text-brand-green disabled:opacity-40">Siguiente</button>
+          </div>
+        )}
+      </section>
+
       {/* ── 1. Tu cuenta ── */}
       <section className="space-y-2">
         <h3 className="text-sm font-semibold text-white">Tu cuenta para recibir anticipos</h3>
@@ -261,164 +424,6 @@ export default function DepositsManager() {
         </div>
       </section>
 
-      {/* ── 2. Comprobantes por revisar ── */}
-      <section className="space-y-2">
-        <h3 className="text-sm font-semibold text-white">Comprobantes por revisar</h3>
-        <p className="text-xs text-brand-muted">
-          Cotéjalos contra tu banco antes de aprobar. El importe que vale es el que
-          tú verifiques, no el que el cliente escribió.
-        </p>
-        {proofs.length === 0 ? (
-          <EmptyBox icon="🧾" text="Sin comprobantes por revisar" />
-        ) : (
-          <div className="grid gap-3 lg:grid-cols-2">
-            {proofs.map((d) => (
-              <div key={d.proof_id} className="space-y-2 rounded-2xl border border-brand-border bg-brand-card p-4">
-                <div className="flex items-center justify-between">
-                  <p className="font-semibold text-white">{d.client_name ?? "Cliente"}</p>
-                  <span className="text-xs text-brand-muted">{fecha(d.event_date)}</span>
-                </div>
-                <p className="text-xs text-brand-muted">{d.group_name ?? "Proveedor"}</p>
-                {/* sql/779 — es el concepto que el cliente puso en la
-                    transferencia: con esto se cotejan los movimientos del
-                    estado de cuenta contra un evento concreto. */}
-                {d.folio && (
-                  <p className="text-xs font-bold text-brand-green">Referencia: {d.folio}</p>
-                )}
-                <p className="text-lg font-bold text-white">{money(d.declared_amount, d.currency)}</p>
-                <p className="text-xs text-brand-muted">
-                  Total {money(d.total_price, d.currency)} · mínimo {money(d.minimo_requerido, d.currency)}
-                </p>
-
-                {/* Desglose: sólo lo ve el admin */}
-                <div className="space-y-1 rounded-lg bg-brand-bg p-2.5 text-xs">
-                  <div className="flex justify-between">
-                    <span className="text-brand-muted">Ganancia del proveedor</span>
-                    <span className="text-white">{money(d.ganancia_proveedor, d.currency)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="font-semibold text-brand-green">Me quedo</span>
-                    <span className="font-semibold text-brand-green">{money(d.me_quedo, d.currency)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="font-semibold text-white">Le doy al proveedor</span>
-                    <span className="font-semibold text-white">{money(d.le_doy, d.currency)}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-brand-muted">Resto a cobrar en el evento</span>
-                    <span className="text-brand-muted">{money(d.resto_por_cobrar, d.currency)}</span>
-                  </div>
-                  <p className="pt-1 text-[11px] text-brand-muted">Ese resto es completo del proveedor</p>
-                </div>
-
-                {!d.cubre_el_minimo && (
-                  <p className="rounded-lg bg-yellow-400/10 px-2.5 py-1.5 text-xs text-yellow-400">
-                    ⚠️ No alcanza el mínimo
-                  </p>
-                )}
-                {d.falta_ganancia_registrada && (
-                  <p className="rounded-lg bg-red-500/10 px-2.5 py-1.5 text-xs text-red-400">
-                    ⚠️ La reserva no trae la ganancia del proveedor: no se puede aprobar
-                  </p>
-                )}
-                {!d.anticipo_cubre_comision && !d.falta_ganancia_registrada && (
-                  <p className="rounded-lg bg-yellow-400/10 px-2.5 py-1.5 text-xs text-yellow-400">
-                    ⚠️ El anticipo no alcanza a cubrir tu comisión
-                  </p>
-                )}
-                {d.transfer_reference && (
-                  <p className="text-xs text-brand-muted">Referencia: {d.transfer_reference}</p>
-                )}
-                {d.client_note && <p className="text-xs italic text-brand-muted">“{d.client_note}”</p>}
-
-                <div className="flex gap-2 pt-1">
-                  <button
-                    onClick={() => void verComprobante(d.receipt_path)}
-                    className="rounded-lg border border-brand-border px-3 py-1.5 text-xs font-medium text-brand-muted"
-                  >
-                    Ver comprobante
-                  </button>
-                  <button
-                    onClick={() => { setProofModal(d); setVerificado(String(d.declared_amount)); setNota(""); }}
-                    className="rounded-lg bg-brand-green px-3 py-1.5 text-xs font-bold text-black"
-                  >
-                    Revisar
-                  </button>
-                </div>
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
-      {/* ── 3. Efectivo del evento ── */}
-      <section className="space-y-2">
-        <h3 className="text-sm font-semibold text-white">Efectivo del evento</h3>
-        <p className="text-xs text-brand-muted">
-          Tu comisión ya la cobraste completa del anticipo, así que este efectivo es
-          íntegro del proveedor. Elige quién lo cobra y, al terminar, regístralo.
-        </p>
-        {cash.length === 0 ? (
-          <EmptyBox icon="💵" text="Sin efectivo pendiente" />
-        ) : (
-          <div className="grid gap-3 lg:grid-cols-2">
-            {cash.map((it) => (
-              <div key={it.reservation_id} className="space-y-2 rounded-2xl border border-brand-border bg-brand-card p-4">
-                <div className="flex items-center justify-between">
-                  <p className="font-semibold text-white">{it.group_name ?? "Proveedor"}</p>
-                  <span className="text-xs text-brand-muted">{fecha(it.event_date)}</span>
-                </div>
-                <p className="text-xs text-brand-muted">{it.client_name ?? "Cliente"}</p>
-                <p className="text-lg font-bold text-brand-green">{money(it.restante, it.currency)}</p>
-                <p className="text-xs text-brand-muted">
-                  Total {money(it.total_price, it.currency)} · anticipo {money(it.deposit_amount, it.currency)}
-                </p>
-
-                <div className="flex gap-2">
-                  <button
-                    onClick={() => void marcarCobrador(it, "group")}
-                    disabled={busyId === it.reservation_id}
-                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${it.collector !== "admin" ? "bg-brand-green text-black" : "border border-brand-border text-brand-muted"}`}
-                  >
-                    Cobra el proveedor
-                  </button>
-                  <button
-                    onClick={() => void marcarCobrador(it, "admin")}
-                    disabled={busyId === it.reservation_id}
-                    className={`flex-1 rounded-lg px-3 py-1.5 text-xs font-medium disabled:opacity-50 ${it.collector === "admin" ? "bg-brand-green text-black" : "border border-brand-border text-brand-muted"}`}
-                  >
-                    Voy yo
-                  </button>
-                </div>
-
-                {it.ya_termino ? (
-                  <div className="flex gap-2 pt-1">
-                    <button
-                      onClick={() => void registrarCobro(it, "admin")}
-                      disabled={busyId === it.reservation_id}
-                      className="flex-1 rounded-lg bg-brand-green px-3 py-1.5 text-xs font-bold text-black disabled:opacity-50"
-                    >
-                      Lo cobré yo
-                    </button>
-                    <button
-                      onClick={() => void registrarCobro(it, "group")}
-                      disabled={busyId === it.reservation_id}
-                      className="flex-1 rounded-lg border border-brand-border px-3 py-1.5 text-xs font-medium text-brand-muted disabled:opacity-50"
-                    >
-                      Lo cobró el proveedor
-                    </button>
-                  </div>
-                ) : (
-                  <p className="text-[11px] text-brand-muted">
-                    El cobro se registra cuando el evento termine
-                  </p>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
-      </section>
-
       {/* ── Modal: cuenta bancaria ── */}
       <Modal open={bankModal} onClose={() => setBankModal(false)} title="Cuenta para recibir anticipos">
         <p className="mb-3 text-xs text-brand-muted">
@@ -445,59 +450,56 @@ export default function DepositsManager() {
 
       {/* ── Modal: revisar comprobante ── */}
       <Modal open={!!proofModal} onClose={() => setProofModal(null)} title="Revisar anticipo">
-        {proofModal && (
+        {proofModal && summary && (
           <>
-            <p className="mb-3 text-xs text-brand-muted">
-              {proofModal.client_name ?? "Cliente"} · total {money(proofModal.total_price, proofModal.currency)}
-              <br />Declaró {money(proofModal.declared_amount, proofModal.currency)} · mínimo {money(proofModal.minimo_requerido, proofModal.currency)}
-              {/* sql/779 — aquí es donde se escribe el importe verificado con
-                  el banco abierto al lado, así que la referencia tiene que
-                  estar a la vista en este mismo punto. */}
-              {proofModal.folio && (
-                <>
-                  <br /><span className="font-bold text-brand-green">Referencia: {proofModal.folio}</span>
-                  {proofModal.transfer_reference ? ` · rastreo ${proofModal.transfer_reference}` : ""}
-                </>
-              )}
-            </p>
-
-            {/* Se recalcula con lo que escribas abajo */}
-            {(() => {
-              const v = Number(verificado);
-              const ok = !!verificado && Number.isFinite(v) && v > 0;
-              const leDoy = ok ? Math.round((v - proofModal.mi_comision) * 100) / 100 : 0;
-              const resto = ok ? Math.round((proofModal.total_price - v) * 100) / 100 : 0;
-              return (
-                <div className="mb-3 space-y-1 rounded-lg bg-brand-bg p-2.5 text-xs">
-                  <div className="flex justify-between">
-                    <span className="font-semibold text-brand-green">Me quedo</span>
-                    <span className="font-semibold text-brand-green">{money(proofModal.mi_comision, proofModal.currency)}</span>
+            <div className="mb-3 space-y-1.5 break-words text-sm text-brand-muted">
+              <div className="flex items-start justify-between gap-2">
+                <p className="min-w-0 font-semibold text-white">{proofModal.client_name || "Cliente"} · {proofModal.group_name || "Proveedor"}</p>
+                <button type="button" disabled={revSaving} onClick={() => setProofModal(null)}
+                  className="shrink-0 rounded-lg border border-brand-border px-3 py-2 text-xs font-medium text-white">
+                  Cerrar
+                </button>
+              </div>
+              <p>Evento · {depositDate(proofModal.event_date)}</p>
+              <div className="space-y-2 rounded-xl bg-brand-bg p-3">
+                {summary.event.map(([label, value], index) => (
+                  <div key={label} className="flex flex-wrap justify-between gap-1">
+                    <span>{label}</span>
+                    <strong className={index === 2 ? "text-brand-green" : "text-white"}>{value}</strong>
                   </div>
-                  <div className="flex justify-between">
-                    <span className="font-semibold text-white">Le doy al proveedor</span>
-                    <span className="font-semibold text-white">{ok ? money(leDoy, proofModal.currency) : "—"}</span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-brand-muted">Resto a cobrar en el evento</span>
-                    <span className="text-brand-muted">{ok ? money(resto, proofModal.currency) : "—"}</span>
-                  </div>
-                  {ok && leDoy < 0 && (
-                    <p className="pt-1 text-yellow-400">
-                      ⚠️ Ese importe no cubre tu comisión de {money(proofModal.mi_comision, proofModal.currency)}
-                    </p>
-                  )}
-                </div>
-              );
-            })()}
-
-            <button
-              onClick={() => void verComprobante(proofModal.receipt_path)}
-              className="mb-3 w-full rounded-lg border border-brand-border py-2 text-xs font-medium text-brand-muted"
-            >
-              Ver el comprobante otra vez
-            </button>
-
-            <label className={labelCls}>Importe que verificaste en el banco *</label>
+                ))}
+                {summary.warning && <p className="text-xs text-yellow-400">{summary.warning}</p>}
+                {summary.split.length > 0 && (
+                  <>
+                    <p className="border-t border-brand-border pt-2 font-semibold text-white">Del anticipo, si lo apruebas</p>
+                    {summary.split.map(([label, value]) => (
+                      <div key={label} className="flex flex-wrap justify-between gap-1">
+                        <span>{label}</span><strong className="text-white">{value}</strong>
+                      </div>
+                    ))}
+                    <p className="text-xs leading-5">{summary.next}</p>
+                  </>
+                )}
+              </div>
+              {proofModal.folio && <p className="font-semibold text-brand-green">Concepto · {proofModal.folio}</p>}
+              {proofModal.transfer_reference && <p>Rastreo · {proofModal.transfer_reference}</p>}
+              <button onClick={() => void verComprobante(proofModal.receipt_path)}
+                className="w-full rounded-lg border border-brand-border py-2.5 font-semibold text-brand-green">
+                Ver comprobante
+              </button>
+              {proofWarnings(proofModal).map(msg => <p className="text-xs text-yellow-400" key={msg}>{msg}</p>)}
+              <details className="space-y-1 py-1 text-xs">
+                <summary className="cursor-pointer py-2 text-sm font-medium text-brand-green">Ver más detalles</summary>
+                {proofModal.transferred_at && <p>Transferencia declarada · {depositDate(proofModal.transferred_at)}</p>}
+                {proofModal.transfer_discount === 100 && proofModal.original_total != null &&
+                  <p>Original {money(proofModal.original_total, proofModal.currency)} · Daricefy cubre $100 MXN si se aprueba.</p>}
+                <p>Mínimo · {money(proofModal.minimo_requerido, proofModal.currency)}</p>
+                <p>Total del proveedor · {proofModal.ganancia_proveedor == null ? "—" : money(proofModal.ganancia_proveedor, proofModal.currency)}</p>
+                {proofModal.client_note && proofModal.client_note !== "daricefy:transfer100" && <p>Nota del cliente · {proofModal.client_note}</p>}
+              </details>
+              <p className="text-xs">El cliente reportó {money(proofModal.declared_amount, proofModal.currency)}. Comprueba el depósito en tu banco antes de aprobar.</p>
+            </div>
+            <label className={labelCls}>¿Cuánto recibiste en el banco? *</label>
             <input className={inputCls} value={verificado} onChange={(e) => setVerificado(e.target.value)} inputMode="decimal" placeholder="Ej. 5000" />
             <label className={`${labelCls} mt-3`}>Nota (obligatoria si rechazas)</label>
             <input className={inputCls} value={nota} onChange={(e) => setNota(e.target.value)} placeholder="Ej. no encuentro el depósito" />

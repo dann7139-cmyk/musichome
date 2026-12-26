@@ -156,13 +156,13 @@ export function ClientProposalProvider({
         .order('created_at', { ascending: true });
 
       if (props && props.length > 0) {
-        const ownerIds = [...new Set((props as any[]).map((p: any) => p.group_owner_id))];
+        const providerIds = [...new Set((props as any[]).map((p: any) => p.group_id))];
         const { data: groups } = await supabase
           .from('groups')
-          .select('id, owner_id, name, genre, profile_image, city, state')
-          .in('owner_id', ownerIds);
-        const groupByOwner: Record<string, any> = Object.fromEntries(
-          (groups ?? []).map((g: any) => [g.owner_id, g])
+          .select('id, owner_id, name, genre, profile_image, country, city, state')
+          .in('id', providerIds);
+        const groupById: Record<string, any> = Object.fromEntries(
+          (groups ?? []).map((g: any) => [g.id, g])
         );
         expressAll = (props as any[]).map(p => ({
           id:             p.id,
@@ -171,7 +171,7 @@ export function ClientProposalProvider({
           group_owner_id: p.group_owner_id,
           proposal_data:  p.proposal_data ?? {},
           created_at:     p.created_at,
-          group:          groupByOwner[p.group_owner_id] ?? null,
+          group:          groupById[p.group_id] ?? null,
           request:        reqMap[p.request_id] ?? null,
           kind:           'express' as const,
         }));

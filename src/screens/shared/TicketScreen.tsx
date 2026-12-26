@@ -129,14 +129,22 @@ function InfoRow({ icon, value, gold }: { icon: string; value: string; gold?: bo
 export default function TicketScreen({ navigation, route }: any) {
   const { t } = useTranslation();
   const GENRE_MAP = getGenreMap(t);
-  // senderName (opcional): nombre del comprador para "De:" (lo pasa QuotePayment).
+  // senderName (opcional): nombre del comprador para "De:".
+  //
+  // CORRECCION DEL COMENTARIO ANTERIOR (2026-10-31): decia que lo pasaba
+  // QuotePayment, y no es cierto — NINGUNA de las tres llamadas a
+  // navigate('Ticket') lo manda (ReservationsScreen x2 y AdminTicketSearch).
+  // Se conserva el parámetro porque sigue siendo válido y tiene prioridad si
+  // algún día alguien lo pasa, pero el camino real es el respaldo de abajo:
+  // `r.client?.full_name`, que ahora sí llega porque las dos consultas de
+  // ReservationsScreen piden `client:profiles!client_id(full_name)`.
   const { reservation: r, senderName } = route.params as { reservation: any; senderName?: string };
 
-  const ticketRef = useRef<View>(null);
+  const ticketRef = useRef<React.ComponentRef<typeof View>>(null);
   // Canvas oculto usado solo para exportar: mismo ticket, renderizado dentro
   // de un cuadro 1:1 con margen blanco, para poder capturarlo a 10×10 cm
   // @ 300dpi sin alterar el diseño angosto que se ve en pantalla.
-  const exportRef = useRef<View>(null);
+  const exportRef = useRef<React.ComponentRef<typeof View>>(null);
   // Caja de regalo: si la reserva ES regalo (el cliente lo marcó al comprar),
   // el ticket sale ARMADO — De/Para/mensaje reales, sin nada que editar
   // (el admin solo lo descarga). El toggle manual queda solo para

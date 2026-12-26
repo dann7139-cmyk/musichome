@@ -1,3 +1,4 @@
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import { LinearGradient } from 'expo-linear-gradient';
 import { Lock, Mail } from 'lucide-react-native';
 import * as WebBrowser from 'expo-web-browser';
@@ -148,9 +149,7 @@ export default function LoginScreen({ navigation }: any) {
               <Animated.View style={{ opacity: logoFade, transform: [{ translateY: logoY }], alignItems: 'center' }}>
                 {/* Marca (2026-09-05) — el logo real, igual que en SplashScreen.tsx */}
                 <Image source={require('../../../assets/images/icon.png')} style={styles.logoMark} resizeMode="contain" />
-                <Text style={styles.logoText} adjustsFontSizeToFit numberOfLines={1}>
-                  Darice<Text style={styles.logoGreen}>fy</Text>
-                </Text>
+                <DaricefyWordmark width={156} color={COLORS.text} />
               </Animated.View>
             </View>
 
@@ -245,12 +244,6 @@ const styles = StyleSheet.create({
   // Hero
   hero: { alignItems: 'center', marginBottom: 36 },
   logoMark: { width: 56, height: 56, marginBottom: 12 },
-  logoText: {
-    fontFamily: FONTS.title, fontSize: 28,
-    color: COLORS.text, letterSpacing: -0.5,
-    textAlign: 'center', width: '100%',
-  },
-  logoGreen: { color: COLORS.green },
 
   // Form card
   card: {

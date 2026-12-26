@@ -8,7 +8,10 @@
 /**
  * «Arma mi fiesta» visible en la interfaz.
  *
- * DESACTIVADA para el primer lanzamiento público (decisión del 2026-10-31).
+ * ACTIVADA el 2026-12-26 a petición del usuario. Estuvo apagada desde el
+ * 2026-10-31 para el primer lanzamiento público; el flujo se completó después
+ * (Fase 3 conectada, coordinación de cotizaciones y paquetes del cliente), así
+ * que vuelve a la interfaz.
  *
  * Qué apaga: ÚNICAMENTE los tres accesos visibles al usuario.
  *   1. HomeScreen — tarjeta «Arma mi fiesta»     → PartyBuilder
@@ -24,6 +27,6 @@
  *     tocan. Los borradores guardados siguen ahí y se recuperan al reactivar.
  *   · Las tablas party_proposals y party_proposal_items no se tocan.
  *
- * Para reactivarlo: poner `true` aquí. No hace falta nada más.
+ * Para volver a esconderlo: poner `false` aquí. No hace falta nada más.
  */
-export const ARMA_MI_FIESTA_VISIBLE = false;
+export const ARMA_MI_FIESTA_VISIBLE = true;

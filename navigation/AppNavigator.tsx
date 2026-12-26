@@ -1,3 +1,4 @@
+import DaricefyWordmark from '../src/components/DaricefyWordmark';
 import { NavigationContainer, useNavigationContainerRef } from '@react-navigation/native';
 import { createBottomTabNavigator } from '@react-navigation/bottom-tabs';
 import { createNativeStackNavigator } from '@react-navigation/native-stack';
@@ -26,6 +27,7 @@ import Reanimated, {
 } from 'react-native-reanimated';
 import { COLORS, FONTS } from '../src/config/theme';
 import { supabase } from '../src/config/supabase';
+import { quoteDestination } from '../src/utils/quoteDestinations';
 import { useAuth } from '../src/context/AuthContext';
 import { GroupBadgesProvider, useGroupBadges } from '../src/context/GroupBadgesContext';
 import { ClientBadgesProvider, useClientBadges } from '../src/context/ClientBadgesContext';
@@ -93,6 +95,7 @@ import PartyNeedsScreen from '../src/screens/client/PartyNeedsScreen';
 // "Tu propuesta" — paso 3 de Arma mi fiesta. Va en los MISMOS 4 stacks que
 // PartyNeeds porque es su destino directo; si faltara uno, ese rol crashearia
 // al tocar "Continuar".
+import PartyResultScreen from '../src/screens/client/PartyResultScreen';
 import PartyProposalScreen from '../src/screens/client/PartyProposalScreen';
 import MyEventScreen from '../src/screens/client/MyEventScreen';
 import ClientQuoteDetailScreen from '../src/screens/client/ClientQuoteDetailScreen';
@@ -319,57 +322,21 @@ function PulsingDot({ delay }: { delay: number }) {
 function SplashLoader() {
   const fadeAnim   = useRef(new Animated.Value(0)).current;
   const scaleAnim  = useRef(new Animated.Value(0.88)).current;
-  const rotateAnim = useRef(new Animated.Value(0)).current;
-  const pulseAnim  = useRef(new Animated.Value(1)).current;
 
   useEffect(() => {
-    Animated.parallel([
-      Animated.timing(fadeAnim,  { toValue: 1, duration: 900, easing: Easing.out(Easing.ease), useNativeDriver: true }),
+    const entrance = Animated.parallel([
+      Animated.timing(fadeAnim, { toValue: 1, duration: 600, easing: Easing.out(Easing.ease), useNativeDriver: true }),
       Animated.spring(scaleAnim, { toValue: 1, tension: 60, friction: 7, useNativeDriver: true }),
-    ]).start();
-
-    Animated.loop(
-      Animated.timing(rotateAnim, { toValue: 1, duration: 14000, easing: Easing.linear, useNativeDriver: true })
-    ).start();
-
-    Animated.loop(
-      Animated.sequence([
-        Animated.timing(pulseAnim, { toValue: 1.06, duration: 1800, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
-        Animated.timing(pulseAnim, { toValue: 1,    duration: 1800, easing: Easing.inOut(Easing.ease), useNativeDriver: true }),
-      ])
-    ).start();
-  }, []);
-
-  const spin = rotateAnim.interpolate({ inputRange: [0, 1], outputRange: ['0deg', '360deg'] });
+    ]);
+    entrance.start();
+    return () => entrance.stop();
+  }, [fadeAnim, scaleAnim]);
 
   return (
     <View style={splash.container}>
-
-      {/* ── Energy vortex background ── */}
-      <View style={[StyleSheet.absoluteFill, { alignItems: 'center', justifyContent: 'center' }]} pointerEvents="none">
-        <View style={splash.glowBlob} />
-        <Animated.View style={[splash.ring, { width: 370, height: 370, borderRadius: 185, opacity: 0.10, transform: [{ rotate: spin }] }]} />
-        <View           style={[splash.ring, { width: 275, height: 275, borderRadius: 138, opacity: 0.17 }]} />
-        <Animated.View style={[splash.ring, { width: 200, height: 200, borderRadius: 100, opacity: 0.23, transform: [{ scale: pulseAnim }] }]} />
-        <View           style={[splash.ring, { width: 135, height: 135, borderRadius: 68,  opacity: 0.32 }]} />
-        {/* Radial beams */}
-        {[25, 70, 115, -25, -70, -115].map((angle, i) => (
-          <View key={i} style={[splash.beam, { transform: [{ rotate: `${angle}deg` }] }]} />
-        ))}
-        {/* Gold/green accent dots on ring perimeter */}
-        <View style={[splash.energyDot, { marginTop: -138, backgroundColor: 'rgba(255,215,0,0.85)' }]} />
-        <View style={[splash.energyDot, { marginTop:  138, backgroundColor: 'rgba(0,230,118,0.85)' }]} />
-        <View style={[splash.energyDot, { marginLeft: -138, backgroundColor: 'rgba(255,215,0,0.6)' }]} />
-        <View style={[splash.energyDot, { marginLeft:  138, backgroundColor: 'rgba(0,230,118,0.6)' }]} />
-      </View>
-
-      {/* ── DARICEFY logo + taglines ── */}
+      {/* ── DARICEFY logo ── */}
       <Animated.View style={{ alignItems: 'center', opacity: fadeAnim, transform: [{ scale: scaleAnim }] }}>
-        <Text style={splash.logoText} adjustsFontSizeToFit numberOfLines={1}>
-          Darice<Text style={splash.logoX}>fy</Text>
-        </Text>
-        <Text style={splash.tagline}>Conecta talento y eventos</Text>
-        <Text style={splash.subtitle}>La plataforma de música en vivo que te lleva más lejos.</Text>
+        <DaricefyWordmark shimmer width={244} color={COLORS.text} />
         <View style={splash.dotsRow}>
           <PulsingDot delay={0} />
           <PulsingDot delay={180} />
@@ -533,6 +500,7 @@ function ExploreStack() {
       <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
       <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
       <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
+      <Stack.Screen name="PartyResult" component={PartyResultScreen} />
       <Stack.Screen name="MyEvent" component={MyEventScreen} />
       <Stack.Screen name="GuidedRequest"       component={GuidedRequestScreen} />
       <Stack.Screen name="OpenRequest"         component={OpenRequestScreen} />
@@ -798,6 +766,14 @@ export default function AppNavigator() {
   usePushNotifications(user?.id ?? null);
 
   // Holds a dispatchId to navigate once the navigator mounts (cold-start race)
+  const pendingParty = useRef<Record<string, unknown> | null>(null);
+  const openParty = (data: Record<string, unknown>) => {
+    if (!navigationRef.isReady()) { pendingParty.current = data; return; }
+    const target = quoteDestination(role, data);
+    if (target && navigationRef.getRootState()?.routeNames.includes(target.screen as never)) {
+      (navigationRef as any).navigate(target.screen, target.params);
+    }
+  };
   const pendingExpressId  = useRef<string | null>(null);
   // Cold-start: tap a push de PROGRAMADA (cotización o solicitud abierta)
   // antes de que el navigator monte → abrir carrusel 📅 al estar listo
@@ -814,6 +790,10 @@ export default function AppNavigator() {
   useEffect(() => {
     const sub = ExpoNotifications.addNotificationResponseReceivedListener(response => {
       const data = response.notification.request.content.data as Record<string, unknown>;
+        if (data?.type === 'quote_received' || data?.screen === 'PartyResult' || data?.screen === 'AdminManagedQuotes' || data?.party_followup) {
+          openParty(data);
+          return;
+        }
 
       // Cualquier notificación de tipo express → revive dispatches y muestra carrusel
       if (data?.type === 'express_dispatch' || (data?.type as string)?.startsWith('express')) {
@@ -837,7 +817,7 @@ export default function AppNavigator() {
       // (propuesta aceptada, recordatorios, expiraciones) siguen su ruta
       // normal más abajo — NO se secuestran.
       if (
-        data?.type === 'new_quote_request' ||
+        (role === 'group' && data?.type === 'new_quote_request') ||
         (role === 'group' && !data?.type && !data?.screen && data?.quote_id)
       ) {
         openScheduledQuotes(data?.quote_id as string | undefined);
@@ -933,12 +913,23 @@ export default function AppNavigator() {
   }, [role]);
 
   // Cold-start check fires on mount — ~5ms, before auth hydrates
+  // Run alongside startup checks, only on the initial mount.
+  const [opening, setOpening] = useState(true);
+  useEffect(() => {
+    const timer = setTimeout(() => setOpening(false), 3000);
+    return () => clearTimeout(timer);
+  }, []);
+
   const [coldStartCheckDone, setColdStartCheckDone] = useState(false);
   useEffect(() => {
     ExpoNotifications.getLastNotificationResponseAsync()
       .then(response => {
         if (!response) return;
         const data = response.notification.request.content.data as Record<string, unknown>;
+        if (data?.type === 'quote_received' || data?.screen === 'PartyResult' || data?.screen === 'AdminManagedQuotes' || data?.party_followup) {
+          openParty(data);
+          return;
+        }
         if (data?.type === 'express_dispatch' || (data?.type as string)?.startsWith('express')) {
           pendingExpressId.current = '__all__';
         } else if (data?.type === 'new_quote_request' || (!data?.type && !data?.screen && data?.quote_id)) {
@@ -958,7 +949,7 @@ export default function AppNavigator() {
   }, []);
 
   // ── 1. Cargando: validando JWT + consultando profiles ──────────────────────
-  if (loading || !coldStartCheckDone) {
+  if (opening || loading || !coldStartCheckDone) {
     return <SplashLoader />;
   }
 
@@ -1041,6 +1032,10 @@ export default function AppNavigator() {
     <NavigationContainer
       ref={navigationRef}
       onReady={() => {
+        if (pendingParty.current) {
+          openParty(pendingParty.current);
+          pendingParty.current = null;
+        }
         // Cold-start: notification tap stored pendingExpressId before navigator
         // was ready. Navigate to GroupHome and revive dispatches now.
         const id = pendingExpressId.current;
@@ -1107,6 +1102,7 @@ export default function AppNavigator() {
         {role === 'admin_ops' && (
           <>
             <Stack.Screen name="AdminHome" component={AdminOpsHomeScreen} />
+            <Stack.Screen name="Notifications" component={NotificationsScreen} />
             {/* sql/641 (2026-09-11) — admin_get_pending_media ya separa por
                 país del lado del servidor, así que esta pantalla compartida
                 con el admin completo funciona igual de bien acotada a EE.UU. */}
@@ -1182,6 +1178,7 @@ export default function AppNavigator() {
             <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
             <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
             <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
+            <Stack.Screen name="PartyResult" component={PartyResultScreen} />
             <Stack.Screen name="MyEvent" component={MyEventScreen} />
             <Stack.Screen name="ClientReservations"    component={ClientReservationsScreen} />
             <Stack.Screen name="GuidedRequest"         component={GuidedRequestScreen} />
@@ -1211,6 +1208,7 @@ export default function AppNavigator() {
             <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
             <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
             <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
+            <Stack.Screen name="PartyResult" component={PartyResultScreen} />
             <Stack.Screen name="MyEvent" component={MyEventScreen} />
             <Stack.Screen name="ClientReservations"      component={ClientReservationsScreen} />
             <Stack.Screen name="GroupReservationDetail"  component={GroupConfirmBookingScreen} />
@@ -1232,6 +1230,7 @@ export default function AppNavigator() {
             <Stack.Screen name="GroupsMap"              component={GroupsMapScreen} />
             <Stack.Screen name="QuoteForm"              component={QuoteFormScreen} />
             <Stack.Screen name="ClientQuoteDetail"      component={ClientQuoteDetailScreen} />
+            <Stack.Screen name="QuotePayment" component={QuotePaymentScreen} />
             <Stack.Screen name="FollowedGroups"         component={FollowedGroupsScreen} />
           </>
         )}
@@ -1245,6 +1244,7 @@ export default function AppNavigator() {
             <Stack.Screen name="PartyBuilder" component={PartyBuilderScreen} />
             <Stack.Screen name="PartyNeeds" component={PartyNeedsScreen} />
             <Stack.Screen name="PartyProposal" component={PartyProposalScreen} />
+            <Stack.Screen name="PartyResult" component={PartyResultScreen} />
             <Stack.Screen name="MyEvent" component={MyEventScreen} />
             <Stack.Screen name="FollowedGroups"     component={FollowedGroupsScreen} />
             <Stack.Screen
@@ -1290,39 +1290,11 @@ const splash = StyleSheet.create({
     flex: 1, backgroundColor: COLORS.bg,
     alignItems: 'center', justifyContent: 'center', paddingHorizontal: 40,
   },
-  // Energy background
-  glowBlob: {
-    position: 'absolute',
-    width: 440, height: 440, borderRadius: 220,
-    backgroundColor: 'rgba(0,230,118,0.035)',
-  },
-  ring: {
-    position: 'absolute',
-    borderWidth: 1.5,
-    borderColor: COLORS.green,
-  },
-  beam: {
-    position: 'absolute',
-    width: 1, height: 620,
-    backgroundColor: 'rgba(0,230,118,0.055)',
-  },
-  energyDot: {
-    position: 'absolute',
-    width: 8, height: 8, borderRadius: 4,
-  },
   // Logo
   logoText: {
     fontFamily: FONTS.title, fontSize: 52, color: COLORS.text,
     letterSpacing: -0.5, textAlign: 'center',
   },
-  logoX: {
-    color: COLORS.green,
-    textShadowColor: COLORS.green,
-    textShadowRadius: 14,
-    textShadowOffset: { width: 0, height: 0 },
-  },
-  tagline:  { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.muted2, marginTop: 10, letterSpacing: 0.6, textAlign: 'center' },
-  subtitle: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted, marginTop: 6, letterSpacing: 0.3, textAlign: 'center', fontStyle: 'italic', paddingHorizontal: 10 },
   dotsRow:  { flexDirection: 'row', alignItems: 'center', marginTop: 52 },
   bodySemiBold: { fontFamily: FONTS.bodySemiBold },
 });

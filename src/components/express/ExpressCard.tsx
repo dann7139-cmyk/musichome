@@ -13,7 +13,7 @@ import { Clock, MapPin, Users, Zap } from 'lucide-react-native';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS } from '../../config/theme';
 import type { ExpressDispatch } from '../../context/ExpressContext';
-import { estimateEtaMin, formatDist, formatEta, haversineKm, privacyOffsetZone } from '../../utils/mapUtils';
+import { estimateEtaMin, formatDist, formatEta, haversineKm, eventCardCenter, requestMapCenter } from '../../utils/mapUtils';
 import RequestZoneMap, { EVENT_LABELS, fmtDate, MAP_H } from '../requests/RequestZoneMap';
 import ClientProfileModal from '../requests/ClientProfileModal';
 import RequestDetailsModal from '../requests/RequestDetailsModal';
@@ -114,12 +114,8 @@ const ExpressCard = React.memo(function ExpressCard({
 
   const city   = request?.location_city ?? '';
   const estado = request?.location_estado ?? null;
-  const center = privacyOffsetZone(
-    id, city, estado,
-    request?.latitude, request?.longitude,
-    request?.event_lat, request?.event_lng,
-  );
-  const distKm = userLocation
+  const center = requestMapCenter(request);
+  const distKm = userLocation && center && eventCardCenter(request)
     ? haversineKm(userLocation.latitude, userLocation.longitude, center.latitude, center.longitude)
     : null;
 
@@ -142,7 +138,7 @@ const ExpressCard = React.memo(function ExpressCard({
     <Animated.View style={{ transform: [{ translateX: entryX }], opacity: entryOp }}>
       <View style={s.card}>
 
-        <RequestZoneMap
+        <RequestZoneMap genre={request?.genre}
           mapId={id} center={center}
           userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
           typeLabel="⚡ Express"

@@ -1,5 +1,7 @@
 "use client";
 
+import SectionIcon from "./SectionIcon";
+
 /**
  * AdminHomeReport — "Resumen" del admin completo en la web, pensado para
  * verse casi igual que DashboardScreen.tsx de la app móvil (reporte +
@@ -15,6 +17,7 @@
  */
 
 import { useCallback, useEffect, useState } from "react";
+import FieldTeam from "@/components/FieldTeam";
 import { supabase } from "@/lib/supabase";
 import { Spinner, ActionBtn, Section } from "./ui";
 
@@ -204,10 +207,10 @@ export default function AdminHomeReport({ onNavigateTab }: { onNavigateTab: (tab
     <div className="space-y-6">
       {/* ── KPI CARDS ─────────────────────────────────────────────────── */}
       <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <KpiCard icon="💰" label="Ingresos plataforma" value={money(commTotal)} sub={`de ${money(revenueTotal)} facturados`} color="text-brand-green" />
-        <KpiCard icon="📈" label="Total reservas" value={String(totalRes)} sub={`${openRequests} solicitudes abiertas`} color="text-blue-400" />
-        <KpiCard icon="👥" label="Grupos activos" value={String(totalGroups)} sub={`${totalClients} clientes registrados`} color="text-yellow-400" />
-        <KpiCard icon="⚡" label="Eventos hoy" value={String(todayEvents.length)} sub={`${liveEvents.length} en curso ahora`} color="text-purple-400" />
+        <KpiCard icon="finances" label="Ingresos plataforma" value={money(commTotal)} sub={`de ${money(revenueTotal)} facturados`} color="text-brand-green" />
+        <KpiCard icon="reservations" label="Total reservas" value={String(totalRes)} sub={`${openRequests} solicitudes abiertas`} color="text-blue-400" />
+        <KpiCard icon="groups" label="Grupos activos" value={String(totalGroups)} sub={`${totalClients} clientes registrados`} color="text-yellow-400" />
+        <KpiCard icon="calendar" label="Eventos hoy" value={String(todayEvents.length)} sub={`${liveEvents.length} en curso ahora`} color="text-purple-400" />
       </div>
 
       {/* ── ESTADOS DE RESERVA ────────────────────────────────────────── */}
@@ -251,27 +254,32 @@ export default function AdminHomeReport({ onNavigateTab }: { onNavigateTab: (tab
                 }
                 onNavigateTab(a.nav);
               }}
-              className="flex flex-col items-center gap-2 rounded-2xl border border-brand-border bg-brand-card p-4 text-center transition-colors hover:border-brand-green/40"
+              className="flex items-center gap-3 rounded-2xl border border-brand-border bg-brand-card p-3 text-left transition-colors hover:border-brand-green/40"
             >
-              <span className="text-2xl">{a.icon}</span>
-              <span className="text-xs font-medium text-brand-muted">{a.label}</span>
+              <span className="shrink-0 rounded-lg bg-brand-green/10 p-2 text-brand-green"><SectionIcon name={a.key === "liveMap" ? "map" : a.key} /></span>
+              <span className="min-w-0 text-xs font-semibold text-brand-text [overflow-wrap:anywhere]">{a.label}</span>
             </button>
           ))}
         </div>
       </div>
 
+      <FieldTeam mode="owner" attentionOnly />
       {/* ── ALERTAS ───────────────────────────────────────────────────── */}
       {ALERTS.length > 0 && (
         <div className="rounded-2xl border border-yellow-400/20 bg-yellow-400/5 p-4">
-          <p className="mb-3 text-sm font-semibold text-yellow-400">⚠️ Requieren atención</p>
-          <div className="flex flex-wrap gap-2">
-            {ALERTS.map((a, i) => (
+          <p className="mb-3 text-sm font-semibold text-white">Requieren atención</p>
+          <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 xl:grid-cols-5">
+            {ALERTS.map(a => (
               <button
-                key={i}
+                key={a.label}
+                disabled={!a.nav}
                 onClick={() => a.nav && onNavigateTab(a.nav)}
-                className={`rounded-xl border px-3 py-1.5 text-xs font-semibold ${a.color} ${a.nav ? "cursor-pointer hover:bg-white/5" : "cursor-default"}`}
+                className={`min-w-0 rounded-xl border bg-brand-card p-3 text-left ${a.color} ${a.nav ? "cursor-pointer hover:bg-white/5" : "cursor-default"}`}
               >
-                {a.n} {a.label}
+                <span className="flex items-center justify-between gap-1 text-xl font-semibold tabular-nums">
+                  {a.n}{a.nav && <span aria-hidden="true" className="text-sm text-brand-muted">→</span>}
+                </span>
+                <span className="mt-1 block break-words text-xs font-medium text-white">{a.label}</span>
               </button>
             ))}
           </div>
@@ -369,9 +377,11 @@ export default function AdminHomeReport({ onNavigateTab }: { onNavigateTab: (tab
 function KpiCard({ icon, label, value, sub, color }: { icon: string; label: string; value: string; sub: string; color: string }) {
   return (
     <div className="rounded-2xl border border-brand-border bg-brand-card p-4">
-      <div className="mb-2 text-xl">{icon}</div>
-      <p className="text-xs text-brand-muted">{label}</p>
-      <p className={`truncate text-2xl font-extrabold ${color}`}>{value}</p>
+      <div className="mb-3 flex items-center justify-between gap-2">
+        <p className="text-sm font-medium text-brand-muted">{label}</p>
+        <span className={`rounded-lg bg-brand-card2 p-2 ${color}`}><SectionIcon name={icon}/></span>
+      </div>
+      <p className="text-2xl font-extrabold tracking-tight text-brand-text [overflow-wrap:anywhere]">{value}</p>
       <p className="mt-1 text-xs text-brand-muted">{sub}</p>
     </div>
   );

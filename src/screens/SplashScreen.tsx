@@ -1,3 +1,4 @@
+import DaricefyWordmark from '../components/DaricefyWordmark';
 import { LinearGradient } from 'expo-linear-gradient';
 import React, { useEffect, useRef } from 'react';
 import { Animated, Easing, Image, StyleSheet, Text, View } from 'react-native';
@@ -64,9 +65,7 @@ export default function SplashScreen() {
         {/* Live dot */}
         <Animated.View style={[s.liveDot, { transform: [{ scale: dotPulse }] }]} />
 
-        <Text style={s.logo}>
-          Darice<Text style={s.logoAccent}>fy</Text>
-        </Text>
+        <DaricefyWordmark shimmer width={208} color={COLORS.text} />
 
         {/* Underline gradient */}
         <LinearGradient
@@ -121,15 +120,6 @@ const s = StyleSheet.create({
     shadowRadius: 8,
     shadowOffset: { width: 0, height: 0 },
     elevation: 6,
-  },
-  logo: {
-    fontFamily: FONTS.title ?? 'System',
-    fontSize: 36,
-    color: '#fff',
-    letterSpacing: -0.5,
-  },
-  logoAccent: {
-    color: COLORS.green ?? '#00E676',
   },
   underline: {
     height: 2,

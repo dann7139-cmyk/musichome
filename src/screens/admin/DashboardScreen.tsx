@@ -1,5 +1,7 @@
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import {
   AlertCircle,
+  ChevronRight,
   BarChart2,
   Bell,
   CalendarDays,
@@ -17,6 +19,8 @@ import {
   Wallet,
   Zap,
 } from 'lucide-react-native';
+import FieldTeam from '../../components/FieldTeam';
+import { depositLimit } from '../../../shared/adminDeposits';
 import React, { useEffect, useState } from 'react';
 import {
   Alert,
@@ -203,8 +207,8 @@ export default function AdminDashboardScreen({ navigation }: any) {
       // SACAR (pagos, propinas, retiros), y éstas son dinero que falta por
       // ENTRAR o por verificar. Mezclarlas en un solo número no diría qué
       // hacer.
-      supabase.rpc('admin_get_pending_deposit_proofs', { p_limit: 50 }),
-      supabase.rpc('admin_get_pending_cash_collections', { p_limit: 50 }),
+      supabase.rpc('admin_get_pending_deposit_proofs', { p_limit: depositLimit }),
+      supabase.rpc('admin_get_pending_cash_collections', { p_limit: depositLimit }),
     ]);
     const withdrawalsPending = Array.isArray(withdrawalsData.data)
       ? withdrawalsData.data.filter((w: any) => w.status === 'pending' || w.status === 'processing').length
@@ -654,7 +658,7 @@ export default function AdminDashboardScreen({ navigation }: any) {
           {/* ── HEADER ─────────────────────────────────────────────────────── */}
           <View style={s.header}>
             <View>
-              <Text style={s.logo}>Darice<Text style={{ color: COLORS.green }}>fy</Text></Text>
+              <DaricefyWordmark width={112} color={COLORS.text} />
               <Text style={s.dateTag}>{dateStr}</Text>
             </View>
             <View style={s.headerRight}>
@@ -707,6 +711,124 @@ export default function AdminDashboardScreen({ navigation }: any) {
               </Pressable>
             </View>
           </Pressable>
+
+          <View style={{ marginHorizontal: SPACING.xl }}><FieldTeam mode="owner" attentionOnly revision={refreshing} /></View>
+          {/* ── ALERTAS ───────────────────────────────────────────────────── */}
+          {hasAlerts && (
+            <View style={s.alertStrip}>
+              <View style={s.attentionHeading}>
+                <AlertCircle size={18} color={COLORS.orange} />
+                <Text style={s.alertTitle}>Requieren atención</Text>
+              </View>
+              <View style={s.alertChips}>
+                {pendingTransfers > 0 && (
+                  // Bug real (2026-09-20): navegaba a 'AdminHome' — la MISMA
+                  // pantalla de tabs donde ya está este botón (Panel es un tab
+                  // de AdminHome), así que tocarlo no hacía nada visible. Las
+                  // 3 colas que arman este número (pagos, propinas, retiros)
+                  // viven en AdminFinancial (FinancialScreen.tsx).
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial')}>
+                    <Text style={[s.alertChipNum, { color: COLORS.green }]}>{pendingTransfers}</Text>
+                    <Text style={s.alertChipLbl}>Transferencias</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {/* sql/773 — comprobantes de anticipo esperando que yo los
+                    coteje contra el banco. Mientras no los apruebe, el evento
+                    del cliente NO está confirmado, así que esta cola no puede
+                    vivir escondida dentro de Finanzas. */}
+                {pendingProofs > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial', { initialTab: 'deposits', depositView: 'proofs' })}>
+                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{pendingProofs}</Text>
+                    <Text style={s.alertChipLbl}>Anticipos por revisar</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {/* sql/775 — eventos con anticipo cuyo resto en efectivo
+                    todavía no se cobra. Es dinero que falta por ENTRAR, por
+                    eso va aparte de Transferencias, que es dinero por salir. */}
+                {pendingCash > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial', { initialTab: 'deposits', depositView: 'cash' })}>
+                    <Text style={[s.alertChipNum, { color: '#60C7FF' }]}>{pendingCash}</Text>
+                    <Text style={s.alertChipLbl}>Efectivo por cobrar</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {statusCounts.pending > 0 && (
+                  <View style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]}>
+                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{statusCounts.pending}</Text>
+                    <Text style={s.alertChipLbl}>Reservas</Text>
+                  </View>
+                )}
+                {pendingVerif.length > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]} onPress={() => navigation.navigate('AdminVerifications')}>
+                    <Text style={[s.alertChipNum, { color: '#40C4FF' }]}>{pendingVerif.length}</Text>
+                    <Text style={s.alertChipLbl}>Verificaciones</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {openDisputes.length > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(255,82,82,0.5)' }]} onPress={() => navigation.navigate('AdminDisputes')}>
+                    <Text style={[s.alertChipNum, { color: COLORS.red }]}>{openDisputes.length}</Text>
+                    <Text style={s.alertChipLbl}>Disputas</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {pendingMedia > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(156,39,176,0.5)' }]} onPress={() => navigation.navigate('AdminMediaReview')}>
+                    <Text style={[s.alertChipNum, { color: '#CE93D8' }]}>{pendingMedia}</Text>
+                    <Text style={s.alertChipLbl}>Medios</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {pendingAds > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(0,196,180,0.5)' }]} onPress={() => navigation.navigate('AdApproval')}>
+                    <Text style={[s.alertChipNum, { color: '#00C4B4' }]}>{pendingAds}</Text>
+                    <Text style={s.alertChipLbl}>Anuncios</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {noShows.length > 0 && (
+                  <View style={[s.alertChip, { borderColor: 'rgba(255,82,82,0.5)' }]}>
+                    <Text style={[s.alertChipNum, { color: COLORS.red }]}>{noShows.length}</Text>
+                    <Text style={s.alertChipLbl}>Inasistencias</Text>
+                  </View>
+                )}
+                {stuckEvents.length > 0 && (
+                  <View style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]}>
+                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{stuckEvents.length}</Text>
+                    <Text style={s.alertChipLbl}>Eventos detenidos</Text>
+                  </View>
+                )}
+                {stuckServiceEvents.length > 0 && (
+                  <View style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]}>
+                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{stuckServiceEvents.length}</Text>
+                    <Text style={s.alertChipLbl}>Servicios sin cerrar</Text>
+                  </View>
+                )}
+                {unverifiedPayouts.length > 0 && (
+                  <View style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]}>
+                    <Text style={[s.alertChipNum, { color: '#40C4FF' }]}>{unverifiedPayouts.length}</Text>
+                    <Text style={s.alertChipLbl}>Pagos por verificar</Text>
+                  </View>
+                )}
+                {pendingConciergeQuotes > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminManagedQuotes')}>
+                    <Text style={[s.alertChipNum, { color: COLORS.green }]}>{pendingConciergeQuotes}</Text>
+                    <Text style={s.alertChipLbl}>Llamadas pendientes</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+                {pendingProviderApps > 0 && (
+                  <Pressable accessibilityRole="button" style={[s.alertChip, { borderColor: 'rgba(206,147,216,0.5)' }]} onPress={() => navigation.navigate('AdminProviderApplications')}>
+                    <Text style={[s.alertChipNum, { color: '#CE93D8' }]}>{pendingProviderApps}</Text>
+                    <Text style={s.alertChipLbl}>Solicitudes</Text>
+                    <View style={s.alertArrow}><ChevronRight size={15} color="#ACB6B2" /></View>
+                  </Pressable>
+                )}
+              </View>
+            </View>
+          )}
 
           {/* ── STATUS KPI CHIPS ───────────────────────────────────────────── */}
           <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.statusRow} style={{ marginBottom: 20 }}>
@@ -779,111 +901,6 @@ export default function AdminDashboardScreen({ navigation }: any) {
               Dinero, eventos y comunidad por país · filtros y exportar Excel/PDF →
             </Text>
           </Pressable>
-
-          {/* ── ALERTAS ───────────────────────────────────────────────────── */}
-          {hasAlerts && (
-            <View style={s.alertStrip}>
-              <Text style={s.alertTitle}>⚠️ Requieren atención</Text>
-              <View style={s.alertChips}>
-                {pendingTransfers > 0 && (
-                  // Bug real (2026-09-20): navegaba a 'AdminHome' — la MISMA
-                  // pantalla de tabs donde ya está este botón (Panel es un tab
-                  // de AdminHome), así que tocarlo no hacía nada visible. Las
-                  // 3 colas que arman este número (pagos, propinas, retiros)
-                  // viven en AdminFinancial (FinancialScreen.tsx).
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial')}>
-                    <Text style={[s.alertChipNum, { color: COLORS.green }]}>{pendingTransfers}</Text>
-                    <Text style={s.alertChipLbl}>💸 Transferencias</Text>
-                  </Pressable>
-                )}
-                {/* sql/773 — comprobantes de anticipo esperando que yo los
-                    coteje contra el banco. Mientras no los apruebe, el evento
-                    del cliente NO está confirmado, así que esta cola no puede
-                    vivir escondida dentro de Finanzas. */}
-                {pendingProofs > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial', { initialTab: 'deposits' })}>
-                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{pendingProofs}</Text>
-                    <Text style={s.alertChipLbl}>🧾 Anticipos por revisar</Text>
-                  </Pressable>
-                )}
-                {/* sql/775 — eventos con anticipo cuyo resto en efectivo
-                    todavía no se cobra. Es dinero que falta por ENTRAR, por
-                    eso va aparte de Transferencias, que es dinero por salir. */}
-                {pendingCash > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]} onPress={() => navigation.navigate('AdminFinancial', { initialTab: 'deposits' })}>
-                    <Text style={[s.alertChipNum, { color: COLORS.blue }]}>{pendingCash}</Text>
-                    <Text style={s.alertChipLbl}>💵 Efectivo por cobrar</Text>
-                  </Pressable>
-                )}
-                {statusCounts.pending > 0 && (
-                  <View style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]}>
-                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{statusCounts.pending}</Text>
-                    <Text style={s.alertChipLbl}>Reservas</Text>
-                  </View>
-                )}
-                {pendingVerif.length > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]} onPress={() => navigation.navigate('AdminVerifications')}>
-                    <Text style={[s.alertChipNum, { color: '#40C4FF' }]}>{pendingVerif.length}</Text>
-                    <Text style={s.alertChipLbl}>Verif.</Text>
-                  </Pressable>
-                )}
-                {openDisputes.length > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(255,82,82,0.5)' }]} onPress={() => navigation.navigate('AdminDisputes')}>
-                    <Text style={[s.alertChipNum, { color: COLORS.red }]}>{openDisputes.length}</Text>
-                    <Text style={s.alertChipLbl}>Disputas</Text>
-                  </Pressable>
-                )}
-                {pendingMedia > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(156,39,176,0.5)' }]} onPress={() => navigation.navigate('AdminMediaReview')}>
-                    <Text style={[s.alertChipNum, { color: '#CE93D8' }]}>{pendingMedia}</Text>
-                    <Text style={s.alertChipLbl}>Medios</Text>
-                  </Pressable>
-                )}
-                {pendingAds > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(0,196,180,0.5)' }]} onPress={() => navigation.navigate('AdApproval')}>
-                    <Text style={[s.alertChipNum, { color: '#00C4B4' }]}>{pendingAds}</Text>
-                    <Text style={s.alertChipLbl}>Anuncios</Text>
-                  </Pressable>
-                )}
-                {noShows.length > 0 && (
-                  <View style={[s.alertChip, { borderColor: 'rgba(255,82,82,0.5)' }]}>
-                    <Text style={[s.alertChipNum, { color: COLORS.red }]}>{noShows.length}</Text>
-                    <Text style={s.alertChipLbl}>No-Shows</Text>
-                  </View>
-                )}
-                {stuckEvents.length > 0 && (
-                  <View style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]}>
-                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{stuckEvents.length}</Text>
-                    <Text style={s.alertChipLbl}>Atorados</Text>
-                  </View>
-                )}
-                {stuckServiceEvents.length > 0 && (
-                  <View style={[s.alertChip, { borderColor: 'rgba(255,152,0,0.5)' }]}>
-                    <Text style={[s.alertChipNum, { color: COLORS.orange }]}>{stuckServiceEvents.length}</Text>
-                    <Text style={s.alertChipLbl}>Sin cerrar</Text>
-                  </View>
-                )}
-                {unverifiedPayouts.length > 0 && (
-                  <View style={[s.alertChip, { borderColor: 'rgba(64,196,255,0.5)' }]}>
-                    <Text style={[s.alertChipNum, { color: '#40C4FF' }]}>{unverifiedPayouts.length}</Text>
-                    <Text style={s.alertChipLbl}>Verificar</Text>
-                  </View>
-                )}
-                {pendingConciergeQuotes > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(0,230,118,0.5)' }]} onPress={() => navigation.navigate('AdminManagedQuotes')}>
-                    <Text style={[s.alertChipNum, { color: COLORS.green }]}>{pendingConciergeQuotes}</Text>
-                    <Text style={s.alertChipLbl}>Por llamar</Text>
-                  </Pressable>
-                )}
-                {pendingProviderApps > 0 && (
-                  <Pressable style={[s.alertChip, { borderColor: 'rgba(206,147,216,0.5)' }]} onPress={() => navigation.navigate('AdminProviderApplications')}>
-                    <Text style={[s.alertChipNum, { color: '#CE93D8' }]}>{pendingProviderApps}</Text>
-                    <Text style={s.alertChipLbl}>Solicitudes</Text>
-                  </Pressable>
-                )}
-              </View>
-            </View>
-          )}
 
           {/* ── EVENTOS EN VIVO ───────────────────────────────────────────── */}
           {liveEvents.length > 0 && (
@@ -1380,7 +1397,6 @@ const s = StyleSheet.create({
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center',
     paddingHorizontal: SPACING.xl, paddingTop: 14, paddingBottom: 18,
   },
-  logo: { fontFamily: FONTS.title, fontSize: 22, color: COLORS.text },
   dateTag: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginTop: 2, textTransform: 'capitalize' },
   headerRight: { flexDirection: 'row', gap: 8 },
   iconBtn: {
@@ -1401,8 +1417,8 @@ const s = StyleSheet.create({
     alignItems: 'center', paddingHorizontal: 16, paddingVertical: 12,
     borderRadius: RADIUS.lg, borderWidth: 1, minWidth: 90,
   },
-  statusNum: { fontFamily: FONTS.title, fontSize: 28, lineHeight: 32 },
-  statusLbl: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginTop: 2 },
+  statusNum: { fontFamily: FONTS.bodySemiBold, fontSize: 23, lineHeight: 28 },
+  statusLbl: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: '#B4BCBA', marginTop: 2 },
 
   // KPI cards
   kpiRow: { flexDirection: 'row', gap: 12, marginHorizontal: SPACING.xl, marginBottom: 12 },
@@ -1415,9 +1431,9 @@ const s = StyleSheet.create({
     backgroundColor: 'rgba(0,230,118,0.15)',
     alignItems: 'center', justifyContent: 'center', marginBottom: 10,
   },
-  kpiLabel: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginBottom: 4 },
+  kpiLabel: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: '#B4BCBA', marginBottom: 4 },
   kpiValue: {
-    fontFamily: FONTS.title, fontSize: 26, color: COLORS.green, lineHeight: 32,
+    fontFamily: FONTS.bodySemiBold, fontSize: 23, color: COLORS.green, lineHeight: 29,
     fontVariant: ['tabular-nums'], includeFontPadding: false,
   },
 
@@ -1432,19 +1448,17 @@ const s = StyleSheet.create({
   kpiSub:   { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted, marginTop: 4 },
 
   // Alert strip
-  alertStrip: {
-    marginHorizontal: SPACING.xl, marginBottom: 20,
-    backgroundColor: 'rgba(255,152,0,0.06)', borderRadius: RADIUS.lg,
-    borderWidth: 1, borderColor: 'rgba(255,152,0,0.22)', padding: 14,
-  },
-  alertTitle: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.orange, marginBottom: 10 },
-  alertChips: { flexDirection: 'row', gap: 8 },
+  alertStrip: { marginHorizontal: SPACING.xl, marginBottom: 20 },
+  attentionHeading: { flexDirection: 'row', alignItems: 'center', gap: 8, marginBottom: 10 },
+  alertTitle: { flex: 1, fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.text },
+  alertChips: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
   alertChip: {
-    alignItems: 'center', paddingHorizontal: 16, paddingVertical: 8,
-    borderRadius: RADIUS.md, borderWidth: 1, backgroundColor: 'rgba(0,0,0,0.3)',
+    flexBasis: '46%', flexGrow: 1, flexShrink: 1, minHeight: 78, padding: 12,
+    borderRadius: RADIUS.md, borderWidth: 1, backgroundColor: COLORS.card,
   },
-  alertChipNum: { fontFamily: FONTS.title, fontSize: 20, lineHeight: 24 },
-  alertChipLbl: { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted2, marginTop: 2 },
+  alertArrow: { position: 'absolute', top: 14, right: 10 },
+  alertChipNum: { fontFamily: FONTS.bodySemiBold, fontSize: 21, paddingRight: 15 },
+  alertChipLbl: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: '#BBC5C0', marginTop: 3 },
 
   // Section
   section: {

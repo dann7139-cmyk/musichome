@@ -1,3 +1,4 @@
+import { packageCurrency, offersPackages } from '../../utils/servicePackages';
 /**
  * ProposeRequestScreen — wrapper delgado.
  * Lógica: propose_event_request RPC, time pickers, surge multiplier.
@@ -15,6 +16,7 @@ import { analyzeMessage, PHONE_WARNING } from '../../utils/phoneFilter';
 import { usePricingConfig } from '../../hooks/usePricingConfig';
 import { calcClientPrice } from '../../utils/calculations';
 import i18n from '../../i18n';
+import { quoteEntryIssue } from '../../utils/quoteEntry';
 import QuoteFormShared, { GroupMember } from '../../components/quote/QuoteFormShared';
 import ClientProfileModal from '../../components/requests/ClientProfileModal';
 import { markExpressDispatchQuoted } from '../../context/ExpressContext';
@@ -45,6 +47,7 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   const [showStartPicker, setShowStartPicker] = useState(false);
   const [memberAmounts, setMemberAmounts] = useState<string[]>([]);
   const [groupMembers, setGroupMembers]   = useState<GroupMember[]>([]);
+  const sending = useRef(false);
   const [loading, setLoading] = useState(false);
   const [sent,    setSent]    = useState(false);
   const [clientProfile, setClientProfile] = useState<any>(null);
@@ -54,7 +57,13 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   // Para cualquier género fuera de FLAT_RATE_CATEGORIES esto da `false` y el
   // camino de músicos queda exactamente igual que siempre.
   const [myGroupGenre, setMyGroupGenre] = useState<string | null>(null);
-  const [myExpressPackage, setMyExpressPackage] = useState<{ name: string; price: number | null; includes_text: string | null } | null>(null);
+  const [packageOptions, setPackageOptions] = useState<Array<{
+    slot: string; name: string; price: number | null; includes_text: string | null;
+  }>>([]);
+  // Pedido 2026-12-23: en express el cliente no pudo elegir paquetes (no habia
+  // proveedor todavia), asi que los combina el PROVEEDOR al proponer: marca los
+  // que entran, la app suma y el nombre de lo que incluye viaja en la nota.
+  const [paquetesMarcados, setPaquetesMarcados] = useState<string[]>([]);
 
   // Perfil PÚBLICO del cliente (sin teléfono/email — sql/435)
   useEffect(() => {
@@ -75,21 +84,15 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
         .eq('owner_id', user.id)
         .single();
       if (!grp) return;
-      setProposalCurrency(['US', 'Estados Unidos', 'United States'].includes(grp.country) ? 'USD' : ['CA', 'Canadá', 'Canada'].includes(grp.country) ? 'CAD' : 'MXN');
+      setProposalCurrency(packageCurrency(grp.country) === 'USD' ? 'USD' : ['CA', 'Canadá', 'Canada'].includes(grp.country) ? 'CAD' : 'MXN');
       setMyGroupId(grp.id);
       setMyGroupGenre(grp.genre);
 
-      // Tarjeta de referencia (solo lectura) del paquete Express que este
-      // proveedor ya configuró — NO auto-rellena el precio, el proveedor lo
-      // sigue escribiendo a mano; es solo un recordatorio de qué cobrar.
-      supabase
-        .from('service_packages')
-        .select('name, price, includes_text')
-        .eq('group_id', grp.id)
-        .eq('slot', 'express')
-        .eq('is_active', true)
-        .maybeSingle()
-        .then(({ data }) => { if (data) setMyExpressPackage(data); });
+      if (offersPackages(grp.genre, grp.country)) {
+        supabase.from('service_packages').select('slot, name, price, includes_text')
+          .eq('group_id', grp.id).eq('is_active', true).order('slot')
+          .then(({ data }) => setPackageOptions(data ?? []));
+      }
 
       // Con otra tocada DESPUÉS ese día no se ofrecen horas extra
       if (request?.event_date) {
@@ -153,6 +156,25 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
   }, []);
 
   // ── Cálculos ──────────────────────────────────────────────────────────────
+  // Suma de los paquetes marcados: es lo que se escribe en el campo de precio.
+  const paquetesElegidos = packageOptions.filter(pk => paquetesMarcados.includes(pk.slot));
+  const sumaPaquetes = paquetesElegidos.reduce((t, pk) => t + Number(pk.price ?? 0), 0);
+  const lineaPaquetes = paquetesElegidos.length
+    ? 'Incluye: ' + paquetesElegidos.map(pk => pk.name).join(' + ')
+    : null;
+
+  const alternarPaquete = (slot: string, precio: number | null) => {
+    if (precio == null) return;
+    const siguiente = paquetesMarcados.includes(slot)
+      ? paquetesMarcados.filter(x => x !== slot)
+      : [...paquetesMarcados, slot];
+    setPaquetesMarcados(siguiente);
+    const suma = packageOptions
+      .filter(pk => siguiente.includes(pk.slot))
+      .reduce((t, pk) => t + Number(pk.price ?? 0), 0);
+    setPricePerHour(suma > 0 ? String(suma) : '');
+  };
+
   const pph          = parseFloat(pricePerHour) || 0;
   const travel       = parseFloat(travelCost)   || 0;
   const hours        = request.hours ?? 3;
@@ -218,16 +240,19 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
     setGroupNotes(clean);
   };
 
-  const canSend = () =>
-    pph > 0 && !!arrivalTime && !notesWarn &&
-    (boxedIn || (!!overtime1h && !!overtime2h && !!overtime3h));
+  const entryIssue = quoteEntryIssue({
+    price: pricePerHour, travel: travelCost, extra: [overtime1h, overtime2h, overtime3h],
+    flat: isFlatRate, boxedIn, notesWarning: notesWarn, members: memberAmounts,
+    arrival: arrivalTime,
+  });
+  const canSend = () => !entryIssue;
 
   const handleSend = async () => {
     if (!canSend()) {
       if (notesWarn) {
         Alert.alert(i18n.t('moderation.title'), i18n.t('moderation.no_contact'));
       } else {
-        Alert.alert('Precio requerido', 'Ingresa el precio por hora del servicio.');
+        Alert.alert('Revisa tu cotización', entryIssue);
       }
       return;
     }
@@ -283,29 +308,41 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
     const startLine = startTime ? `\nInicio de tocada: ${startTime}` : '';
     Alert.alert(
       'Confirmar propuesta',
-      `Tu ganancia neta: $${earnings.toLocaleString()} MXN\nHora de llegada: ${arrivalTime}${startLine}\n\n¿Enviar tu cotización al cliente?`,
+      `Tu ganancia neta: $${earnings.toLocaleString()} ${proposalCurrency}\nHora de llegada: ${arrivalTime}${startLine}\n\n¿Enviar tu cotización al cliente?`,
       [
         { text: 'Revisar', style: 'cancel' },
         {
           text: 'Enviar propuesta',
           onPress: async () => {
+            if (sending.current) return;
+            sending.current = true;
             setLoading(true);
-            const { data, error } = await supabase.rpc('propose_event_request', {
+            const result = await Promise.resolve(supabase.rpc('propose_event_request', {
               p_request_id:     request.id,
               p_price_per_hour: pph,
               p_travel_cost:    travel,
               p_overtime_1h:    boxedIn ? null : (parseFloat(overtime1h) || null),
               p_overtime_2h:    boxedIn ? null : (parseFloat(overtime2h) || null),
               p_overtime_3h:    boxedIn ? null : (parseFloat(overtime3h) || null),
-              p_notes:          groupNotes.trim() || null,
+              // Lo que incluye va al frente de la nota: el cliente de express
+              // no eligio paquetes, asi que tiene que ver que lleva por ese
+              // precio (2026-12-23).
+              p_notes:          [lineaPaquetes, groupNotes.trim()].filter(Boolean).join('\n') || null,
               p_member_dist:    memberDistribution.length > 0 ? memberDistribution : null,
               p_arrival_time:   arrivalTime,
               p_start_time:     startTime || null,
               p_dispatch_id:    dispatchId ?? null,
-            });
-            setLoading(false);
-
+            })).catch(() => null);
+            if (!result) {
+              sending.current = false;
+              setLoading(false);
+              Alert.alert('Envío sin confirmar', 'Revisa tus propuestas antes de volver a enviar.');
+              return;
+            }
+            const { data, error } = result;
             if (error || !data?.ok) {
+              sending.current = false;
+              setLoading(false);
               const code = data?.error ?? error?.message ?? '';
               const msg =
                 code === 'not_available'      ? 'Esta solicitud ya no está disponible — otro grupo llegó primero.' :
@@ -341,8 +378,10 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
                 // se le avisa al grupo (su cotización sí llegó al cliente);
                 // solo se deja rastro en consola para poder detectarlo.
                 markExpressDispatchQuoted(dispatchId);
-                const { error: completeErr } = await supabase.rpc('complete_express_dispatch', { p_dispatch_id: dispatchId });
-                if (completeErr) console.warn('[ProposeRequest] complete_express_dispatch falló:', completeErr.message);
+                void Promise.resolve(supabase.rpc('complete_express_dispatch', { p_dispatch_id: dispatchId }))
+                  .then(({error}) => { if (error) console.warn('[ProposeRequest] complete_express_dispatch', error.message); })
+                  .catch(() => console.warn('[ProposeRequest] Cierre Express sin confirmar'));
+                setLoading(false);
                 setSent(true);
                 Animated.timing(sentOpacity, { toValue: 1, duration: 280, useNativeDriver: true }).start();
                 setTimeout(() => navigation.goBack(), 2200);
@@ -369,20 +408,12 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
         <Text style={[s.headerTitle, { flex: 1 }]}>Tu cotización</Text>
       </SafeAreaView>
 
-      {isFlatRate && myExpressPackage && (
-        <View style={s.expressPkgHint}>
-          <Text style={s.expressPkgHintTitle}>🍸 Tu paquete Express: {myExpressPackage.name}</Text>
-          {myExpressPackage.price != null && (
-            <Text style={s.expressPkgHintText}>Tu precio configurado: ${myExpressPackage.price.toLocaleString('es-MX')} MXN</Text>
-          )}
-          {!!myExpressPackage.includes_text && (
-            <Text style={s.expressPkgHintText}>{myExpressPackage.includes_text}</Text>
-          )}
-        </View>
-      )}
-
       <QuoteFormShared
         mode="propose"
+        quoteId={request.id}
+        serviceGenre={request.genre || myGroupGenre}
+        eventLatitude={request.latitude}
+        eventLongitude={request.longitude}
         // Financial: grupo gana adjTotal; cliente paga clientPrice (tarifa añadida encima)
         earnings={earnings}
         contadoPublico={clientPrice}
@@ -454,10 +485,59 @@ export default function ProposeRequestScreen({ route, navigation }: any) {
           }
         }}
         hasSurge={hasSurge}
-        isOvertimeRequired={!boxedIn}
+        isOvertimeRequired={!isFlatRate && !boxedIn}
         hideOvertime={boxedIn}
         isFlatRate={isFlatRate}
+        packageReference={isFlatRate && packageOptions.length > 0 ? (
+          <View style={s.expressPkgHint}>
+            {/* Pedido 2026-12-23: en express el cliente no pudo elegir paquetes
+                —no habia proveedor todavia— asi que los combina el proveedor:
+                marca los que entran, la app suma y pone el precio, y la lista
+                viaja en la nota para que el cliente sepa que lleva. */}
+            <Text style={s.expressPkgHintTitle}>
+              {paquetesElegidos.length > 0
+                ? `${paquetesElegidos.length} ${paquetesElegidos.length === 1 ? 'paquete' : 'paquetes'} · $${sumaPaquetes.toLocaleString('es-MX')} ${proposalCurrency}`
+                : 'Marca los paquetes que incluyes'}
+            </Text>
+            {packageOptions.map(pkg => {
+              const elegido = paquetesMarcados.includes(pkg.slot);
+              return (
+                <Pressable
+                  key={pkg.slot}
+                  accessibilityRole="checkbox"
+                  accessibilityState={{ checked: elegido }}
+                  onPress={() => {
+                    if (pkg.price == null) {
+                      Alert.alert(pkg.name, 'Este paquete no tiene precio guardado. Escribe el importe abajo.');
+                      return;
+                    }
+                    alternarPaquete(pkg.slot, pkg.price);
+                  }}
+                  onLongPress={() => Alert.alert(pkg.name,
+                    pkg.includes_text || 'Confirma los detalles con el cliente.')}
+                >
+                  <View style={[s.pkgRow, elegido && s.pkgRowOn]}>
+                    <Text style={[s.pkgCheck, elegido && s.pkgCheckOn]}>{elegido ? 'OK' : ''}</Text>
+                    <Text numberOfLines={2} style={[s.expressPkgHintText, { flex: 1 }, elegido && s.pkgRowTxOn]}>
+                      {pkg.slot === 'express' ? 'Express - ' : ''}{pkg.name}{'\n'}
+                      {pkg.price != null
+                        ? '$' + pkg.price.toLocaleString('es-MX') + ' ' + proposalCurrency
+                        : 'A cotizar'}
+                    </Text>
+                  </View>
+                </Pressable>
+              );
+            })}
+            {paquetesElegidos.length > 1 && (
+              <Text style={s.expressPkgHintText}>
+                El cliente vera un solo precio, con el recargo por distancia ya sumado.
+              </Text>
+            )}
+          </View>
+        ) : null}
         // Actions
+        entryIssue={entryIssue}
+        currency={proposalCurrency}
         canSend={canSend()}
         loading={loading}
         onSend={handleSend}
@@ -511,6 +591,18 @@ const s = StyleSheet.create({
   },
   expressPkgHintTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.text, marginBottom: 4 },
   expressPkgHintText: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, lineHeight: 17 },
+  // Que se VEA cual quedo elegido, no solo un palomita en el texto
+  // (reportado 2026-12-22: "que se note que le aprete").
+  pkgRow: {
+    flexDirection: 'row', alignItems: 'center', gap: 8, minHeight: 48,
+    paddingVertical: 8, paddingHorizontal: 10, marginTop: 6,
+    borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: COLORS.card2,
+  },
+  pkgRowOn:   { borderColor: COLORS.green, borderWidth: 2, backgroundColor: 'rgba(0,230,118,0.10)' },
+  pkgRowTxOn: { color: COLORS.text },
+  pkgCheck:   { width: 16, fontFamily: FONTS.bodySemiBold, fontSize: 15, color: 'transparent' },
+  pkgCheckOn: { color: COLORS.green },
 
   sentOverlay: {
     ...StyleSheet.absoluteFill,

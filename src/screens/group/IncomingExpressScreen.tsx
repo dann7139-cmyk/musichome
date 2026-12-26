@@ -1,3 +1,6 @@
+import { activeDispatch } from '../../utils/requestVisibility';
+import ServiceRoute, {ServiceIcon} from '../../components/requests/ServiceRoute';
+import {eventZone} from '../../utils/serviceRoute';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Alert,
@@ -85,12 +88,12 @@ function privacyOffset(
 
   // 1. Event address from map picker — most accurate
   if (lat != null && lng != null) {
-    return { latitude: lat + dlat, longitude: lng + dlng };
+    return eventZone(lat,lng);
   }
 
   // 2. Client's GPS position when creating the request — reasonably close
   if (eventLat != null && eventLng != null) {
-    return { latitude: eventLat + dlat, longitude: eventLng + dlng };
+    return eventZone(eventLat,eventLng);
   }
 
   // 3. Last resort: city-name lookup dictionary
@@ -116,18 +119,6 @@ function buildRoute(
                longitude: lng + (dest.latitude  - origin.latitude)  * curve });
   }
   return pts;
-}
-
-function lerpRoute(route: { latitude: number; longitude: number }[], t: number) {
-  const clamped = Math.max(0, Math.min(1, t));
-  const idx = clamped * (route.length - 1);
-  const lo  = Math.floor(idx);
-  const hi  = Math.min(route.length - 1, lo + 1);
-  const frac = idx - lo;
-  return {
-    latitude:  route[lo].latitude  + (route[hi].latitude  - route[lo].latitude)  * frac,
-    longitude: route[lo].longitude + (route[hi].longitude - route[lo].longitude) * frac,
-  };
 }
 
 const getEventLabels = (t: TFunction): Record<string, string> => ({
@@ -300,40 +291,6 @@ function DestinationMarker() {
   );
 }
 
-// ── RouteParticle (throttled to ~4fps) ────────────────────────────────────────
-function RouteParticle({ route, delay }: { route: { latitude: number; longitude: number }[]; delay: number }) {
-  const [pos, setPos] = useState(lerpRoute(route, 0));
-
-  useEffect(() => {
-    if (route.length < 2) return;
-    let startTime: number | null = null;
-    const DURATION = 3500;
-    const THROTTLE = 250;
-    let lastUpdate = 0;
-    let frameId: number;
-    const delayEnd = Date.now() + delay;
-
-    const tick = (now: number) => {
-      frameId = requestAnimationFrame(tick);
-      if (now < delayEnd) return;
-      if (startTime === null) startTime = now;
-      if (now - lastUpdate < THROTTLE) return;
-      lastUpdate = now;
-      setPos(lerpRoute(route, ((now - startTime) % DURATION) / DURATION));
-    };
-
-    frameId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frameId);
-  }, [route, delay]);
-
-  return (
-    <Marker coordinate={pos} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges={false}>
-      <View style={s.particle} />
-    </Marker>
-  );
-}
-
-// ── InfoRow ───────────────────────────────────────────────────────────────────
 function InfoRow({ icon, text }: { icon: React.ReactNode; text: string }) {
   return (
     <View style={s.infoRow}>
@@ -522,23 +479,23 @@ export default function IncomingExpressScreen({ route, navigation }: any) {
     (async () => {
       const { data: d } = await withTimeout(
         supabase.from('express_dispatches')
-          .select('id,request_id,status,group_id')
+          .select('id,request_id,status,group_id,expires_at')
           .eq('id', dispatchId).single(),
         8_000,
       ) as any;
 
       if (!mountedRef.current) return;
-      if (!d) { navigation.goBack(); return; }
+      if (!d || !activeDispatch(d) || !['pending_broadcast','quoting','ignored'].includes(d.status)) { navigation.goBack(); return; }
 
       const { data: r } = await withTimeout(
         supabase.from('event_requests')
-          .select('id,event_type,genre,event_date,event_time,hours,guest_count,location_city,location_municipio,location_estado,latitude,longitude,event_lat,event_lng,venue_covered,needs_sound,comments')
+          .select('id,status,event_type,genre,event_date,event_time,hours,guest_count,location_city,location_municipio,location_estado,latitude,longitude,event_lat,event_lng,venue_covered,needs_sound,comments')
           .eq('id', d.request_id).single(),
         8_000,
       ) as any;
 
       if (!mountedRef.current) return;
-      if (!r) { navigation.goBack(); return; }
+      if (!r || !['open','en_negociacion','negotiating'].includes(r.status)) { navigation.goBack(); return; }
       setRequest(r);
 
       // Mark viewed (fire-and-forget)
@@ -751,10 +708,7 @@ export default function IncomingExpressScreen({ route, navigation }: any) {
 
         {/* Particles only when map is active */}
         {routePts.length > 1 && !takenVisible && !quotedVisible && (
-          <>
-            <RouteParticle route={routePts} delay={0} />
-            <RouteParticle route={routePts} delay={1200} />
-          </>
+          <ServiceRoute path={routePts} genre={request?.genre} />
         )}
 
         {origin && (
@@ -827,7 +781,7 @@ export default function IncomingExpressScreen({ route, navigation }: any) {
               {request?.event_date   && <InfoRow icon={<Calendar size={14} color={COLORS.green} />} text={formatDate(request.event_date)} />}
               {request?.hours        && <InfoRow icon={<Clock    size={14} color={COLORS.green} />} text={t('incomingExpressScreen.info.hours', { count: request.hours })} />}
               {request?.location_city && <InfoRow icon={<MapPin  size={14} color={COLORS.green} />} text={t('incomingExpressScreen.info.zone', { city: request.location_city })} />}
-              {request?.genre        && <InfoRow icon={<Music    size={14} color={COLORS.green} />} text={request.genre} />}
+              {request?.genre        && <InfoRow icon={<ServiceIcon genre={request.genre} size={14} />} text={request.genre} />}
               {request?.guest_count  && <InfoRow icon={<Users    size={14} color={COLORS.green} />} text={t('incomingExpressScreen.info.guests', { count: request.guest_count })} />}
             </Animated.View>
 

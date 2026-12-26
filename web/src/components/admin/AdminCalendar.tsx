@@ -7,8 +7,10 @@ import { supabase } from "@/lib/supabase";
 // web/ porque el despliegue sube solo esta carpeta y un import hacia arriba
 // falla en Vercel. Ver web/scripts/sync-shared.mjs.
 import i18n from "@/shared/adminCalendarI18n.json";
-import { canChangeCollector, civilDate, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, loadTally, monthCells, providerLines, type CalendarEntry, type Provider, type Translate } from "@/shared/adminCalendar";
+import { calendarCountries, canChangeCollector, canRegisterCash, civilDate, countryFlag, needsAdminPrice, detailLines, entryLines, entryTitle, fieldLabel, filterKeys, loadDetail, loadTally, monthCells, owedToProvider, providerLines, type CalendarEntry, type Provider, type Translate } from "@/shared/adminCalendar";
 import { useAdminCalendar, useCalendarRead } from "@/shared/useAdminCalendar";
+import MonthAgenda from "./MonthAgenda";
+import { Modal, inputCls, labelCls } from "./ui";
 
 const panel = "rounded-2xl border border-brand-border bg-brand-card p-4 sm:p-5";
 const button = "min-h-11 rounded-xl border border-brand-border bg-brand-card2 px-3 py-2 text-sm font-semibold text-brand-text hover:border-brand-green";
@@ -89,6 +91,127 @@ function CollectorPicker({ p, tr, onDone }: { p: Provider; tr: Translate; onDone
 }
 
 /**
+ * sql/775 + sql/786 — registrar que el resto en efectivo ya se cobró, aquí
+ * mismo. Quién cobró sale del plan ya elegido arriba (collector), que es
+ * justo para lo que sirve ese selector.
+ */
+function RegisterCash({ p, tr, locale, onDone }: { p: Provider; tr: Translate; locale: string; onDone: () => void }) {
+  const [saving, setSaving] = useState(false);
+  if (!canRegisterCash(p)) return null;
+  const d = p.deposit!;
+  const monto = Number(d.remaining);
+  const quienCobro: "group" | "admin" = d.collector === "admin" ? "admin" : "group";
+  const currency = p.booking?.currency_code ?? p.currency_code ?? "";
+
+  const save = async () => {
+    if (!window.confirm(`${tr("cashConfirmTitle")} ${monto.toLocaleString(locale)} ${currency}`)) return;
+    setSaving(true);
+    try {
+      const { data, error } = await supabase.rpc("register_event_cash_collection", {
+        p_reservation_id: p.reservation_id, p_amount: monto,
+        p_collected_by_role: quienCobro, p_note: null,
+      });
+      if (error || (data as any)?.ok === false) {
+        const err = (data as any)?.error ?? error?.message;
+        throw new Error(
+          err === "already_collected"             ? tr("cashAlready")
+          : err === "event_not_finished"          ? tr("cashNotStarted")
+          : err === "amount_must_equal_remaining" ? tr("cashAmountMismatch")
+          : err === "not_authorized"              ? tr("restricted")
+          : err ?? tr("cashFailed"),
+        );
+      }
+      window.alert(tr("cashRegistered"));
+      onDone();
+    } catch (e: any) {
+      window.alert(tr("cashFailed") + " " + (e.message ?? ""));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <button type="button" onClick={save} disabled={saving}
+    className="mt-2 min-h-11 w-full rounded-xl border-2 border-brand-green bg-brand-green/15 px-3 py-2 text-sm font-bold text-brand-green disabled:opacity-50">
+    {saving ? "…" : `💵 ${tr("registerCash")} · ${monto.toLocaleString(locale)} ${currency}`}
+  </button>;
+}
+
+/**
+ * Pedido 2026-12-22: "el calendario es donde me guío mejor" — dar al grupo
+ * su parte REAL del anticipo (sql/773 solo la anota en pending_balance, no
+ * es la transferencia) sin cruzarse a Finanzas. Mismo RPC y mismo bucket que
+ * FinancesManager/AdminOpsPanel ya usan para esto — nada nuevo en el servidor.
+ */
+function AdvancePayment({ p, tr, locale, onDone }: { p: Provider; tr: Translate; locale: string; onDone: () => void }) {
+  const owed = owedToProvider(p);
+  const [open, setOpen] = useState(false);
+  const [amount, setAmount] = useState(String(owed ?? ""));
+  const [file, setFile] = useState<File | null>(null);
+  const [saving, setSaving] = useState(false);
+
+  if (!owed || owed <= 0) return null;
+
+  const groupId = p.booking?.group_id ?? "sin-grupo";
+  const currency = p.booking?.currency_code ?? p.currency_code ?? "";
+  // Ya hubo una entrega: lo que queda ya no es "el anticipo", es el resto.
+  const titulo = Number(p.deposit?.transferred_to_group ?? 0) > 0 ? tr("payRest") : tr("giveAdvance");
+
+  const save = async () => {
+    const numAmount = parseFloat(amount);
+    if (!amount || Number.isNaN(numAmount) || numAmount <= 0) { window.alert(tr("advanceInvalidAmount")); return; }
+    if (!file) { window.alert(tr("advanceMissingReceipt")); return; }
+    setSaving(true);
+    try {
+      const receiptPath = `${groupId}/advance_${p.reservation_id}_${Date.now()}.jpg`;
+      const { error: upErr } = await supabase.storage.from("refund-receipts")
+        .upload(receiptPath, file, { contentType: file.type, upsert: true });
+      if (upErr) throw new Error(upErr.message);
+      const { data, error } = await supabase.rpc("admin_register_group_payment", {
+        p_reservation_id: p.reservation_id, p_amount: numAmount, p_kind: "advance",
+        p_receipt_path: receiptPath, p_transferred_at: new Date().toISOString(),
+      });
+      if (error || (data as any)?.ok === false) {
+        // Los códigos del RPC no se le enseñan crudos al administrador.
+        const err = (data as any)?.error ?? error?.message;
+        throw new Error(
+          err === "exceeds_group_earnings"       ? tr("advanceExceeds")
+          : err === "insufficient_wallet_bucket" ? tr("advanceAlreadyPaid")
+          : err === "payout_status_not_eligible" ? tr("advanceNotEligible")
+          : err === "receipt_required"           ? tr("advanceMissingReceipt")
+          : err === "not_admin"                  ? tr("restricted")
+          : err ?? tr("advanceFailed"),
+        );
+      }
+      window.alert(tr("advanceRegistered"));
+      setOpen(false); setFile(null); onDone();
+    } catch (e: any) {
+      window.alert(tr("advanceFailed") + " " + (e.message ?? ""));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  return <>
+    <button type="button" onClick={() => { setAmount(String(owed)); setOpen(true); }}
+      className="mt-3 min-h-11 w-full rounded-xl bg-brand-green px-3 py-2 text-sm font-bold text-black">
+      💵 {titulo} · {owed.toLocaleString(locale)} {currency}
+    </button>
+    <Modal open={open} onClose={() => setOpen(false)} title={titulo}>
+      <label className={labelCls}>{tr("amount")}</label>
+      <input className={`${inputCls} mb-3`} value={amount} onChange={(e) => setAmount(e.target.value)} inputMode="decimal" />
+      <label className={labelCls}>{tr("advanceReceipt")}</label>
+      <input type="file" accept="image/*" onChange={(e) => setFile(e.target.files?.[0] ?? null)} className="mb-4 block w-full text-sm text-brand-muted" />
+      <div className="flex gap-3">
+        <button onClick={() => setOpen(false)} className="flex-1 rounded-lg border border-brand-border py-2.5 text-sm text-brand-muted">{tr("cancel")}</button>
+        <button onClick={save} disabled={saving} className="flex-1 rounded-lg bg-brand-green py-2.5 text-sm font-bold text-black disabled:opacity-50">
+          {saving ? "…" : tr("save")}
+        </button>
+      </div>
+    </Modal>
+  </>;
+}
+
+/**
  * Conteo de TODA la historia, lo que la vista del mes no puede responder:
  * cuántos eventos van desde el primero, cuántos ya se hicieron y cuántos les
  * faltan por tocar a los proveedores. Se pide solo cuando el resumen está
@@ -137,8 +260,19 @@ function Detail({ item, tr, locale, close }: { item: CalendarEntry; tr: Translat
         {tr("soundReview")} · {[d.sound.max_needs_sound && tr("equipment." + d.sound.max_needs_sound, d.sound.max_needs_sound), ...(d.sound.requested_by ?? [])].filter(Boolean).join(" · ")}</p>}
       <h3 className="my-4 font-bold">{tr("contractsAndQuotes")} · {d.providers.length}</h3>
       <div className="grid gap-3 md:grid-cols-2">{d.providers.map(p => <article key={p.reservation_id} className={panel}>
-        <h4 className="font-semibold">{p.group_name || "—"}</h4><Facts rows={providerLines(p, tr, locale)} />
+        <h4 className="font-semibold">{p.group_name || "—"}</h4>
+        {/* Una fiesta se cotiza en lote: hasta que el último servicio no tenga
+            precio, el cliente no ve ni un peso. Por eso aquí se marca cuáles
+            son de fiesta y cuáles siguen esperando precio (2026-12-22). */}
+        {p.party && <p className="text-xs font-semibold text-brand-green">{tr("partyBadge", "🎉 Arma mi fiesta")}</p>}
+        <Facts rows={providerLines(p, tr, locale)} />
+        {needsAdminPrice(p) && <p className="mt-2 rounded-xl border border-brand-green/25 bg-brand-green/10 p-3 text-xs text-brand-muted">
+          {p.party ? tr("partyWaiting", "El cliente no ve ningún precio hasta que todos los servicios coticen.") + " " : ""}
+          {tr("setPriceWhere", "Ponle precio en Operación › Cotizaciones que manejo.")}
+        </p>}
         {canChangeCollector(p) && <CollectorPicker p={p} tr={tr} onDone={query.refresh} />}
+        <AdvancePayment p={p} tr={tr} locale={locale} onDone={query.refresh} />
+        <RegisterCash p={p} tr={tr} locale={locale} onDone={query.refresh} />
       </article>)}</div>
     </>}
   </section>;
@@ -169,6 +303,20 @@ export default function AdminCalendar() {
       </div>
     </header>
     {detail ? <Detail item={detail} tr={tr} locale={locale} close={() => setDetail(null)} /> : <>
+      {/* Cambiar de país sin abrir filtros: el mismo calendario, parado en los
+          eventos de EE. UU. o Canadá (pedido 2026-12-22). Los tres se muestran
+          siempre, aunque ese mes esté vacío allá. */}
+      <div className="flex flex-wrap items-center gap-2" role="group" aria-label={tr("country")}>
+        <button className={button + (!cal.filters.country ? " border-brand-green text-brand-green" : "")}
+          aria-pressed={!cal.filters.country}
+          onClick={() => cal.setFilters({ ...cal.filters, country: "" })}>🌎 {tr("all")}</button>
+        {calendarCountries.map(c => <button key={c}
+          className={button + (cal.filters.country === c ? " border-brand-green text-brand-green" : "")}
+          aria-pressed={cal.filters.country === c}
+          onClick={() => cal.setFilters({ ...cal.filters, country: c })}>
+          {countryFlag[c]} {fieldLabel("country", c, tr)}
+        </button>)}
+      </div>
       <div className="flex flex-wrap items-center gap-2">
         <button className={button} onClick={cal.goToday}>{tr("today")}</button>
         <button className={button} aria-expanded={openPanel === "filters"} onClick={() => setOpenPanel(openPanel === "filters" ? null : "filters")}>
@@ -176,6 +324,7 @@ export default function AdminCalendar() {
         </button>
         <button className={button} aria-expanded={openPanel === "summary"} onClick={() => setOpenPanel(openPanel === "summary" ? null : "summary")}>{tr("summary")}</button>
       </div>
+      {ready && openPanel !== "summary" && <MonthAgenda key={cal.month} cal={cal} tr={tr} locale={locale} open={setDetail} />}
       {ready && openPanel === "summary" && <dl className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:flex">{(["month","today","upcoming","confirmed","pending","legacy"] as const).map(key =>
         (key !== "legacy" || cal.totals.legacy > 0) && (key !== "today" || cal.month === cal.today.slice(0, 7)) &&
         <div key={key} className="flex-1 rounded-xl border border-brand-border bg-brand-card p-3">

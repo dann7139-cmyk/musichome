@@ -8,7 +8,7 @@ import { supabase } from '../../config/supabase';
 import { CLIENT_COLORS, COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import { useAuth } from '../../context/AuthContext';
 import Particles from '../../components/ui/Particles';
-import { civilDate, entryLines, entryTitle, fieldLabel, filterKeys, loadTally, monthCells, type FilterKey } from '../../../shared/adminCalendar';
+import { calendarCountries, civilDate, countryFlag, entryLines, entryTitle, fieldLabel, filterKeys, loadTally, monthCells, type FilterKey } from '../../../shared/adminCalendar';
 import { useAdminCalendar, useCalendarRead } from '../../../shared/useAdminCalendar';
 
 export default function AdminCalendarScreen({ navigation }: any) {
@@ -70,6 +70,17 @@ export default function AdminCalendarScreen({ navigation }: any) {
               <Pressable accessibilityLabel={tr('next')} accessibilityRole="button" style={styles.navBtn} onPress={() => cal.changeMonth(1)}>
                 <ChevronRight size={20} color={colors.text} />
               </Pressable>
+            </View>
+            {/* Cambiar de país sin entrar a filtros: el mismo calendario, pero
+                parado en los eventos de EE. UU. o Canadá (pedido 2026-12-22).
+                Se muestran los tres siempre, aunque ese mes no haya nada. */}
+            <View style={styles.controls}>
+              {action('🌎 ' + tr('all'), () => cal.setFilters({ ...cal.filters, country: '' }), !cal.filters.country)}
+              {calendarCountries.map(c => action(
+                countryFlag[c] + ' ' + fieldLabel('country', c, tr),
+                () => cal.setFilters({ ...cal.filters, country: c }),
+                cal.filters.country === c,
+              ))}
             </View>
             <View style={styles.controls}>
               {action(tr('today'), cal.goToday)}

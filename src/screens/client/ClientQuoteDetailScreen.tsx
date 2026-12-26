@@ -1,7 +1,8 @@
+import { packageCurrency } from '../../utils/servicePackages';
 /**
  * ClientQuoteDetailScreen — El cliente ve la cotización del grupo y puede aceptarla o cancelarla.
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useState } from 'react';
 import {
   ActivityIndicator,
   Alert,
@@ -20,7 +21,7 @@ import type { TFunction } from 'i18next';
 import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import RequestZoneMap from '../../components/requests/RequestZoneMap';
-import { eventCardCenter } from '../../utils/mapUtils';
+import { eventCardCenter, approxGroupLocation } from '../../utils/mapUtils';
 import { getClientActiveEvents, resolveEventContext } from '../../utils/eventBuilder';
 import { categoryKeyForGenre, FLAT_RATE_CATEGORIES } from '../../constants/providerCategories';
 // Mismo componente y misma aritmética que BookingScreen: el cliente ve lo
@@ -48,24 +49,31 @@ function Row({ label, value, bold }: { label: string; value: string; bold?: bool
 
 export default function ClientQuoteDetailScreen({ route, navigation }: any) {
   const { t } = useTranslation();
-  const { quoteId } = route.params as { quoteId: string };
+  const quoteId: string = route.params?.quoteId ?? '';
   const EVENT_TYPE_LABELS = getEventTypeLabels(t);
 
   const [quote, setQuote]           = useState<any>(null);
   const [loading, setLoading]       = useState(true);
   const [acting, setActing]         = useState(false);
 
+  const fetchVersion = React.useRef(0);
   const fetchQuote = useCallback(async () => {
+    const version = ++fetchVersion.current;
+    setLoading(true);
+    setQuote(null);
+    const {data: {user}} = await supabase.auth.getUser();
+    if (version !== fetchVersion.current) return;
+    if (!user || !quoteId) { setLoading(false); return; }
     const { data } = await supabase
       .from('quotes')
-      .select('*, group:groups(id, name, owner_id, profile_image, genre, city, state, average_rating, total_reviews)')
+      .select('*, group:groups(id, name, owner_id, profile_image, genre, city, state, country, average_rating, total_reviews, latitude, longitude)')
+      .eq('client_id', user.id)
       .eq('id', quoteId)
-      .single();
+      .maybeSingle();
+    if (version !== fetchVersion.current) return;
     setQuote(data);
     setLoading(false);
   }, [quoteId]);
-
-  useEffect(() => { fetchQuote(); }, [fetchQuote]);
 
   // ── Notificar a dueño + integrantes del grupo ──────────────────────────────
   const notifyGroup = async (
@@ -275,11 +283,14 @@ export default function ClientQuoteDetailScreen({ route, navigation }: any) {
     );
   }
 
-  if (!quote) {
+  if (!quote || quote.id !== quoteId || quote.status === 'party_answered') {
     return (
       <View style={s.root}>
         <SafeAreaView edges={['top']} style={s.center}>
-          <Text style={s.errorText}>{t('clientQuoteDetailScreen.loading.notFound')}</Text>
+          <Text style={s.errorText}>{quote?.status === 'party_answered' ? 'La cotización de tu fiesta sigue en preparación.' : t('clientQuoteDetailScreen.loading.notFound')}</Text>
+          <Pressable style={{padding: 16}} onPress={() => navigation.canGoBack() ? navigation.goBack() : navigation.navigate('ClientReservations')}>
+            <Text style={s.errorText}>Volver</Text>
+          </Pressable>
         </SafeAreaView>
       </View>
     );
@@ -365,9 +376,10 @@ export default function ClientQuoteDetailScreen({ route, navigation }: any) {
           // círculo del evento. El cliente solo ve la zona de su evento.
           return (
             <View style={s.mapCard}>
-              <RequestZoneMap
+              <RequestZoneMap genre={quote.group?.genre}
                 mapId={String(quote.id)} center={center} typeLabel={t('clientQuoteDetailScreen.map.scheduled')}
-                userLocation={null} groupPhotoUrl={null}
+                userLocation={quote.group ? approxGroupLocation(quote.group.id, quote.group.city, quote.group.state, center, quote.group.latitude, quote.group.longitude) : null}
+                groupPhotoUrl={quote.group?.profile_image}
               />
             </View>
           );
@@ -376,7 +388,7 @@ export default function ClientQuoteDetailScreen({ route, navigation }: any) {
         {/* Precio total */}
         <View style={[s.priceCard, { borderColor: isAccepted ? COLORS.green : isCancelled ? COLORS.red : COLORS.border }]}>
           <Text style={s.priceLabel}>{t('clientQuoteDetailScreen.price.label')}</Text>
-          <Text style={s.priceValue}>${total.toLocaleString()} MXN</Text>
+          <Text style={s.priceValue}>${total.toLocaleString()} {quote.currency || packageCurrency(quote.group?.country) || (['CA', 'Canada', 'Canadá'].includes(quote.group?.country) ? 'CAD' : '')}</Text>
           {quote.travel_cost > 0 && (
             <Text style={s.priceNote}>{t('clientQuoteDetailScreen.price.travelNote', { amount: quote.travel_cost?.toLocaleString() })}</Text>
           )}
@@ -480,6 +492,20 @@ export default function ClientQuoteDetailScreen({ route, navigation }: any) {
 }
 
 const s = StyleSheet.create({
+  // sql/792 — opciones de paquete para que el cliente elija.
+  pkgOpt: {
+    flexDirection: 'row', alignItems: 'center', gap: 10, minHeight: 56,
+    paddingVertical: 10, paddingHorizontal: 12, marginBottom: 8,
+    borderRadius: RADIUS.md, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: COLORS.card2,
+  },
+  pkgOptOn:      { borderColor: COLORS.green, borderWidth: 2, backgroundColor: 'rgba(0,230,118,0.10)' },
+  pkgOptCheck:   { width: 22, fontFamily: FONTS.bodySemiBold, fontSize: 12, color: 'transparent' },
+  pkgOptCheckOn: { color: COLORS.green },
+  pkgOptName:    { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.text },
+  pkgOptPrice:   { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, marginTop: 2 },
+  pkgOptNote:    { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, lineHeight: 16, marginTop: 2 },
+
   root:   { flex: 1, backgroundColor: COLORS.bg },
   center: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   errorText: { fontFamily: FONTS.body, fontSize: 15, color: COLORS.muted2 },

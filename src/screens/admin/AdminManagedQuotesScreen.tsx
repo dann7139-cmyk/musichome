@@ -1,3 +1,4 @@
+import { soundExtraIssue, soundService, isPackageBooking, offersPackages } from '../../utils/servicePackages';
 /**
  * AdminManagedQuotesScreen — "Cotizaciones que manejo" (modo conserjería).
  *
@@ -15,7 +16,7 @@
  * Compartida entre role='admin' (ve todos los países) y role='admin_ops'
  * (solo su país) — los RPCs ya filtran, la pantalla no necesita saberlo.
  */
-import { ArrowLeft, Phone, DollarSign, Calendar, MapPin, Clock, Copy, Check, MessageCircle } from 'lucide-react-native';
+import { ArrowLeft, Phone, DollarSign, Calendar, MapPin, Clock, Copy, Check } from 'lucide-react-native';
 import * as Clipboard from 'expo-clipboard';
 import React, { useCallback, useEffect, useState } from 'react';
 import {
@@ -38,13 +39,11 @@ import {
   EVENT_TYPE_LABELS, COVERED_LABELS, VENUE_LABELS, SOUND_LABELS,
   LIGHTING_LABELS, STAGE_LABELS, LED_LABELS,
 } from '../../components/quote/QuoteFormShared';
+import { categoryKeyForGenre, isVenueCategory } from '../../constants/providerCategories';
+import { calcQuotePricing } from '../../utils/calculations';
+import { usePricingConfig } from '../../hooks/usePricingConfig';
 import { useAdminClaims } from '../../hooks/useAdminClaims';
 import { ClaimBar } from '../../components/ui/ClaimBar';
-import {
-  normalizeWhatsAppPhone,
-  buildQuoteWhatsAppMessage,
-  buildWhatsAppUrl,
-} from '../../utils/whatsapp';
 
 const call = (phone?: string | null) => { if (phone) Linking.openURL(`tel:${phone}`); };
 const openInMaps = (addr: string) => Linking.openURL(`https://maps.google.com/maps?q=${encodeURIComponent(addr)}`);
@@ -56,69 +55,8 @@ const hora = (t?: string | null) => {
   return `${h % 12 || 12}:${String(m ?? 0).padStart(2, '0')} ${h >= 12 ? 'pm' : 'am'}`;
 };
 
-// ── WhatsApp al proveedor en conserjeria ───────────────────────────────────
-// Solo lo necesario para que cotice: servicio, fecha, hora, duracion,
-// municipio/estado, invitados y requerimientos. NUNCA la direccion exacta, ni
-// el nombre, ni el telefono del cliente (misma politica que el carril expres:
-// la direccion no se revela antes del pago). Los datos salen de lo que
-// admin_get_concierge_quotes ya devuelve: no hay otra fuente.
-const openWhatsApp = (item: QuoteItem) => {
-  const phone = normalizeWhatsAppPhone(item.group_phone, item.country);
-  if (!phone) {
-    Alert.alert(
-      'Sin WhatsApp',
-      'Este proveedor no tiene un telefono valido registrado. Editalo en su perfil o llamalo por telefono.',
-    );
-    return;
-  }
-
-  const requerimientos: string[] = [];
-  if (item.needs_sound) {
-    requerimientos.push(`sonido: ${SOUND_LABELS[item.needs_sound] ?? item.needs_sound}`);
-  }
-  if (item.needs_lighting && item.needs_lighting !== 'no') {
-    requerimientos.push(`iluminacion: ${LIGHTING_LABELS[item.needs_lighting] ?? item.needs_lighting}`);
-  }
-  if (item.needs_stage && item.needs_stage !== 'no') {
-    requerimientos.push(`tarima: ${STAGE_LABELS[item.needs_stage] ?? item.needs_stage}`);
-  }
-  if (item.needs_led && item.needs_led !== 'no') {
-    requerimientos.push(`pantalla LED: ${LED_LABELS[item.needs_led] ?? item.needs_led}`);
-  }
-
-  const lugar = [
-    item.venue_size ? VENUE_LABELS[item.venue_size] ?? item.venue_size : null,
-    item.venue_covered ? COVERED_LABELS[item.venue_covered] ?? item.venue_covered : null,
-  ].filter(Boolean).join(' · ');
-
-  const detalles = item.category_details && Object.keys(item.category_details).length > 0
-    ? Object.entries(item.category_details)
-        .map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`)
-        .join(' · ')
-    : null;
-
-  const mensaje = buildQuoteWhatsAppMessage({
-    groupName:     item.group_name,
-    servicio:      item.group_genre,
-    eventType:     EVENT_TYPE_LABELS[item.event_type ?? ''] ?? item.event_type,
-    fecha:         fecha(item.event_date),
-    hora:          hora(item.event_time),
-    duracionHoras: item.duration_hours,
-    // Zona = municipio/estado. La direccion exacta NO se comparte.
-    zona:          [item.event_municipio, item.event_estado].filter(Boolean).join(', ') || null,
-    invitados:     item.num_personas,
-    lugar:         lugar || null,
-    requerimientos,
-    detalles,
-    comentarios:   item.comments,
-  });
-
-  Linking.openURL(buildWhatsAppUrl(phone, mensaje)).catch(() => {
-    Alert.alert('No se pudo abrir WhatsApp', 'Verifica que WhatsApp este instalado en este dispositivo.');
-  });
-};
-
 interface QuoteItem {
+  preset_package_price?: number | null;
   quote_id: string;
   group_id: string;
   group_name: string;
@@ -145,9 +83,16 @@ interface QuoteItem {
   is_gift: boolean | null;
   gift_recipient_name: string | null;
   comments: string | null;
+  // Contexto de "Arma mi fiesta" (sql/791): si la cotización pertenece a una
+  // fiesta, cuántos servicios la forman y cuántos siguen sin precio. Null en
+  // las cotizaciones sueltas, que son la mayoría.
+  party_event_id: string | null;
+  party_total: number | null;
+  party_pending: number | null;
 }
 
 interface LiveItem {
+  packageBooking?: boolean;
   reservation_id: string;
   group_id: string;
   group_name: string;
@@ -166,15 +111,24 @@ interface LiveItem {
 
 type TabKey = 'quotes' | 'live';
 
-export default function AdminManagedQuotesScreen({ navigation }: any) {
+export default function AdminManagedQuotesScreen({ navigation, route }: any) {
+  const requestedId = route?.params?.quoteId as string | undefined;
   const [tab, setTab] = useState<TabKey>('quotes');
 
   const [items, setItems] = useState<QuoteItem[]>([]);
   const [loading, setLoading] = useState(true);
+  const requestedItem = requestedId ? items.find(q => q.quote_id === requestedId) : undefined;
+  const orderedItems = requestedItem ? [requestedItem, ...items.filter(q => q !== requestedItem)] : items;
   const [refreshing, setRefreshing] = useState(false);
   const [priceModal, setPriceModal] = useState<QuoteItem | null>(null);
   const [basePrice, setBasePrice] = useState('');
   const [travelCost, setTravelCost] = useState('');
+  // Config del piso por hora (sql/683). Sin la tabla en la BD, es 20% plano —
+  // o sea, exactamente lo que muestra hoy.
+  const pricingCfg = usePricingConfig(
+    priceModal?.country === 'Estados Unidos' ? 'USD'
+    : priceModal?.country === 'Canadá' ? 'CAD' : 'MXN',
+  );
   const [overtime1h, setOvertime1h] = useState('');
   const [overtime2h, setOvertime2h] = useState('');
   const [overtime3h, setOvertime3h] = useState('');
@@ -229,19 +183,41 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
 
   const loadQuotes = useCallback(async () => {
     const { data, error } = await supabase.rpc('admin_get_concierge_quotes', { p_limit: 100 });
-    if (!error && data?.ok) setItems(data.items ?? []);
+    if (!error && data?.ok) {
+      const rows: QuoteItem[] = data.items ?? [];
+      const ids = rows.filter(row => offersPackages(row.group_genre, row.country)).map(row => row.quote_id);
+      if (ids.length) {
+        const {data: packages} = await supabase.from('quotes')
+          .select('id,preset_package_name,preset_package_price,package_options').in('id', ids);
+        const byId = new Map((packages ?? []).map(q => [q.id, q]));
+        setItems(rows.map(row => ({ ...row, ...byId.get(row.quote_id) })));
+      } else setItems(rows);
+    }
     setLoading(false);
     setRefreshing(false);
   }, []);
 
   const loadLive = useCallback(async () => {
     const { data, error } = await supabase.rpc('admin_get_concierge_live_reservations', { p_limit: 100 });
-    if (!error && data?.ok) setLiveItems(data.items ?? []);
+    if (!error && data?.ok) {
+      const rows: LiveItem[] = data.items ?? [];
+      if (rows.length) {
+        const {data: bookings} = await supabase.from('reservations')
+          .select('id,quote:quotes!left(group_id,preset_package_name,preset_package_price,package_options,category_details)')
+          .in('id', rows.map(row => row.reservation_id));
+        const booked = new Set((bookings ?? []).filter(b => isPackageBooking(
+          Array.isArray(b.quote) ? b.quote[0] : b.quote)).map(b => b.id));
+        setLiveItems(rows.map(row => ({...row, packageBooking: booked.has(row.reservation_id)})));
+      } else setLiveItems([]);
+    }
     setLiveLoading(false);
     setLiveRefreshing(false);
   }, []);
 
-  useEffect(() => { loadQuotes(); }, [loadQuotes]);
+  useEffect(() => {
+    if (requestedId) setTab('quotes');
+    loadQuotes();
+  }, [loadQuotes, requestedId]);
   useEffect(() => { loadLive(); }, [loadLive]);
 
   const onRefresh = () => { setRefreshing(true); loadQuotes(); refreshClaims(); };
@@ -249,7 +225,7 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
 
   const openPriceModal = (item: QuoteItem) => {
     setPriceModal(item);
-    setBasePrice('');
+    setBasePrice(item.preset_package_price ? String(item.preset_package_price) : '');
     setTravelCost('');
     setOvertime1h('');
     setOvertime2h('');
@@ -257,21 +233,28 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
     setNotes('');
   };
 
+  const soundPackage = isPackageBooking(priceModal) && soundService(priceModal?.group_genre);
   const sendPrice = async () => {
     if (!priceModal) return;
+    const issue = soundPackage && soundExtraIssue([overtime1h, overtime2h]);
+    if (issue) return Alert.alert('Luz y sonido', issue);
     const price = Number(basePrice.replace(',', '.'));
     if (!Number.isFinite(price) || price <= 0) {
       Alert.alert('Precio inválido', 'Escribe el precio neto que pidió el grupo por teléfono.');
       return;
     }
+    // A una sede (terraza/salón) no se le cobra traslado: el campo está
+    // oculto y aquí se fuerza a 0, para que el total nunca dependa de que el
+    // estado haya quedado limpio.
+    const esSede = isVenueCategory(categoryKeyForGenre(priceModal.group_genre));
     setSending(true);
     const { data, error } = await supabase.rpc('admin_respond_quote', {
       p_quote_id: priceModal.quote_id,
       p_base_price: price,
-      p_travel_cost: travelCost ? Number(travelCost.replace(',', '.')) : 0,
+      p_travel_cost: esSede ? 0 : (travelCost ? Number(travelCost.replace(',', '.')) : 0),
       p_overtime_1h_price: overtime1h ? Number(overtime1h.replace(',', '.')) : null,
       p_overtime_2h_price: overtime2h ? Number(overtime2h.replace(',', '.')) : null,
-      p_overtime_3h_price: overtime3h ? Number(overtime3h.replace(',', '.')) : null,
+      p_overtime_3h_price: !soundPackage && overtime3h ? Number(overtime3h.replace(',', '.')) : null,
       p_notes: notes.trim() || null,
     });
     setSending(false);
@@ -281,6 +264,7 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
     }
     setPriceModal(null);
     await release(priceModal.quote_id);
+    if (requestedId === priceModal.quote_id) navigation.setParams({quoteId: undefined});
     setItems(prev => prev.filter(i => i.quote_id !== priceModal.quote_id));
     Alert.alert('✅ Enviada', `Se le mandó la cotización al cliente. Total con tu comisión: $${Number(data.total_amount).toLocaleString('es-MX')}.`);
   };
@@ -371,8 +355,28 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
               contentContainerStyle={{ padding: SPACING.xl, gap: 12 }}
               refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.green} />}
             >
-              {items.map(item => (
-                <View key={item.quote_id} style={s.card}>
+              {!!requestedId && !requestedItem && <Text style={s.emptyText}>La solicitud del aviso ya no aparece entre tus pendientes.</Text>}
+              {orderedItems.map(item => (
+                <View key={item.quote_id} style={[s.card, item === requestedItem && {borderColor: COLORS.green, borderWidth: 1}]}>
+                  {item === requestedItem && <Text style={{color: COLORS.green, marginBottom: 8}}>Solicitud del aviso</Text>}
+                  {/* Pedido 2026-12-22: cuando la cotización es de un "Arma mi
+                      fiesta" hay que saberlo ANTES de ponerle precio — el
+                      cliente no ve ni un peso hasta que todos los servicios
+                      coticen, así que este precio frena a los demás. */}
+                  {item.party_event_id && (
+                    <View style={s.partyBox}>
+                      <Text style={s.partyTitle}>
+                        🎉 Arma mi fiesta{item.party_total
+                          ? ` · faltan ${item.party_pending ?? 0} de ${item.party_total}`
+                          : ''}
+                      </Text>
+                      <Text style={s.partyText}>
+                        {Number(item.party_pending ?? 0) > 1
+                          ? 'El cliente no ve ningún precio hasta que todos los servicios coticen.'
+                          : 'Eres el último: en cuanto pongas este precio, el cliente ve el total de su fiesta.'}
+                      </Text>
+                    </View>
+                  )}
                   <View style={s.cardHeader}>
                     <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
                       <Text style={s.groupName} numberOfLines={1}>{item.group_name}</Text>
@@ -390,14 +394,6 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
                   <Pressable style={s.callRow} onPress={() => call(item.client_phone)} disabled={!item.client_phone}>
                     <Phone size={13} color={COLORS.gold} />
                     <Text style={s.callText}>{item.client_name ?? 'Cliente'}: {item.client_phone ?? 'sin teléfono'}</Text>
-                  </Pressable>
-
-                  {/* Abre WhatsApp con el mensaje ya armado para pedirle su
-                      precio. Solo datos para cotizar; sin direccion exacta ni
-                      datos de contacto del cliente. */}
-                  <Pressable style={s.waBtn} onPress={() => openWhatsApp(item)}>
-                    <MessageCircle size={14} color={COLORS.green} />
-                    <Text style={s.waBtnText}>Contactar por WhatsApp</Text>
                   </Pressable>
 
                   <View style={s.infoRow}>
@@ -435,7 +431,7 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
                     )}
                     {item.category_details && Object.keys(item.category_details).length > 0 && (
                       <Text style={s.detailsLine}>
-                        {Object.entries(item.category_details).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).join(' · ')}
+                        {Object.entries(item.category_details).filter(([key]) => key !== 'package_provider' && (key !== 'Paquete' || item.category_details?.package_provider === item.group_id)).map(([k, v]) => `${k}: ${Array.isArray(v) ? v.join(', ') : v}`).join(' · ')}
                       </Text>
                     )}
                     {item.is_gift && (
@@ -547,10 +543,11 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
                     </View>
                   )}
 
+                  {item.packageBooking ? <Text style={s.fieldNote}>Paquete contratado</Text> :
                   <Pressable style={s.priceBtn} onPress={() => openExtraModal(item)}>
                     <Clock size={16} color={COLORS.bg} />
                     <Text style={s.priceBtnText}>Proponer horas extra</Text>
-                  </Pressable>
+                  </Pressable>}
                 </View>
               ))}
             </ScrollView>
@@ -575,17 +572,83 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
               keyboardType="numeric"
             />
 
-            <Text style={s.label}>Costo de traslado (opcional)</Text>
-            <TextInput
-              style={s.input}
-              value={travelCost}
-              onChangeText={setTravelCost}
-              placeholder="0"
-              placeholderTextColor={COLORS.muted}
-              keyboardType="numeric"
-            />
+            {/* Una terraza/salón NO se traslada: el cliente va a ella. Pedir
+                "costo de traslado" ahí no tiene sentido y además se le sumaría
+                al total. Se oculta el campo, no se deshabilita, para que no
+                quede un input muerto en pantalla (2026-09-23, sql/681). */}
+            {!isVenueCategory(categoryKeyForGenre(priceModal?.group_genre)) && (
+              <>
+                <Text style={s.label}>Costo de traslado (opcional)</Text>
+                <TextInput
+                  style={s.input}
+                  value={travelCost}
+                  onChangeText={setTravelCost}
+                  placeholder="0"
+                  placeholderTextColor={COLORS.muted}
+                  keyboardType="numeric"
+                />
+              </>
+            )}
 
-            <Text style={s.label}>Horas extra (opcional) — pregúntale al grupo cuánto cobra en total por quedarse 1, 2 o 3 horas más. Puede ser distinto a un simple múltiplo (ej. descuento por quedarse más tiempo).</Text>
+            {/* Vista previa en vivo (petición real 2026-09-23: "que me aparezca
+                lo que se le cobrará al cliente" mientras escribo, no hasta
+                después de enviar). Espejo EXACTO de lo que hace el servidor en
+                admin_respond_quote: v_group_total = base + traslado, y luego
+                calculate_final_price le suma ROUND(total * 0.20, 2). */}
+            {(() => {
+              const base = Number(basePrice.replace(',', '.'));
+              const travel = travelCost ? Number(travelCost.replace(',', '.')) : 0;
+              if (!Number.isFinite(base) || base <= 0) return null;
+              const neto  = base + (Number.isFinite(travel) ? travel : 0);
+              const horas = priceModal?.duration_hours ?? 3;
+              const p     = calcQuotePricing(neto, horas, pricingCfg);
+              const fmt   = (n: number) => n.toLocaleString('es-MX', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+              return (
+                <View style={s.previewBox}>
+                  <View style={s.previewRow}>
+                    <Text style={s.previewLabel}>Recibe el proveedor</Text>
+                    <Text style={s.previewValue}>${fmt(p.groupNet)}</Text>
+                  </View>
+                  <View style={s.previewRow}>
+                    <Text style={s.previewLabel}>
+                      Tu comisión ({(p.effectiveRate * 100).toFixed(0)}%)
+                      {p.floorApplied ? ' · piso' : ''}
+                    </Text>
+                    <Text style={s.previewValue}>${fmt(p.commission)}</Text>
+                  </View>
+                  <View style={s.previewRow}>
+                    <Text style={s.previewLabel}>Se lleva Stripe</Text>
+                    <Text style={s.previewValue}>−${fmt(p.stripeFee)}</Text>
+                  </View>
+                  <View style={s.previewRow}>
+                    <Text style={[s.previewLabel, { color: COLORS.green }]}>
+                      Te queda limpio ({horas}h → ${fmt(p.netPerHour)}/hora)
+                    </Text>
+                    <Text style={[s.previewValue, { color: COLORS.green }]}>${fmt(p.netToPlatform)}</Text>
+                  </View>
+                  <View style={[s.previewRow, s.previewRowTotal]}>
+                    <Text style={s.previewTotalLabel}>Precio regular para el cliente</Text>
+                    <Text style={s.previewTotalValue}>${fmt(p.clientTotal)}</Text>
+                  </View>
+                  {['México', 'MX'].includes(priceModal?.country ?? '') && p.commission >= 100 && (
+                    <Text style={s.previewNota}>
+                      Si aplica el descuento por anticipo, el cliente paga ${fmt(p.clientTotal - 100)} MXN.
+                      Tu comisión queda en ${fmt(p.commission - 100)} MXN y el proveedor conserva ${fmt(p.groupNet)} MXN.
+                      Solo una vez por evento.
+                    </Text>
+                  )}
+                  {p.cappedByMax && (
+                    <Text style={s.previewNota}>
+                      El techo de {(pricingCfg.maxMarkupRate * 100).toFixed(0)}% no deja llegar a
+                      ${fmt(pricingCfg.hourlyFloorNet)}/hora — el precio del proveedor es muy bajo.
+                    </Text>
+                  )}
+                </View>
+              );
+            })()}
+
+            {isPackageBooking(priceModal) && !soundPackage ? <Text style={s.fieldNote}>Precio total del paquete · sin horas extra</Text> : <>
+            <Text style={s.label}>{soundPackage ? 'Extender solo Luz y sonido · opcional. Escribe el total por 1 o 2 horas adicionales. Cada hora añade 15 min de descanso.' : 'Horas extra (opcional) — pregúntale al grupo cuánto cobra en total por quedarse 1, 2 o 3 horas más. Puede ser distinto a un simple múltiplo (ej. descuento por quedarse más tiempo).'}</Text>
             <View style={s.row3}>
               <View style={{ flex: 1 }}>
                 <Text style={s.miniLabel}>Total por 1h extra</Text>
@@ -609,7 +672,7 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
                   keyboardType="numeric"
                 />
               </View>
-              <View style={{ flex: 1 }}>
+              {!soundPackage && <View style={{ flex: 1 }}>
                 <Text style={s.miniLabel}>Total por 3h extra</Text>
                 <TextInput
                   style={s.input}
@@ -619,10 +682,11 @@ export default function AdminManagedQuotesScreen({ navigation }: any) {
                   placeholderTextColor={COLORS.muted}
                   keyboardType="numeric"
                 />
-              </View>
+              </View>}
             </View>
             <Text style={s.fieldNote}>Guárdalos una sola vez aquí — cuando el evento esté en curso, la pestaña "En vivo" ya los trae cargados, no hay que volver a preguntarlos.</Text>
 
+            </>}
             <Text style={s.label}>Nota interna (opcional)</Text>
             <TextInput
               style={[s.input, { height: 70, textAlignVertical: 'top' }]}
@@ -733,6 +797,13 @@ const s = StyleSheet.create({
     borderWidth: 1, borderColor: COLORS.border, padding: 14, gap: 6,
   },
   cardHeader: { marginBottom: 4 },
+  partyBox: {
+    marginBottom: 8, padding: 10, borderRadius: RADIUS.md,
+    backgroundColor: 'rgba(0,230,118,0.07)',
+    borderWidth: 1, borderColor: 'rgba(0,230,118,0.24)',
+  },
+  partyTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
+  partyText:  { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 3, lineHeight: 16 },
   conciergeOffText: { fontFamily: FONTS.bodyMedium, fontSize: 11, color: COLORS.muted2, textDecorationLine: 'underline' },
   groupName: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text },
   genre: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
@@ -763,13 +834,6 @@ const s = StyleSheet.create({
   priceBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.bg },
   priceBtnDisabled: { opacity: 0.4 },
 
-  waBtn: {
-    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: 6,
-    borderWidth: 1, borderColor: COLORS.green, borderRadius: RADIUS.md,
-    paddingVertical: 9, marginTop: 6,
-  },
-  waBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
-
   hoursRow: { flexDirection: 'row', gap: 8, marginBottom: 14 },
   hourChip: {
     flex: 1, alignItems: 'center', paddingVertical: 10, borderRadius: RADIUS.md,
@@ -788,6 +852,18 @@ const s = StyleSheet.create({
   sheetHint: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, marginBottom: 16, lineHeight: 17 },
   label: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginBottom: 6 },
   fieldNote: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, marginTop: -10, marginBottom: 14, lineHeight: 15 },
+  previewBox: {
+    backgroundColor: COLORS.bg, borderRadius: RADIUS.md,
+    borderWidth: 1, borderColor: COLORS.green,
+    paddingHorizontal: 14, paddingVertical: 10, marginTop: -4, marginBottom: 16,
+  },
+  previewRow: { flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', paddingVertical: 3 },
+  previewRowTotal: { borderTopWidth: 1, borderTopColor: COLORS.border, marginTop: 5, paddingTop: 7 },
+  previewLabel: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
+  previewValue: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.text },
+  previewTotalLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.text },
+  previewNota: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginTop: 8, lineHeight: 15 },
+  previewTotalValue: { fontFamily: FONTS.bodySemiBold, fontSize: 16, color: COLORS.green },
   row3: { flexDirection: 'row', gap: 8 },
   miniLabel: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginBottom: 4 },
   input: {

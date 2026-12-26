@@ -1,3 +1,4 @@
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import React, { useState } from 'react';
 import {
   Alert,
@@ -268,7 +269,7 @@ export default function RegisterScreen({ navigation, route }: any) {
                 <Text style={styles.backText}>{t('registerScreen.backButton')}</Text>
               </Pressable>
               <View style={styles.logoRow}>
-                <Text style={styles.logoWhite}>Darice<Text style={styles.logoGreen}>fy</Text></Text>
+                <DaricefyWordmark width={100} color={COLORS.text} />
               </View>
             </View>
 
@@ -460,8 +461,6 @@ const styles = StyleSheet.create({
   backBtn:   { padding: 4 },
   backText:  { fontFamily: FONTS.bodyMedium, color: COLORS.muted2, fontSize: 14 },
   logoRow:   { flexDirection: 'row', gap: 4 },
-  logoWhite: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.text, letterSpacing: -0.5 },
-  logoGreen: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.green, letterSpacing: -0.5 },
   title:     { fontFamily: FONTS.title, fontSize: 28, color: COLORS.text, marginBottom: 6 },
   subtitle:  { fontFamily: FONTS.body, fontSize: 14, color: COLORS.muted2, marginBottom: 24 },
   label:     { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, marginBottom: 12 },

@@ -1,4 +1,6 @@
-import { ArrowLeft, CheckCircle, Clock, Coffee, CreditCard, ExternalLink, MapPin, MessageCircle, Music2, Navigation, Play } from 'lucide-react-native';
+import { soundService, soundExtraLimit, offersPackages, isPackageBooking } from '../../utils/servicePackages';
+import ServiceRoute from '../../components/requests/ServiceRoute';
+import { ArrowLeft, BookOpen, Headphones, CheckCircle, Clock, Coffee, CreditCard, ExternalLink, MapPin, MessageCircle, Music2, Navigation, Play } from 'lucide-react-native';
 import { CircleTimerVisual, TimerState } from '../../components/event-timer/CircleTimerVisual';
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useFocusEffect } from '@react-navigation/native';
@@ -10,7 +12,6 @@ import {
   Alert,
   Animated,
   AppState,
-  Image,
   useWindowDimensions,
   Keyboard,
   Linking,
@@ -28,9 +29,15 @@ import { supabase } from '../../config/supabase';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
 import { EARTH_STYLE } from '../../constants/mapStyle';
 import Button from '../../components/ui/Button';
-import Badge from '../../components/ui/Badge';
+import EventOverview from '../../components/event-timer/EventOverview';
 import RatingModal, { type RatingSubject } from '../../components/ui/RatingModal';
-import { generateBreakSchedule, isPaid, parseEventDateMX } from '../../utils/calculations';
+import {
+  generateBreakSchedule,
+  isPaid,
+  nowMexicoCity,
+  parseEventDateMX,
+  resumirDescansos,
+} from '../../utils/calculations';
 import { haversineKm, formatDist } from '../../utils/mapUtils';
 import { maxExtraHoursAfter } from '../../utils/logistics';
 import { ARRIVAL_RADIUS_M } from '../../utils/constants';
@@ -86,10 +93,15 @@ const BREAK_OPTIONS = [
   {
     type: 'A',
     label: '15 min por hora',
+    // Las cifras salen de `resumirDescansos`, que SUMA los segmentos de
+    // `generateBreakSchedule` (la misma distribución que event_break_boundaries).
+    // Antes se calculaban aquí a mano con `hours*60 - 15*(hours-1)`, que da 15
+    // min MÁS de música de los que el grupo toca: para 3 h decía 2h30 cuando
+    // son 2h15. La modalidad NO cambia — solo se dice la verdad sobre ella.
     desc: (hours: number) => {
-      const breakMin  = 15 * (hours - 1);
-      const musicMin  = hours * 60 - breakMin;
-      return `Se descansa 15 min después de cada hora, excepto la última\n${hours}h = ${formatMinutes(musicMin)} de música + ${formatMinutes(breakMin)} de descanso`;
+      const r = resumirDescansos(hours, 'A');
+      if (!r) return 'Se descansa 15 min después de cada hora, excepto la última';
+      return `Se descansa 15 min después de cada hora, excepto la última\n${hours}h = ${formatMinutes(r.musicaMin)} de música + ${formatMinutes(r.descansoMin)} de descanso · evento ${formatMinutes(r.totalMin)}`;
     },
     clientVisible: true,
     breakMinutesFor: (hours: number) => 15 * (hours - 1),
@@ -99,8 +111,13 @@ const BREAK_OPTIONS = [
   {
     type: 'B',
     label: '15 min de descanso',
-    desc: (hours: number) =>
-      `Un solo descanso de 15 min a la mitad del evento\n${hours}h contratadas = ${formatMinutes(hours * 60 - 15)} de música + 15 min descanso`,
+    // Mismas cifras, misma fuente que A: aquí la aritmética a mano ya coincidía
+    // (60h − 15), pero se deriva igual para que no puedan separarse nunca.
+    desc: (hours: number) => {
+      const r = resumirDescansos(hours, 'B');
+      if (!r) return 'Un solo descanso de 15 min a la mitad del evento';
+      return `Un solo descanso de 15 min a la mitad del evento\n${hours}h contratadas = ${formatMinutes(r.musicaMin)} de música + ${formatMinutes(r.descansoMin)} descanso · evento ${formatMinutes(r.totalMin)}`;
+    },
     clientVisible: true,
     breakMinutesFor: (_hours: number) => 15,
     totalMinutes: (hours: number) => hours * 60,
@@ -116,8 +133,12 @@ const BREAK_OPTIONS = [
   },
 ];
 
+// Copia local de nowMexicoCity que arrastraba el mismo defecto: el motor de JS
+// del celular no sabe leer el texto de toLocaleString y devolvía Invalid Date,
+// así que el reloj del temporizador podía quedarse sin hora. Ahora usa la
+// implementación buena, una sola (2026-12-22).
 function nowMX(): Date {
-  return new Date(new Date().toLocaleString('en-US', { timeZone: 'America/Mexico_City' }));
+  return nowMexicoCity();
 }
 
 // Normaliza HH:MM:SS o HH:MM → HH:MM (elimina segundos si vienen de Postgres)
@@ -303,49 +324,6 @@ function buildRoute(
   }
   return pts;
 }
-function lerpRoute(route: { latitude: number; longitude: number }[], t: number) {
-  const clamped = Math.max(0, Math.min(1, t));
-  const idx = clamped * (route.length - 1);
-  const lo  = Math.floor(idx);
-  const hi  = Math.min(route.length - 1, lo + 1);
-  const frac = idx - lo;
-  return {
-    latitude:  route[lo].latitude  + (route[hi].latitude  - route[lo].latitude)  * frac,
-    longitude: route[lo].longitude + (route[hi].longitude - route[lo].longitude) * frac,
-  };
-}
-
-function RouteParticle({ route, delay, emoji = '🎵' }: { route: { latitude: number; longitude: number }[]; delay: number; emoji?: string }) {
-  const [pos, setPos] = React.useState(lerpRoute(route, 0));
-  const [started, setStarted] = React.useState(false);
-  React.useEffect(() => {
-    if (route.length < 2) return;
-    let startMs: number | null = null;
-    const DURATION = 4000;
-    const THROTTLE = 120;
-    let lastUpdate = 0;
-    let frameId: number;
-    const beginAt = Date.now() + delay;
-    const tick = () => {
-      frameId = requestAnimationFrame(tick);
-      const now = Date.now();
-      if (now < beginAt) return;
-      if (startMs === null) { startMs = now; setStarted(true); }
-      if (now - lastUpdate < THROTTLE) return;
-      lastUpdate = now;
-      setPos(lerpRoute(route, ((now - startMs) % DURATION) / DURATION));
-    };
-    frameId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(frameId);
-  }, [route, delay]);
-  if (!started) return null;
-  return (
-    <Marker coordinate={pos} anchor={{ x: 0.5, y: 0.5 }} tracksViewChanges>
-      <Text style={etMapSt.noteEmoji}>{emoji}</Text>
-    </Marker>
-  );
-}
-
 function DestPinMarker() {
   const ring1       = React.useRef(new Animated.Value(1)).current;
   const ring2       = React.useRef(new Animated.Value(0.6)).current;
@@ -431,14 +409,45 @@ export default function EventTimerScreen({ route, navigation }: any) {
     3
   , [liveQuote]);
 
+  // A partial navigation snapshot may omit the package fields.
+  const snapshot = reservation.quote ?? reservation._quoteData;
+  const [packageBooking, setPackageBooking] = useState<boolean | null>(
+    isPackageBooking(snapshot) ? true :
+      !reservation.quote_id || (reservation.group?.genre && !offersPackages(reservation.group.genre)) ||
+      (snapshot && 'preset_package_name' in snapshot && 'package_options' in snapshot) ? false : null,
+  );
+  useEffect(() => {
+    if (packageBooking !== null) return;
+    let active = true;
+    void supabase.from('quotes')
+      .select('group_id,preset_package_name,preset_package_price,package_options,category_details')
+      .eq('id', reservation.quote_id).maybeSingle()
+      .then(({ data }) => { if (active && data) setPackageBooking(isPackageBooking(data)); });
+    return () => { active = false; };
+  }, [reservation.quote_id, packageBooking]);
+  const [serviceGenre, setServiceGenre] = useState<string | null>(reservation.group?.genre ?? null);
+  const soundPackage = packageBooking === true && soundService(serviceGenre);
+  const [soundCapacity, setSoundCapacity] = useState(0);
+  useEffect(() => {
+    if (!soundPackage) return;
+    let active = true;
+    setSoundCapacity(0);
+    void maxExtraHoursAfter({
+      groupId: reservation.group_id, eventDate: reservation.event_date,
+      eventTime: reservation.event_time ?? reservation.quote?.event_time,
+      durationHours: contractHours, preciseCapacity: true,
+    }).then(hours => { if (active) setSoundCapacity(soundExtraLimit(hours)); });
+    return () => { active = false; };
+  }, [soundPackage, reservation.group_id, reservation.event_date, reservation.event_time, contractHours]);
   const clientExtraOpts = useMemo(() => {
+    if (packageBooking !== false && !soundPackage) return [];
     const q = liveQuote ?? reservation.quote;
     return [
       { hours: 1, price: (q?.overtime_1h_price ?? 0) as number },
       { hours: 2, price: (q?.overtime_2h_price ?? 0) as number },
       { hours: 3, price: (q?.overtime_3h_price ?? 0) as number },
-    ].filter(o => o.price > 0);
-  }, [liveQuote, reservation.quote]);
+    ].filter(o => o.price > 0 && (!soundPackage || o.hours <= soundCapacity));
+  }, [liveQuote, reservation.quote, packageBooking, soundPackage, soundCapacity]);
 
   // ⏳ Tope de horas extra: si el grupo tiene OTRA tocada después ese día,
   // no se pueden ofrecer horas extra (el traslado de 2h es obligatorio).
@@ -482,7 +491,10 @@ export default function EventTimerScreen({ route, navigation }: any) {
   const [pendingExtraRow, setPendingExtraRow] = useState<any | null>(null);
   const [showPaymentMethodModal, setShowPaymentMethodModal] = useState(false);
   const [clientPendingExtra, setClientPendingExtra] = useState<{ hours: number; price: number } | null>(null);
-  const [breakType, setBreakType] = useState<string>(reservation.break_type ?? '');
+  const [storedBreakType, setBreakType] = useState<string>(reservation.break_type ?? '');
+  // Only new package starts are continuous. Keep the recorded schedule once running.
+  const breakType = packageBooking && !startedAt && !isRunning && !reservation.event_started_at
+    ? 'D' : storedBreakType;
   const [hasArrived, setHasArrived] = useState<boolean>(!!reservation.group_arrived_at);
   const [arrivedAt, setArrivedAt] = useState<string | null>(reservation.group_arrived_at ?? null);
   const [arriving, setArriving] = useState(false);   // verificando GPS al marcar llegada
@@ -560,7 +572,9 @@ export default function EventTimerScreen({ route, navigation }: any) {
   // mesas/sillas/brincolines, Inflables acuáticos, Drones, Cabina 360,
   // Cabina fotográfica). Se pide el mismo tipo de código que el de
   // llegada, pero uno NUEVO y distinto — sin límite de tiempo.
-  const [needsServiceCode, setNeedsServiceCode] = useState(false);
+  const [needsServiceCode, setNeedsServiceCode] = useState<boolean | null>(
+    reservation.group?.genre ? SERVICE_DONE_CODE_GENRES.includes(reservation.group.genre) : null,
+  );
   const [showServiceCodeModal, setShowServiceCodeModal] = useState(false);
   const [serviceCodeInput, setServiceCodeInput] = useState(['', '', '', '']);
   const [serviceCodeLoading, setServiceCodeLoading] = useState(false);
@@ -609,14 +623,15 @@ export default function EventTimerScreen({ route, navigation }: any) {
 
   // Cargar cotización desde DB cuando no viene en route.params
   useEffect(() => {
-    if (liveQuote || !reservation.quote_id) return;
+    if (!reservation.quote_id || (liveQuote && (!soundPackage ||
+      ('overtime_1h_price' in liveQuote && 'overtime_2h_price' in liveQuote)))) return;
     supabase
       .from('quotes')
       .select('id, overtime_1h_price, overtime_2h_price, overtime_3h_price, duration_hours, event_type, notes')
       .eq('id', reservation.quote_id)
       .maybeSingle()
       .then(({ data }) => { if (data) setLiveQuote(data); });
-  }, []);
+  }, [soundPackage, reservation.quote_id]);
 
   // Pre-check: two separate queries.
   // 1. gaveQuery  — ¿ya califiqué al otro? → hasAlreadyRated (controla modal)
@@ -789,7 +804,13 @@ export default function EventTimerScreen({ route, navigation }: any) {
       .single()
       .then(({ data, error }) => {
         const genre = (data as any)?.group?.genre;
-        if (error || !genre) return;
+        if (error || !genre) {
+          // Preserve the original timer fallback when no genre is available.
+          setNeedsServiceCode(previous => previous ?? false);
+          return;
+        }
+        setServiceGenre(genre);
+        if (!offersPackages(genre)) setPackageBooking(prev => prev ?? false);
         setNeedsServiceCode(SERVICE_DONE_CODE_GENRES.includes(genre));
       });
   }, [reservation.id]);
@@ -939,6 +960,28 @@ export default function EventTimerScreen({ route, navigation }: any) {
     }
     return music;
   }, [elapsed, schedule]);
+
+  // Fin del evento en segundos de RELOJ desde el inicio, derivado del ÚLTIMO
+  // segmento de `generateBreakSchedule` — la misma distribución que usa el
+  // servidor (`event_break_boundaries`). NO es tiempo de música: incluye los
+  // descansos, porque es el instante en que el grupo toca su última nota.
+  //
+  // Verificado para A/B/D × 3, 4, 5, 6, 8 y 12 h: el último segmento es
+  // SIEMPRE de tipo 'music', así que el fin del horario es el fin del evento.
+  //
+  // Para qué sirve: los avisos al cliente de «faltan 15/30 min» tienen que
+  // medirse contra ESTO y contra `elapsed` (que también es reloj). Antes se
+  // medían contra `totalSecs`, que es una cota de MÚSICA — mezclar las dos
+  // unidades adelantaba el aviso 15 min en 3 h y hasta 150 min en 12 h, y
+  // solo en la modalidad A.
+  //
+  // Es relativo al inicio, en minutos, así que cruzar la medianoche le da
+  // igual: nunca se compara con una hora del día.
+  const eventEndSecs = useMemo(
+    () => (schedule.length
+      ? schedule[schedule.length - 1].toMin * 60
+      : contractHours * 3600),
+    [schedule, contractHours]);
 
   // ── Derived timing state (needed before useEffects) ─────────────────────
   const remaining  = Math.max(0, totalMusicSecs - musicElapsed);
@@ -1232,8 +1275,11 @@ export default function EventTimerScreen({ route, navigation }: any) {
 
   // ── Aviso 15 min antes del fin → notificar al cliente ────────────────────
   useEffect(() => {
+    if (packageBooking !== false) return;
     if (readOnly || !isRunning || sentMilestones.current.has('15min')) return;
-    const remaining = Math.max(0, totalSecs - elapsed);
+    // Reloj que falta para la última nota, no música restante: `elapsed` es
+    // reloj, así que el otro lado de la resta también tiene que serlo.
+    const remaining = Math.max(0, eventEndSecs - elapsed);
     if (remaining <= 900 && remaining > 0) {
       sentMilestones.current.add('15min');
       warned15MinRef.current = true;
@@ -1260,7 +1306,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
           });
       }
     }
-  }, [elapsed, isRunning]);
+  }, [packageBooking, elapsed, isRunning]);
 
   // ── Modal horas extra cliente — aparece una sola vez al llegar a nearEnd ────
   useEffect(() => {
@@ -1271,7 +1317,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
     if (pendingPaymentExtra) return;
     clientNearEndShownRef.current = true;
     setShowClientNearEndModal(true);
-  }, [nearEnd, isRunning, extraHoursAdded, extraHoursLoaded]);
+  }, [nearEnd, isRunning, extraHoursAdded, extraHoursLoaded, clientExtraOpts]);
 
   // ── Liberar 50% extras al cruzar el tiempo contractual (grupo owner) ────────
   useEffect(() => {
@@ -1288,6 +1334,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
 
   // ── Aviso a las 2 horas → oferta de horas extra al cliente ───────────────
   useEffect(() => {
+    if (packageBooking !== false) return;
     if (!isRunning || sentMilestones.current.has('2h') || readOnly) return;
     if (elapsed >= 7200 && contractHours > 2) {
       sentMilestones.current.add('2h');
@@ -1315,12 +1362,14 @@ export default function EventTimerScreen({ route, navigation }: any) {
           });
       }
     }
-  }, [elapsed, isRunning]);
+  }, [packageBooking, elapsed, isRunning]);
 
   // ── Aviso 30 min antes del fin ────────────────────────────────────────────
   useEffect(() => {
+    if (packageBooking !== false) return;
     if (!isRunning || sentMilestones.current.has('30min') || readOnly) return;
-    const remaining = Math.max(0, totalSecs - elapsed);
+    // Mismo criterio que el aviso de 15 min: reloj contra reloj.
+    const remaining = Math.max(0, eventEndSecs - elapsed);
     if (remaining <= 1800 && remaining > 0) {
       sentMilestones.current.add('30min');
       warned30MinRef.current = true;
@@ -1446,7 +1495,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
     // el código de "servicio terminado" (botón manual). Sin este freno, al
     // cumplirse las horas contratadas este efecto llamaría finishEvent()
     // sin código una y otra vez (falla, reinicia el tick, vuelve a disparar).
-    if (needsServiceCode) return;
+    if (needsServiceCode !== false) return;
     if (!extraHoursLoaded) return;
     if (!isRunning || !startedAt || totalMusicSecs === 0) return;
     if (musicElapsed >= totalMusicSecs) {
@@ -1618,12 +1667,18 @@ export default function EventTimerScreen({ route, navigation }: any) {
   };
 
   const confirmStart = async (autoBreakType?: string) => {
-    const effectiveBreakType = autoBreakType ?? breakType;
+    const effectiveBreakType = packageBooking ? 'D' : autoBreakType ?? breakType;
     setLoading(true);
     const opt = BREAK_OPTIONS.find(o => o.type === effectiveBreakType) ?? BREAK_OPTIONS[1];
-    const minsBreak = opt.breakMinutesFor(contractHours);
-    const minsMusic = contractHours * 60 - minsBreak;
-    if (!breakType) setBreakType(opt.type);
+    // `music_minutes` guarda los minutos REALES de música, de
+    // `resumirDescansos`. Antes se mandaba `contractHours*60 − descansos`, que
+    // en la modalidad A sobra 15 min (180−30=150 en vez de 135). Ninguna
+    // función SQL lee esta columna hoy (`complete_event` usa las horas
+    // contratadas), así que el dato era inerte — pero era falso, y si algún
+    // día alguien lo lee tiene que ser cierto.
+    const minsMusic = resumirDescansos(contractHours, opt.type)?.musicaMin
+      ?? contractHours * 60 - opt.breakMinutesFor(contractHours);
+    if (!breakType || packageBooking) setBreakType(opt.type);
 
     // El ancla del cronómetro (event_started_at) la fija el reloj del
     // SERVIDOR (NOW() dentro del RPC), no el celular del grupo — así
@@ -2324,6 +2379,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
   })();
 
   const getTimerSubtitle = (): string => {
+    if (isCompleted && packageBooking) return 'Servicio finalizado';
     if (isCompleted) return `${contractHours + extraHoursAdded}h tocadas`;
     if (isOnBreak && currentSegment) {
       const bSecs = Math.max(0, currentSegment.toMin * 60 - elapsed);
@@ -2349,21 +2405,38 @@ export default function EventTimerScreen({ route, navigation }: any) {
     return '';
   };
 
+  const detailsFirst = !isRunning && (isCompleted || (!startedAt && !isPaid(reservation.payment_status)));
+  const overview = (
+    <EventOverview
+      reservation={reservation}
+      role={!readOnly ? 'group' : userRole === 'client' || userRole === 'talent' ? userRole : 'viewer'}
+      date={eventDateOnly} time={normEventTime}
+      hours={reservation.hours_count ?? reservation.quote?.duration_hours ?? liveQuote?.duration_hours}
+      kind={reservation.quote?.event_type ?? liveQuote?.event_type ?? reservation._quoteData?.event_type}
+      folio={eventFolio} currency={resCurrency}
+      running={isRunning} onBreak={isOnBreak} completed={isCompleted} arrived={hasArrived}
+    />
+  );
+
   return (
     <View style={st.container}>
       <SafeAreaView style={{ flex: 1 }}>
         <View style={st.header}>
-          <Pressable style={st.backBtn} onPress={() => navigation.goBack()}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Volver" style={st.backBtn} onPress={() => navigation.goBack()}>
             <ArrowLeft size={20} color={COLORS.text} />
           </Pressable>
-          <View style={{ alignItems: 'center' }}>
-            <Text style={st.headerTitle}>Temporizador</Text>
+          <View style={{ flex: 1, alignItems: 'center' }}>
+            <Text style={st.headerTitle}>{isRunning ? 'Temporizador' : 'Detalles del evento'}</Text>
             {reservation.event_date && (
               <Text style={st.headerSub}>
                 {new Date(reservation.event_date + 'T12:00:00').toLocaleDateString('es-MX', { weekday: 'short', day: 'numeric', month: 'short' })}
               </Text>
             )}
           </View>
+          <Pressable accessibilityRole="button" accessibilityLabel="Guía del evento" style={st.backBtn}
+            onPress={() => navigation.navigate('EventGuide', {role: userRole === 'client' ? 'client' : 'group'})}>
+            <BookOpen size={18} color={COLORS.green} />
+          </Pressable>
         </View>
 
         <ScrollView showsVerticalScrollIndicator={false} contentContainerStyle={st.scroll}>
@@ -2399,6 +2472,8 @@ export default function EventTimerScreen({ route, navigation }: any) {
               <Text style={st.payNowBannerTimer}>⏱ Tienes 20 min para confirmar el pago</Text>
             </View>
           )}
+
+          {detailsFirst && overview}
 
           {/* ── TIMER (siempre visible para todos) ──────────── */}
           <View style={st.timerSection}>
@@ -2484,7 +2559,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
 
           {/* ── OFRECER HORAS EXTRA (grupo dueño, solo durante evento activo).
                  Oculto si hay otra tocada después ese día — no hay tiempo. ── */}
-          {!readOnly && isRunning && !isOnBreak && extraHoursCap > 0 && (
+          {packageBooking === false && !readOnly && isRunning && !isOnBreak && extraHoursCap > 0 && (
             <Pressable
               style={({ pressed }) => [st.extraSmallBtn, pressed && { opacity: 0.8 }]}
               onPress={() => navigation.navigate('ExtraHours', { reservation, maxExtra: extraHoursCap })}
@@ -2518,64 +2593,19 @@ export default function EventTimerScreen({ route, navigation }: any) {
             );
           })()}
 
-          {/* ── ROLE CONTEXT STRIP ──────────────────────────────── */}
-          <View style={st.roleContextStrip}>
-            {/* Left: info de la OTRA parte (no del que está viendo) */}
-            <View style={st.roleContextLeft}>
-              {!readOnly && reservation.client?.full_name ? (
-                // Dueño del grupo → ve info del CLIENTE
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                  <View style={st.clientAvatarBox}>
-                    {reservation.client.avatar_url ? (
-                      <Image source={{ uri: reservation.client.avatar_url }} style={st.clientAvatarImg} />
-                    ) : (
-                      <Text style={st.clientAvatarInitial}>
-                        {reservation.client.full_name.charAt(0).toUpperCase()}
-                      </Text>
-                    )}
-                  </View>
-                  <View>
-                    <Text style={st.roleContextLabel} numberOfLines={1}>{reservation.client.full_name}</Text>
-                    <Text style={st.roleContextSub}>Cliente</Text>
-                  </View>
-                </View>
-              ) : (userRole === 'client' || userRole === 'talent') && reservation.group?.name ? (
-                // Cliente o Talento → ve info del GRUPO (con foto si viene en el parámetro)
-                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 10 }}>
-                  <View style={st.clientAvatarBox}>
-                    {(reservation.group as any)?.profile_image ? (
-                      <Image source={{ uri: (reservation.group as any).profile_image }} style={st.clientAvatarImg} />
-                    ) : (
-                      <Text style={st.clientAvatarInitial}>
-                        {reservation.group.name.charAt(0).toUpperCase()}
-                      </Text>
-                    )}
-                  </View>
-                  <View>
-                    <Text style={st.roleContextLabel} numberOfLines={1}>{reservation.group.name}</Text>
-                    <Text style={st.roleContextSub}>Grupo</Text>
-                  </View>
-                </View>
-              ) : null}
-            </View>
-            {/* Right: contracted hours */}
-            <View style={st.roleContextRight}>
-              <Text style={st.roleContextHours}>{contractHours}h</Text>
-              <Text style={st.roleContextHoursLabel}>contratadas</Text>
-            </View>
-          </View>
+          {!detailsFirst && overview}
 
           {/* ── BREAK INFO + SCHEDULE ──────────────────────────── */}
           {breakType ? (
             <View style={st.breakCard}>
               <Text style={st.breakInfoText}>
                 {breakType === 'D'
-                  ? '🎵 Tocarán corrido, sin descansos'
+                  ? (packageBooking ? (needsServiceCode ? 'Servicio por paquete · cierre con código' : 'Paquete · ' + contractHours + ' h continuas') : '🎵 Tocarán corrido, sin descansos')
                   : breakType === 'A'
                   ? '☕ Descanso de 15 min después de cada hora tocada'
                   : '☕ Un descanso de 15 min a la mitad del evento'}
               </Text>
-              {!readOnly && userRole !== 'talent' && !isRunning && !startedAt && (
+              {!packageBooking && !readOnly && userRole !== 'talent' && !isRunning && !startedAt && (
                 <Pressable onPress={() => setShowBreakModal(true)}>
                   <Text style={st.changeBreak}>Cambiar tipo de descanso →</Text>
                 </Pressable>
@@ -2663,47 +2693,17 @@ export default function EventTimerScreen({ route, navigation }: any) {
             )
           )}
 
-          {/* ── STATUS ────────────────────────────────────────── */}
-          <View style={st.statusRow}>
-            {isRunning ? (
-              <Badge label={isOnBreak ? '☕ En descanso' : '🎵 En progreso'} variant={isOnBreak ? 'blue' : 'green'} dot />
-            ) : isCompleted ? (
-              <Badge label="✅ Completado" variant="muted" />
-            ) : startedAt ? (
-              <Badge label="✅ Completado" variant="muted" />
-            ) : (
-              <Badge label="⏳ Sin iniciar" variant="orange" />
-            )}
-          </View>
-
-          {/* ── EVENT INFO ─────────────────────────────────────── */}
           <View style={st.infoCard}>
-            {eventFolio && (
-              <Text style={st.folioChip}>{eventFolio}</Text>
-            )}
-            {/* ❓ Guía del evento — mismo flujo para ambos, cada quien sus pasos */}
-            <Pressable
-              style={st.guideLink}
-              hitSlop={8}
-              onPress={() => navigation.navigate('EventGuide', {
-                role: (userRole === 'client') ? 'client' : 'group',
-              })}
-            >
-              <Text style={st.guideLinkTx}>❓ ¿Cómo funciona el evento?</Text>
-            </Pressable>
             <View style={st.infoRow}>
-              <Clock size={15} color={COLORS.muted2} />
-              <Text style={st.infoText}>
-                {reservation.event_time
-                ? `Inicio: ${formatTime12h(reservation.event_time)}`
-                : 'Hora no especificada'}
-              </Text>
+              <MapPin size={17} color={COLORS.green} />
+              <Text style={st.locationHeading}>Ubicación del evento</Text>
             </View>
-            <View style={st.infoRow}>
-              <MapPin size={15} color={COLORS.muted2} />
-              <Text style={[st.infoText, { flex: 1 }]} numberOfLines={2}>{reservation.address}</Text>
-            </View>
-            {(reservation.address || eventLatLng) && (
+            <Text selectable style={st.infoText}>
+              {isPaid(reservation.payment_status) || userRole === 'client'
+                ? reservation.address?.trim() || 'Dirección por confirmar'
+                : 'La dirección se mostrará al confirmar el pago.'}
+            </Text>
+            {(isPaid(reservation.payment_status) || userRole === 'client') && (reservation.address || eventLatLng) && (
               <Pressable style={st.mapBtn} onPress={openMap}>
                 <Navigation size={14} color={COLORS.green} />
                 <Text style={st.mapBtnText}>Abrir en Google Maps</Text>
@@ -2714,7 +2714,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
             {!readOnly && (eventLatLng || approxDest) && (
               <View style={st.exactMapWrap}>
                 <Text style={st.exactMapLabel}>
-                  {isPaid(reservation.payment_status) ? '📍 Ubicación exacta del cliente' : '📍 Zona aproximada del evento'}
+                  {eventLatLng ? '📍 Ubicación exacta del cliente' : '📍 Zona aproximada del evento'}
                 </Text>
                 <MapView
                   ref={mapRef}
@@ -2743,7 +2743,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
                   {(approxDest || eventLatLng) && (
                     <MapCircle
                       center={eventLatLng ? { latitude: eventLatLng.lat, longitude: eventLatLng.lng } : approxDest!}
-                      radius={isPaid(reservation.payment_status) ? 60 : 450}
+                      radius={eventLatLng ? 60 : 450}
                       fillColor="rgba(0,230,118,0.06)"
                       strokeColor="rgba(0,230,118,0.35)"
                       strokeWidth={1.5}
@@ -2755,11 +2755,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
                   )}
                   {/* Instrumentos viajando del grupo al cliente */}
                   {isPaid(reservation.payment_status) && routePts.length > 1 && (
-                    <>
-                      <RouteParticle route={routePts} delay={0}    emoji="🎸" />
-                      <RouteParticle route={routePts} delay={1333} emoji="🎺" />
-                      <RouteParticle route={routePts} delay={2666} emoji="🎻" />
-                    </>
+                    <ServiceRoute path={routePts} genre={serviceGenre} client={userRole === 'client'} />
                   )}
                   {/* Marcador destino */}
                   {(eventLatLng || approxDest) && (
@@ -2784,15 +2780,18 @@ export default function EventTimerScreen({ route, navigation }: any) {
             )}
           </View>
 
-          {/* ── SOPORTE: siempre visible durante el evento ── */}
-          <Pressable
-            style={st.supportRow}
-            hitSlop={8}
-            onPress={() => openSupport(eventFolio ? `el evento ${eventFolio}` : undefined)}
-          >
-            <Text style={st.supportRowText}>💬 ¿Necesitas ayuda? Contacta a soporte</Text>
-          </Pressable>
-
+          <View style={st.resources}>
+            <Pressable accessibilityRole="button" style={st.supportRow}
+              onPress={() => navigation.navigate('EventGuide', {role: userRole === 'client' ? 'client' : 'group'})}>
+              <BookOpen size={16} color={COLORS.green} />
+              <Text style={st.supportRowText}>Guía del evento</Text>
+            </Pressable>
+            <Pressable accessibilityRole="button" style={st.supportRow}
+              onPress={() => openSupport(eventFolio ? `el evento ${eventFolio}` : undefined)}>
+              <Headphones size={16} color={COLORS.green} />
+              <Text style={st.supportRowText}>Contactar soporte</Text>
+            </Pressable>
+          </View>
 
           {/* ── PUNTUALIDAD: banner pre-evento (solo grupo) ── */}
           {!readOnly && !startedAt && !isCompleted && reservation.event_date && reservation.event_time && (
@@ -3013,7 +3012,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
 
               <View style={st.clientExtraCard}>
                 <Text style={st.clientExtraTitle}>¿Quieres más tiempo? 🎵</Text>
-                <Text style={st.clientExtraSub}>Solicita horas extra con tarjeta — el grupo confirma y el anillo se actualiza automáticamente.</Text>
+                <Text style={st.clientExtraSub}>{soundPackage ? 'Solo Luz y sonido · 60 min de servicio y 15 min de descanso por hora extra. El proveedor debe confirmar.' : 'Solicita horas extra con tarjeta — el grupo confirma y el anillo se actualiza automáticamente.'}</Text>
 
                 {clientPendingExtra ? (
                   <View style={st.clientExtraPending}>
@@ -3131,7 +3130,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
                     {reservation.address ? (
                       <View style={st.clientReqRow}>
                         <Text style={st.clientReqLabel}>Lugar</Text>
-                        <Text style={[st.clientReqValue, { flex: 2 }]} numberOfLines={2}>{reservation.address}</Text>
+                        <Text style={[st.clientReqValue, { flex: 2 }]} numberOfLines={2}>{isPaid(reservation.payment_status) || userRole === 'client' ? reservation.address : 'Dirección disponible al confirmar el pago'}</Text>
                       </View>
                     ) : null}
                     <View style={st.clientReqRow}>
@@ -3529,12 +3528,22 @@ export default function EventTimerScreen({ route, navigation }: any) {
                         )}
                       </Text>
                       <Text style={st.breakOptDesc}>{opt.desc(contractHours)}</Text>
-                      {breakType === opt.type && (
-                        <Text style={st.breakOptCalc}>
-                          → Música: {formatMinutes(contractHours * 60 - opt.breakMinutesFor(contractHours))}
-                          {' · '}Evento: {formatMinutes(opt.totalMinutes(contractHours))}
-                        </Text>
-                      )}
+                      {breakType === opt.type && (() => {
+                        // Música EFECTIVA y duración del EVENTO, las dos desde
+                        // `resumirDescansos`. Antes «Música» restaba los
+                        // descansos a las horas contratadas (180−30=150) y
+                        // «Evento» usaba `totalMinutes` (150): los dos daban el
+                        // mismo número equivocado para la modalidad A, cuando
+                        // en realidad son 135 de música en 165 de evento.
+                        const r = resumirDescansos(contractHours, opt.type);
+                        if (!r) return null;
+                        return (
+                          <Text style={st.breakOptCalc}>
+                            → Música: {formatMinutes(r.musicaMin)}
+                            {' · '}Evento: {formatMinutes(r.totalMin)}
+                          </Text>
+                        );
+                      })()}
                     </View>
                   </View>
                 </Pressable>
@@ -3577,12 +3586,12 @@ export default function EventTimerScreen({ route, navigation }: any) {
       </Modal>
 
       {/* ── HORAS EXTRA — modal automático nearEnd (solo cliente) ─── */}
-      <Modal visible={showClientNearEndModal} transparent animationType="slide">
+      <Modal visible={showClientNearEndModal && (!soundPackage || (isRunning && nearEnd && !pendingPaymentExtra && extraHoursAdded === 0 && clientExtraOpts.length > 0))} transparent animationType="slide">
         <View style={st.nearEndOverlay}>
           <View style={st.nearEndModal}>
             <Text style={st.nearEndTitle}>Quedan menos de 15 min</Text>
             <Text style={st.nearEndSub}>
-              ¿Quieres que el grupo continúe? Selecciona cuánto tiempo extra deseas:
+              {soundPackage ? '¿Quieres extender solo Luz y sonido? Cada hora agrega 60 min de servicio y 15 min de descanso. Requiere confirmación del proveedor.' : '¿Quieres que el grupo continúe? Selecciona cuánto tiempo extra deseas:'}
             </Text>
 
             {/* Recordatorio MSI */}
@@ -3593,7 +3602,7 @@ export default function EventTimerScreen({ route, navigation }: any) {
             {clientPendingExtra ? (
               <View style={st.nearEndPending}>
                 <Text style={st.nearEndPendingText}>
-                  Solicitud de +{clientPendingExtra.hours}h enviada.{'\n'}Esperando confirmación del grupo…
+                  Solicitud de +{clientPendingExtra.hours}h enviada.{'\n'}{soundPackage ? 'Esperando confirmación de Luz y sonido…' : 'Esperando confirmación del grupo…'}
                 </Text>
               </View>
             ) : (
@@ -3996,14 +4005,14 @@ const st = StyleSheet.create({
   selectBreakText: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: '#000' },
 
   // ── Status, info, warning ──────────────────────────────────
-  statusRow: { marginBottom: 14 },
+  locationHeading: {fontFamily:FONTS.bodySemiBold, fontSize:15, color:COLORS.text, flexShrink:1},
   infoCard: {
     width: '100%', backgroundColor: COLORS.card,
     borderRadius: RADIUS.lg, borderWidth: 1, borderColor: COLORS.border,
     padding: SPACING.lg, marginBottom: 14, gap: 10,
   },
   infoRow: { flexDirection: 'row', alignItems: 'center', gap: 10 },
-  infoText: { fontFamily: FONTS.body, fontSize: 14, color: COLORS.text, flex: 1 },
+  infoText: { fontFamily: FONTS.body, fontSize: 14, lineHeight:21, color:'#bec9c3' },
   mapBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 8,
     backgroundColor: '#FFFFFF', borderRadius: RADIUS.full,
@@ -4568,34 +4577,12 @@ const st = StyleSheet.create({
   extraCommValue: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.text },
 
   // ── Header improvements ────────────────────────────────────
-  headerSub: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted, marginTop: 1, letterSpacing: 0.2 },
+  headerSub: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2, marginTop: 1, letterSpacing: 0.2 },
   rolePill: {
     paddingHorizontal: 10, paddingVertical: 6, borderRadius: RADIUS.full,
     borderWidth: 1, alignItems: 'center', justifyContent: 'center',
   },
   rolePillText: { fontSize: 16 },
-
-  // ── Role context strip ────────────────────────────────────
-  roleContextStrip: {
-    width: '100%', flexDirection: 'row', alignItems: 'center',
-    backgroundColor: COLORS.card, borderRadius: RADIUS.lg,
-    borderWidth: 1, borderColor: COLORS.border,
-    paddingHorizontal: 16, paddingVertical: 12,
-    marginBottom: 14,
-  },
-  roleContextLeft: { flex: 1, gap: 2 },
-  roleContextLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.text },
-  roleContextSub: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
-  clientAvatarBox: {
-    width: 32, height: 32, borderRadius: 16, overflow: 'hidden',
-    backgroundColor: COLORS.card2, borderWidth: 1, borderColor: COLORS.border,
-    alignItems: 'center', justifyContent: 'center',
-  },
-  clientAvatarImg:     { width: 32, height: 32, borderRadius: 16 },
-  clientAvatarInitial: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.muted2 },
-  roleContextRight: { alignItems: 'flex-end' },
-  roleContextHours: { fontFamily: FONTS.title, fontSize: 20, color: COLORS.green, lineHeight: 22 },
-  roleContextHoursLabel: { fontFamily: FONTS.body, fontSize: 10, color: COLORS.muted, letterSpacing: 0.3 },
 
   // ── Improved arrived / readOnly banners ────────────────────
   arrivedIconWrap: {
@@ -4610,19 +4597,11 @@ const st = StyleSheet.create({
   },
   exactMapWrap:  { marginTop: 12 },
   exactMapLabel: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted2, marginBottom: 6 },
-  folioChip: {
-    fontFamily: FONTS.title, fontSize: 14, color: COLORS.green,
-    letterSpacing: 2.5, textAlign: 'center',
-    alignSelf: 'center', overflow: 'hidden',
-    backgroundColor: 'rgba(0,230,118,0.08)',
-    borderWidth: 1, borderColor: 'rgba(0,230,118,0.35)',
-    borderRadius: RADIUS.full, paddingHorizontal: 16, paddingVertical: 6,
-    marginBottom: 4,
-  },
-  supportRow:     { alignSelf: 'center', marginTop: 14, paddingVertical: 8, paddingHorizontal: 14 },
-  supportRowText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, textDecorationLine: 'underline' },
-  guideLink:   { alignSelf: 'center', marginBottom: 8, paddingVertical: 2, paddingHorizontal: 10 },
-  guideLinkTx: { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, textDecorationLine: 'underline' },
+  resources: {width:'100%', flexDirection:'row', flexWrap:'wrap', gap:8, marginBottom:16},
+  supportRow: {flexGrow:1, flexDirection:'row', justifyContent:'center', alignItems:'center',
+    paddingVertical:12, paddingHorizontal:10, minHeight:46, gap:7, backgroundColor:COLORS.card,
+    borderWidth:1, borderColor:COLORS.border, borderRadius:RADIUS.md},
+  supportRowText: {fontFamily:FONTS.bodyMedium, fontSize:13, color:COLORS.text, flexShrink:1},
   exactMap:      { width: '100%', height: 220, borderRadius: RADIUS.lg, overflow: 'hidden' },
 
   // ── Actions (Commit 4) ────────────────────────────────────

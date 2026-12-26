@@ -30,7 +30,7 @@ export default function GroupQrScreen({ route, navigation }: any) {
   const group = route?.params?.group ?? {};
   const groupUrl = group?.id ? `https://www.daricefy.com/grupos/${group.id}` : 'https://www.daricefy.com';
 
-  const exportRef = useRef<View>(null);
+  const exportRef = useRef<React.ComponentRef<typeof View>>(null);
   const [saving, setSaving] = useState(false);
   const [sharing, setSharing] = useState(false);
 

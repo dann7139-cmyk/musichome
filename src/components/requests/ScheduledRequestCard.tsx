@@ -17,7 +17,7 @@ import { Image, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Clock, MapPin, Users, Zap } from 'lucide-react-native';
 import { COLORS, FONTS, RADIUS } from '../../config/theme';
 import { parseEventDateMX } from '../../utils/calculations';
-import { formatDist, haversineKm, privacyOffsetZone } from '../../utils/mapUtils';
+import { formatDist, haversineKm, eventCardCenter, requestMapCenter } from '../../utils/mapUtils';
 import RequestZoneMap, { EVENT_LABELS, fmtDate, MAP_H } from './RequestZoneMap';
 import RequestDetailsModal from './RequestDetailsModal';
 
@@ -38,6 +38,7 @@ export interface ScheduledRequestData {
   comments: string | null;
   created_at: string;
   expires_at: string;
+  dispatchId?: string;
   notified_count: number | null;
   latitude?: number | null;
   longitude?: number | null;
@@ -85,12 +86,8 @@ export default function ScheduledRequestCard({
   request: req, alreadyProposed, highlighted, userLocation, groupPhotoUrl, onPropose, onPressMap, onViewProfile,
 }: Props) {
   const [detailsOpen, setDetailsOpen] = useState(false);
-  const center = privacyOffsetZone(
-    req.id, req.location_city, req.location_estado,
-    req.latitude, req.longitude,
-    req.event_lat, req.event_lng,
-  );
-  const distKm = userLocation
+  const center = requestMapCenter(req);
+  const distKm = userLocation && center && eventCardCenter(req)
     ? haversineKm(userLocation.latitude, userLocation.longitude, center.latitude, center.longitude)
     : null;
 
@@ -113,12 +110,12 @@ export default function ScheduledRequestCard({
     <View style={[s.card, highlighted && s.cardHighlighted, isNew && !highlighted && s.cardNew]}>
 
       {/* Mapa de zona — tocar abre el modal de zona completa */}
-      <Pressable onPress={onPressMap}>
-        <RequestZoneMap mapId={req.id} center={center} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} typeLabel="📅 Programada" />
-        <View style={s.expandChip} pointerEvents="none">
+      <Pressable onPress={onPressMap} disabled={!center}>
+        <RequestZoneMap genre={req.genre} mapId={req.id} center={center} userLocation={userLocation} groupPhotoUrl={groupPhotoUrl} typeLabel={req.dispatchId ? '⚡ Express' : '📅 Programada'} />
+        {center && <View style={s.expandChip} pointerEvents="none">
           <MapPin size={9} color={COLORS.green} />
           <Text style={s.expandChipTx}>Ampliar</Text>
-        </View>
+        </View>}
       </Pressable>
 
       {/* Expiración de la solicitud, anclada al mapa como el countdown exprés */}

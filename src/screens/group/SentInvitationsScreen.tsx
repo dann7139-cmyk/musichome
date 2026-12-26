@@ -41,7 +41,7 @@ interface SentInvitation {
   } | null;
   event: {
     event_date: string;
-    address: string;
+    address?: string;
   } | null;
 }
 
@@ -74,13 +74,22 @@ export default function SentInvitationsScreen({ navigation }: any) {
           message,
           created_at,
           talent:invited_user_id (full_name, avatar_url),
-          event:event_id (event_date, address)
+          event:event_id (event_date)
         `)
         .eq('group_id', gid)
         .order('created_at', { ascending: false });
 
       if (!error && data) {
-        setInvitations(data as unknown as SentInvitation[]);
+        const rows = data as unknown as SentInvitation[];
+        const ids = rows.map(row => row.event_id).filter((id): id is string => !!id);
+        if (ids.length) {
+          const {data: paid} = await supabase.from('reservations').select('event_id,address')
+            .eq('group_id', gid).in('event_id', ids).in('payment_status', ['paid','deposit_paid','fully_paid']);
+          for (const row of rows) {
+            if (row.event) row.event.address = paid?.find(r => r.event_id === row.event_id)?.address;
+          }
+        }
+        setInvitations(rows);
       }
     }
 

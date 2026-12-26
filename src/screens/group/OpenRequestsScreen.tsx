@@ -1,3 +1,7 @@
+import { Alert } from 'react-native';
+import { requestMapCenter, mapRegionForPoints } from '../../utils/mapUtils';
+import { activeDispatch, generalRequest, visibleRequests, RequestDispatch } from '../../utils/requestVisibility';
+import ServiceRoute from '../../components/requests/ServiceRoute';
 /**
  * OpenRequestsScreen — Panel de Solicitudes Abiertas (grupo)
  *
@@ -131,6 +135,9 @@ const DARK_MAP_STYLE = EARTH_STYLE;
 
 // ─── Tipos ────────────────────────────────────────────────────────────────────
 interface EventRequest {
+  dispatchId?: string;
+  dispatchExpiresAt?: string;
+  express_window_until?: string | null;
   id: string;
   client_id: string;
   genre: string;
@@ -182,7 +189,7 @@ function seededRand(seed: string, idx: number): number {
 }
 
 // Emojis que viajan por la ruta hacia la zona
-const ROUTE_NOTES = ['🎵', '🎶', '🎸', '🎺'];
+
 
 // Punto en el borde del círculo (radio dado) en dirección al grupo
 function calcCircleBoundaryPoint(
@@ -193,7 +200,7 @@ function calcCircleBoundaryPoint(
   const dLat = groupLoc.latitude - center.lat;
   const dLng = groupLoc.longitude - center.lng;
   const dist = Math.sqrt(dLat * dLat + dLng * dLng);
-  if (dist === 0) return { latitude: center.lat + 0.013, longitude: center.lng };
+  if (dist <= radiusMeters / 111320) return { latitude: center.lat, longitude: center.lng };
   const radiusDeg = radiusMeters / 111320;
   const cosLat = Math.cos((center.lat * Math.PI) / 180);
   return {
@@ -241,23 +248,12 @@ function computeRouteWaypoints(
 }
 
 // Interpola coordenadas a lo largo de los waypoints (t: 0→1)
-function lerpAlongRoute(
-  waypoints: { latitude: number; longitude: number }[],
-  t: number,
-): { latitude: number; longitude: number } {
-  const segCount = waypoints.length - 1;
-  const scaled   = t * segCount;
-  const segIdx   = Math.min(Math.floor(scaled), segCount - 1);
-  const segT     = scaled - segIdx;
-  const a = waypoints[segIdx];
-  const b = waypoints[segIdx + 1];
-  return {
-    latitude:  a.latitude  + (b.latitude  - a.latitude)  * segT,
-    longitude: a.longitude + (b.longitude - a.longitude) * segT,
-  };
+function requestCenter(request: EventRequest) {
+  const zone = requestMapCenter(request);
+  return zone ? {lat: zone.latitude, lng: zone.longitude}
+    : getCityCoords(request.location_city, request.id, request.location_municipio);
 }
 
-// ─── Componente: Modal con mapa de zona aproximada ───────────────────────────
 function ZoneMapModal({
   request,
   onClose,
@@ -266,20 +262,12 @@ function ZoneMapModal({
   onClose: () => void;
 }) {
   const { t } = useTranslation();
-  const scaleAnims = useRef(
-    Array.from({ length: 4 }, () => new Animated.Value(1.0))
-  ).current;
-
   const [groupLoc,      setGroupLoc]      = useState<{ latitude: number; longitude: number } | null>(null);
-  const [emojiPositions, setEmojiPositions] = useState<{ latitude: number; longitude: number }[]>([]);
-  const progressRef  = useRef<number[]>([0, 0.25, 0.5, 0.75]);
-  const intervalRef  = useRef<ReturnType<typeof setInterval> | null>(null);
-  const waypointsRef = useRef<{ latitude: number; longitude: number }[]>([]);
-
   useEffect(() => {
     if (!request) return;
-
-    const center = getCityCoords(request.location_city, request.id, request.location_municipio);
+    let live = true;
+    setGroupLoc(null);
+    const center = requestCenter(request);
 
     // Obtener ubicación real del dispositivo o usar fallback
     (async () => {
@@ -296,41 +284,9 @@ function ZoneMapModal({
         // Silencioso — simulador / sin permiso
       }
       if (!loc) loc = computeFallbackGroupLoc(center, request.id);
-      setGroupLoc(loc);
-
-      const lineEnd  = calcCircleBoundaryPoint(loc, center, 1500);
-      const waypoints = computeRouteWaypoints(loc, lineEnd, request.id);
-      waypointsRef.current = waypoints;
-
-      progressRef.current = [0, 0.25, 0.5, 0.75];
-      setEmojiPositions(progressRef.current.map(t => lerpAlongRoute(waypoints, t)));
-
-      // Mover emojis a lo largo de la ruta
-      intervalRef.current = setInterval(() => {
-        progressRef.current = progressRef.current.map(p => (p + 0.005) % 1);
-        setEmojiPositions(
-          progressRef.current.map(t => lerpAlongRoute(waypointsRef.current, t))
-        );
-      }, 50);
+      if (live) setGroupLoc(loc);
     })();
-
-    // Pulso/explosión para cada emoji
-    scaleAnims.forEach((anim, i) => {
-      Animated.loop(
-        Animated.sequence([
-          Animated.delay(i * 250),
-          Animated.timing(anim, { toValue: 1.9, duration: 300, useNativeDriver: true }),
-          Animated.timing(anim, { toValue: 1.0, duration: 300, useNativeDriver: true }),
-          Animated.delay(700),
-        ])
-      ).start();
-    });
-
-    return () => {
-      scaleAnims.forEach(a => a.stopAnimation());
-      if (intervalRef.current) clearInterval(intervalRef.current);
-      intervalRef.current = null;
-    };
+    return () => { live = false; };
   }, [request?.id]);
 
   if (!request) return null;
@@ -339,19 +295,12 @@ function ZoneMapModal({
   const isPaid           = res?.payment_status === 'paid' || res?.payment_status === 'deposit_paid' || res?.payment_status === 'fully_paid';
   const exactAddress     = isPaid ? (res?.address ?? null) : null;
 
-  const center           = getCityCoords(request.location_city, request.id, request.location_municipio);
+  const center           = requestCenter(request);
   const effectiveGroup   = groupLoc ?? computeFallbackGroupLoc(center, request.id);
   const lineEnd          = calcCircleBoundaryPoint(effectiveGroup, center, 1500);
-  const routeWaypoints   = waypointsRef.current.length > 0
-    ? waypointsRef.current
-    : computeRouteWaypoints(effectiveGroup, lineEnd, request.id);
+  const routeWaypoints   = computeRouteWaypoints(effectiveGroup, lineEnd, request.id);
 
-  const initialRegion = {
-    latitude:       center.lat,
-    longitude:      center.lng,
-    latitudeDelta:  0.038,
-    longitudeDelta: 0.038,
-  };
+  const initialRegion = mapRegionForPoints(effectiveGroup, {latitude:center.lat, longitude:center.lng});
 
   return (
     <Modal visible={!!request} transparent animationType="slide" onRequestClose={onClose}>
@@ -381,6 +330,7 @@ function ZoneMapModal({
             <MapView
               provider={PROVIDER_GOOGLE}
               style={ms.map}
+              key={request.id + (groupLoc ? ':ready' : ':initial')}
               initialRegion={initialRegion}
               customMapStyle={DARK_MAP_STYLE}
               scrollEnabled={true}
@@ -422,24 +372,7 @@ function ZoneMapModal({
                 lineDashPattern={[10, 7]}
               />
 
-              {/* ── Emojis musicales con explosión viajando por la ruta ─── */}
-              {emojiPositions.map((coord, i) => (
-                <Marker
-                  key={`route-note-${i}`}
-                  coordinate={coord}
-                  anchor={{ x: 0.5, y: 0.5 }}
-                  tracksViewChanges
-                >
-                  <Animated.View
-                    style={[
-                      ms.routeNoteWrap,
-                      { transform: [{ scale: scaleAnims[i] }] },
-                    ]}
-                  >
-                    <Text style={ms.routeNoteEmoji}>{ROUTE_NOTES[i]}</Text>
-                  </Animated.View>
-                </Marker>
-              ))}
+              <ServiceRoute path={routeWaypoints} genre={request.genre} />
             </MapView>
 
             {/* Overlay: dirección exacta si está pagado, o aviso de zona si no */}
@@ -607,7 +540,17 @@ export default function OpenRequestsScreen({ navigation, route }: any) {
     const surgeFactor: number = (surgeData as any)?.surge_factor ?? 1;
 
     setMyProposalIds(new Set((myPropsData ?? []).map((p: any) => p.request_id)));
-    setRequests(((data ?? []) as EventRequest[]).map(r => ({ ...r, demand_multiplier: surgeFactor })));
+    // Conservar el acceso desde la lista solo para el grupo asignado.
+    let assigned: RequestDispatch[] = [];
+    if (data?.some((r: any) => !generalRequest(r))) {
+      const { data: dispatches } = await supabase.from('express_dispatches')
+        .select('id, request_id, expires_at').eq('group_id', grp.id)
+        .in('status', ['pending_broadcast', 'quoting'])
+        .gt('expires_at', new Date().toISOString());
+      assigned = dispatches ?? [];
+    }
+    setRequests(visibleRequests<EventRequest>((data ?? []) as EventRequest[], assigned)
+      .map((r: any) => ({ ...r, demand_multiplier: surgeFactor })));
     setAcceptedCount(count ?? 0);
     setLoading(false);
   };
@@ -619,7 +562,12 @@ export default function OpenRequestsScreen({ navigation, route }: any) {
 
   const handlePropose = (req: EventRequest) => {
     // Abre el formulario de cotización — el grupo llena precios antes de proponer
-    navigation.navigate('ProposeRequest', { request: req });
+    if (req.dispatchId && !activeDispatch({expires_at: req.dispatchExpiresAt})) {
+      setRequests(prev => prev.filter(item => item.id !== req.id));
+      Alert.alert('Solicitud vencida', 'Ya terminó el plazo para enviar una propuesta.');
+      return;
+    }
+    navigation.navigate('ProposeRequest', { request: req, dispatchId: req.dispatchId });
   };
 
   if (loading) {

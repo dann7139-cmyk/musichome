@@ -174,6 +174,10 @@ export default function DestacadoScreen({ navigation, route }: any) {
         if (!secret) throw new Error('No se recibió el token de pago');
 
         const { error: initErr } = await initPaymentSheet({
+      // Sin returnURL, Stripe esconde del Payment Sheet los metodos que
+      // salen de la app y regresan (3D Secure del banco, entre otros).
+      // El esquema es el de app.json -> expo.scheme.
+      returnURL: 'daricefy://stripe-redirect',
           paymentIntentClientSecret: secret,
           merchantDisplayName: 'Daricefy',
           style: 'alwaysDark',

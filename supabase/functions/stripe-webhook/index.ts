@@ -535,6 +535,44 @@ export async function handleRequest(req: Request): Promise<Response> {
     }
   }
 
+  // ── charge.dispute.created / charge.dispute.closed ───────────────────
+  // Contracargo bancario real (cliente le dice a su banco "no reconozco
+  // este cargo") — distinto de charge.refunded (reembolso voluntario de
+  // arriba). Petición real 2026-09-22: "que pasa si un cliente paga a
+  // meses pero le pone que cargo no reconocido" — antes esto no se
+  // procesaba en absoluto. handle_chargeback_created cancela la reserva si
+  // el evento no ha pasado, revierte el dinero ya liberado al grupo (puede
+  // dejarlo en deuda, se netea contra sus próximos eventos — mismo
+  // mecanismo que resolve_dispute/sql/427), y notifica a los admins del
+  // país correspondiente + al grupo.
+  if (event.type === 'charge.dispute.created') {
+    const dispute = event.data.object as any;
+    const piId = dispute.payment_intent ?? null;
+    if (!piId) {
+      console.warn('[Stripe Webhook] charge.dispute.created sin payment_intent:', dispute.id);
+    } else {
+      const { data, error } = await supabase.rpc('handle_chargeback_created', {
+        p_stripe_dispute_id: dispute.id,
+        p_payment_intent_id: piId,
+        p_amount: (dispute.amount ?? 0) / 100,
+        p_currency: (dispute.currency ?? 'mxn').toUpperCase(),
+        p_reason: dispute.reason ?? null,
+      });
+      if (error) console.error('[Stripe Webhook] handle_chargeback_created:', error.message);
+      else console.log('[Stripe Webhook] chargeback creado:', JSON.stringify(data));
+    }
+  }
+
+  if (event.type === 'charge.dispute.closed') {
+    const dispute = event.data.object as any;
+    const { data, error } = await supabase.rpc('handle_chargeback_closed', {
+      p_stripe_dispute_id: dispute.id,
+      p_status: dispute.status ?? 'lost',
+    });
+    if (error) console.error('[Stripe Webhook] handle_chargeback_closed:', error.message);
+    else console.log('[Stripe Webhook] chargeback cerrado:', JSON.stringify(data));
+  }
+
   // ── Verificación Plus — Subscriptions ────────────────────────────
   // Estos handlers gestionan el ciclo de vida de Plus.
   // activate_plus / deactivate_plus son SECURITY DEFINER y solo accesibles

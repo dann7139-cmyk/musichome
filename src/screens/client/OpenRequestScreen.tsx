@@ -1,9 +1,11 @@
+import { dispatchSavedRequest } from '../../utils/requestDispatch';
+import { ServiceIcon } from '../../components/requests/ServiceRoute';
+import { eventZone } from '../../utils/serviceRoute';
 /**
  * OpenRequestScreen — Solicitud Inmediata (tipo Uber)
  *
  * El cliente elige un género musical y llena los detalles del evento.
- * La solicitud llega a TODOS los grupos de ese género.
- * El primer grupo que acepte se queda con el evento.
+ * El cliente compara propuestas de los proveedores que respondieron.
  */
 import * as Location from 'expo-location';
 import { ArrowLeft, CheckCircle, Clock, Navigation, Send, Trash2 } from 'lucide-react-native';
@@ -32,24 +34,7 @@ import TimePickerModal from '../../components/ui/TimePickerModal';
 
 // ─── Datos ────────────────────────────────────────────────────────────────────
 
-const MUSIC_GENRES = [
-  { key: 'Norteño',           label: '🪗 Norteño' },
-  { key: 'Banda',             label: '🎺 Banda' },
-  { key: 'Mariachi',          label: '🎻 Mariachi' },
-  { key: 'Grupero',           label: '🎸 Grupero' },
-  { key: 'Cumbia',            label: '🥁 Cumbia' },
-  { key: 'Salsa',             label: '💃 Salsa' },
-  { key: 'Jazz',              label: '🎷 Jazz' },
-  { key: 'Rock',              label: '🤘 Rock' },
-  { key: 'Pop',               label: '🎤 Pop' },
-  { key: 'Regional Mexicano', label: '🇲🇽 Regional Mexicano' },
-  { key: 'Tropical',          label: '🌴 Tropical' },
-  { key: 'Ranchero',          label: '🤠 Ranchero' },
-  { key: 'Electrónica',       label: '🎧 Electrónica' },
-  { key: 'Barra de mixología', label: '🍸 Barra de mixología' },
-  { key: 'Sonido / Iluminación', label: '🔊 Luz y Sonido' },
-  { key: 'Otro',              label: '🎵 Otro' },
-];
+import { MUSIC_GENRES } from '../../constants/openRequestGenres';
 
 const EVENT_TYPES = [
   { key: 'fiesta_privada', label: '🎉 Fiesta privada' },
@@ -124,20 +109,15 @@ function ChipGrid<T extends string | number>({
 // ─── Screen ──────────────────────────────────────────────────────────────────
 
 const STATUS_LABELS: Record<string, { label: string; color: string }> = {
-  open:           { label: '⏳ Esperando grupo',    color: '#00E676' },
-  en_negociacion: { label: '🤝 Grupo interesado',   color: '#FFB300' },
-  negotiating:    { label: '🤝 Grupos interesados',  color: '#FFB300' },
+  open:           { label: '⏳ Esperando propuestas',    color: '#00E676' },
+  en_negociacion: { label: '🤝 Proveedor interesado',   color: '#FFB300' },
+  negotiating:    { label: '🤝 Proveedores interesados',  color: '#FFB300' },
   accepted:       { label: '✅ Confirmada',          color: '#40C4FF' },
   cancelled:      { label: '❌ Cancelada',           color: '#666' },
   expired:        { label: '⌛ Expirada',            color: '#FF6400' },
 };
 
-const GENRE_EMOJIS: Record<string, string> = {
-  'Norteño': '🪗', 'Banda': '🎺', 'Mariachi': '🎻', 'Grupero': '🎸',
-  'Cumbia': '🥁', 'Salsa': '💃', 'Jazz': '🎷', 'Rock': '🤘', 'Pop': '🎤',
-  'Regional Mexicano': '🇲🇽', 'Tropical': '🌴', 'Ranchero': '🤠',
-  'Electrónica': '🎧', 'Otro': '🎵',
-};
+
 
 function fmtDate(d: string) {
   return new Date(d + 'T12:00:00').toLocaleDateString('es-MX', {
@@ -183,13 +163,13 @@ export default function OpenRequestScreen({ navigation, route }: any) {
 
       if (allProposals && allProposals.length > 0) {
         // Fetch group info for all proposing groups
-        const ownerIds = [...new Set(allProposals.map((p: any) => p.group_owner_id).filter(Boolean))];
+        const providerIds = [...new Set(allProposals.map((p: any) => p.group_id).filter(Boolean))];
         const { data: groups } = await supabase
           .from('groups')
-          .select('id, owner_id, name, genre, profile_image, city')
-          .in('owner_id', ownerIds);
-        const groupByOwner: Record<string, any> = Object.fromEntries(
-          (groups ?? []).map((g: any) => [g.owner_id, g])
+          .select('id, owner_id, name, genre, profile_image, country, city')
+          .in('id', providerIds);
+        const groupById: Record<string, any> = Object.fromEntries(
+          (groups ?? []).map((g: any) => [g.id, g])
         );
 
         // Group proposals by request_id
@@ -197,7 +177,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
           if (!proposalsByReq[p.request_id]) proposalsByReq[p.request_id] = [];
           proposalsByReq[p.request_id].push({
             ...p,
-            group: groupByOwner[p.group_owner_id] ?? null,
+            group: groupById[p.group_id] ?? null,
           });
         });
       }
@@ -392,29 +372,32 @@ export default function OpenRequestScreen({ navigation, route }: any) {
   };
 
   // Paso 1: Género
-  const [genre, setGenre] = useState<string | null>(null);
+  // A shortcut opens a fresh request, never reuses a previous provider or package.
+  const draft = route?.params?.quoteDraft;
+  const [genre, setGenre] = useState<string | null>(MUSIC_GENRES.find(g => g.key === draft?.genre)?.key ?? null);
 
   // Paso 2: Evento
-  const [eventType,    setEventType]    = useState<string | null>(null);
+  const [eventType,    setEventType]    = useState<string | null>(EVENT_TYPES.find(e => e.key === draft?.eventType)?.key ?? null);
   const eventDate = (() => {
     const n = new Date();
     return `${n.getFullYear()}-${String(n.getMonth()+1).padStart(2,'0')}-${String(n.getDate()).padStart(2,'0')}`;
   })();
-  const [eventTime,    setEventTime]    = useState('');
+  const [eventTime,    setEventTime]    = useState<string>(draft?.eventDate === eventDate ? draft.eventTime : '');
   const [showTimePicker, setShowTimePicker] = useState(false);
-  const [hours,        setHours]        = useState<number>(3);
-  const [guestCount,   setGuestCount]   = useState('');
+  const [hours,        setHours]        = useState<number>(DURATION_OPTIONS.find(h => h.value === draft?.duration)?.value ?? 3);
+  const [guestCount,   setGuestCount]   = useState<string>(draft?.guestCount ?? '');
 
   // GPS auto-location
   const [locationLoading,    setLocationLoading]    = useState(false);
+  const detectedZone = React.useRef<ReturnType<typeof eventZone> | null>(null);
   const [locationDetected,   setLocationDetected]   = useState(false);
   const [showLocationInputs, setShowLocationInputs] = useState(false);
 
   // Paso 3: Ubicación
   const [city,            setCity]            = useState('');
-  const [municipio,       setMunicipio]       = useState('');
-  const [estado,          setEstado]          = useState('');
-  const [address,         setAddress]         = useState('');
+  const [municipio,       setMunicipio]       = useState<string>(draft?.municipio ?? '');
+  const [estado,          setEstado]          = useState<string>(draft?.estado ?? '');
+  const [address,         setAddress]         = useState<string>(draft?.address ?? '');
   const [addressConfirmed, setAddressConfirmed] = useState(false);
 
   // Paso 4: Detalles del lugar
@@ -433,6 +416,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
   const [surgeInfo, setSurgeInfo] = useState<{ surge_factor: number; client_message: string } | null>(null);
 
   useEffect(() => {
+    if (draft?.address) { setShowLocationInputs(true); return; }
     (async () => {
       setLocationLoading(true);
       try {
@@ -441,6 +425,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
           const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
           const [geo] = await Location.reverseGeocodeAsync(pos.coords);
           if (geo) {
+            detectedZone.current = eventZone(pos.coords.latitude, pos.coords.longitude);
             setCity(geo.city ?? geo.subregion ?? '');
             setEstado(geo.region ?? '');
             setMunicipio(geo.subregion ?? geo.district ?? '');
@@ -478,15 +463,29 @@ export default function OpenRequestScreen({ navigation, route }: any) {
     Linking.openURL(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(full)}`);
   };
 
+  const locationStepReady = !!eventTime && Number(guestCount) > 0 &&
+    !!city.trim() && !!estado.trim() && !!address.trim() && addressConfirmed;
+
   const canSubmit =
     !!genre && !!eventType && !!eventTime && !!hours &&
     !!guestCount && parseInt(guestCount) > 0 &&
     !!city.trim() && !!estado.trim() &&
-    !!address.trim() &&
+    !!address.trim() && addressConfirmed &&
     !!venueCovered && !!venueSize && !!needsSound &&
     !commentsWarn;
 
+  const submitting = React.useRef(false);
+  const saved = React.useRef(false);
   const handleSubmit = async () => {
+    if (submitting.current || saved.current) return;
+    submitting.current = true;
+    setLoading(true);
+    try { await submitExpress(); }
+    catch { Alert.alert('Revisa Mis solicitudes antes de volver a enviar.'); }
+    finally { submitting.current = false; setLoading(false); }
+  };
+
+  const submitExpress = async () => {
     if (!canSubmit) {
       Alert.alert('Campos incompletos', 'Por favor completa todos los campos requeridos.');
       return;
@@ -520,54 +519,20 @@ export default function OpenRequestScreen({ navigation, route }: any) {
       .select()
       .single();
 
-    setLoading(false);
-
     if (error) {
       Alert.alert('Error', error.message ?? 'No se pudo enviar tu solicitud.');
       return;
     }
 
-    // Obtener GPS del cliente para ordenar grupos por proximidad
-    let eventLat: number | null = null;
-    let eventLng: number | null = null;
-    try {
-      const { status } = await Location.requestForegroundPermissionsAsync();
-      if (status === 'granted') {
-        const pos = await Location.getCurrentPositionAsync({ accuracy: Location.Accuracy.Balanced });
-        eventLat = pos.coords.latitude;
-        eventLng = pos.coords.longitude;
-      }
-    } catch (_) { /* sin GPS → ordena sin distancia */ }
-
-    // Canal Express: crear dispatches en tiempo real para grupos cercanos
-    const { data: expressResult } = await supabase.rpc('dispatch_express_request', {
-      p_request_id: inserted.id,
-    });
-
-    const expressDispatched: number = expressResult?.dispatched ?? 0;
-
-    // Ola 1 legacy (push notifications) — solo si el express no alcanzó grupos
-    if (expressDispatched === 0) {
-      await supabase.rpc('notify_wave_1', {
-        p_request_id: inserted.id,
-        p_event_lat:  eventLat,
-        p_event_lng:  eventLng,
-        p_radius_km:  50,
-      });
-    }
-
+    saved.current = true;
+    const notified = await dispatchSavedRequest(
+      (name, args) => supabase.rpc(name, args), inserted, detectedZone.current,
+    );
     Alert.alert(
-      expressDispatched > 0 ? '⚡ Solicitud enviada' : '✅ Solicitud enviada',
-      expressDispatched > 0
-        // Auditoría 2026-09-28: este aviso prometía "3 minutos", un residuo de
-        // sql/217 (v_window_minutes := 3). La ventana subió 3 → 15 → 60 → 180 min
-        // (sql/366, 368, 456) y hoy TODO el flujo exprés dura 3 h: los dispatches y
-        // `express_window_until` vencen a los 180 min y `event_requests.expires_at`
-        // nace en NOW() + 3 h. Los grupos pueden cotizar desde el instante 0 (la ola 1
-        // avisa a los 3 mejores de inmediato) y durante toda la ventana.
-        ? `Tu solicitud llegó a ${expressDispatched} grupo${expressDispatched !== 1 ? 's' : ''} de ${genre} en tiempo real. Estará activa por hasta 3 horas y pueden enviarte cotizaciones desde este momento.`
-        : `Tu solicitud fue enviada. Los grupos de ${genre} en tu área la verán en breve.`,
-      [{ text: 'Perfecto', onPress: () => navigation.goBack() }],
+      t('guidedRequestScreen.alerts.sentTitle'),
+      notified != null && notified > 0 ? t('guidedRequestScreen.alerts.sentBody', { count: notified, genre })
+        : t('guidedRequestScreen.alerts.savedBody'),
+      [{ text: 'Ver mis solicitudes', onPress: () => navigation.replace('OpenRequest', {tab: 'mine'}) }],
     );
   };
 
@@ -578,8 +543,8 @@ export default function OpenRequestScreen({ navigation, route }: any) {
           <ArrowLeft size={20} color={COLORS.text} />
         </Pressable>
         <View style={{ flex: 1 }}>
-          <Text style={s.headerTitle}>Solicitar grupo ahora</Text>
-          <Text style={s.headerSub}>El primer grupo disponible te contactará</Text>
+          <Text style={s.headerTitle}>Solicitud Express</Text>
+          <Text style={s.headerSub}>Compara propuestas y elige a tu proveedor</Text>
         </View>
       </SafeAreaView>
 
@@ -662,7 +627,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                   <View>
                     {proposals.length > 1 && (
                       <Text style={s.proposalsHeader}>
-                        🎵 {proposals.length} grupos quieren tocar en tu evento
+                        {proposals.length} propuestas para tu evento
                       </Text>
                     )}
 
@@ -677,17 +642,17 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                               <Image source={{ uri: pg.profile_image }} style={s.proposalAvatar} />
                             ) : (
                               <View style={s.proposalAvatarPlaceholder}>
-                                <Text style={{ fontSize: 22 }}>{GENRE_EMOJIS[pg?.genre] ?? '🎵'}</Text>
+                                <ServiceIcon genre={req.genre || pg?.genre} size={22} />
                               </View>
                             )}
                             <View style={{ flex: 1 }}>
-                              <Text style={s.proposalGroupName}>{pg?.name ?? 'Grupo'}</Text>
+                              <Text style={s.proposalGroupName}>{pg?.name ?? 'Proveedor'}</Text>
                               <Text style={s.proposalGroupSub}>{pg?.genre} · {pg?.city}</Text>
                             </View>
                             {pg && (
                               <Pressable
                                 style={s.viewProfileBtn}
-                                onPress={() => navigation.navigate('GroupDetail', { group: pg })}
+                                onPress={() => navigation.navigate('GroupDetail', { group: pg, fromExpress: true })}
                               >
                                 <Text style={s.viewProfileBtnText}>Ver perfil →</Text>
                               </Pressable>
@@ -697,24 +662,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                           {/* Resumen de cotización */}
                           {pd && (
                             <View style={s.proposalPriceBox}>
-                              {pd.price_per_hour != null && (
-                                <>
-                                  <View style={s.proposalPriceRow}>
-                                    <Text style={s.proposalPriceLabel}>Precio por hora</Text>
-                                    <Text style={s.proposalPriceValSub}>${Number(pd.price_per_hour).toLocaleString()}/h</Text>
-                                  </View>
-                                  <View style={s.proposalPriceRow}>
-                                    <Text style={s.proposalPriceLabel}>Duración</Text>
-                                    <Text style={s.proposalPriceValSub}>{req.hours ?? 3} horas</Text>
-                                  </View>
-                                  <View style={s.proposalPriceRow}>
-                                    <Text style={s.proposalPriceLabel}>Subtotal</Text>
-                                    <Text style={s.proposalPriceValSub}>
-                                      ${(Number(pd.price_per_hour) * (req.hours ?? 3)).toLocaleString()} MXN
-                                    </Text>
-                                  </View>
-                                </>
-                              )}
+                              {/* El total de la propuesta ya considera la modalidad de cobro. */}
                               {pd.travel_cost > 0 && (
                                 <View style={s.proposalPriceRow}>
                                   <Text style={s.proposalPriceLabel}>Traslado</Text>
@@ -729,20 +677,20 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                               )}
                               {pd.arrival_time ? (
                                 <View style={[s.proposalPriceRow, s.arrivalRow]}>
-                                  <Text style={s.arrivalLabel}>🕐 Llegada del grupo</Text>
+                                  <Text style={s.arrivalLabel}>🕐 Llegada</Text>
                                   <Text style={s.arrivalVal}>{pd.arrival_time}</Text>
                                 </View>
                               ) : null}
                               {pd.start_time ? (
                                 <View style={[s.proposalPriceRow, s.arrivalRow]}>
-                                  <Text style={s.arrivalLabel}>🎵 Inicio de tocada</Text>
+                                  <Text style={s.arrivalLabel}>Inicio del servicio</Text>
                                   <Text style={s.arrivalVal}>{pd.start_time}</Text>
                                 </View>
                               ) : null}
                               {pd.start_time && pd.arrival_time ? (
                                 <View style={s.startTimeNote}>
                                   <Text style={s.startTimeNoteText}>
-                                    ℹ️ El grupo llega antes para instalar el sonido. La música inicia a las {pd.start_time}.
+                                    El servicio inicia a las {pd.start_time}.
                                   </Text>
                                 </View>
                               ) : null}
@@ -763,7 +711,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                             {isResponding && respondingId === req.id
                               ? <ActivityIndicator size="small" color={COLORS.bg} />
                               : <Text style={s.acceptProposalBtnText}>
-                                  ✅ Contratar a {pg?.name?.split(' ')[0] ?? 'este grupo'}
+                                  ✅ Contratar a {pg?.name?.split(' ')[0] ?? 'este proveedor'}
                                 </Text>
                             }
                           </Pressable>
@@ -775,7 +723,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                     <Pressable
                       style={[s.rejectProposalBtn, s.rejectAllBtn, isResponding && { opacity: 0.5 }]}
                       onPress={() => {
-                        const firstName = proposals[0]?.group?.name ?? 'este grupo';
+                        const firstName = proposals[0]?.group?.name ?? 'este proveedor';
                         !isResponding && handleRejectProposal(req.id, firstName);
                       }}
                       disabled={isResponding}
@@ -927,10 +875,10 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                 </View>
               ) : (
                 <>
-                  <TextInput style={s.input} placeholder="Ciudad" placeholderTextColor={COLORS.muted} value={city} onChangeText={setCity} />
+                  <TextInput style={s.input} placeholder="Ciudad" placeholderTextColor={COLORS.muted} value={city} onChangeText={v => { detectedZone.current = null; setCity(v); setAddressConfirmed(false); }} />
                   <View style={s.row2}>
-                    <TextInput style={[s.input, { flex: 1 }]} placeholder="Municipio" placeholderTextColor={COLORS.muted} value={municipio} onChangeText={setMunicipio} />
-                    <TextInput style={[s.input, { flex: 1 }]} placeholder="Estado *" placeholderTextColor={COLORS.muted} value={estado} onChangeText={setEstado} />
+                    <TextInput style={[s.input, { flex: 1 }]} placeholder="Municipio" placeholderTextColor={COLORS.muted} value={municipio} onChangeText={v => { detectedZone.current = null; setMunicipio(v); setAddressConfirmed(false); }} />
+                    <TextInput style={[s.input, { flex: 1 }]} placeholder="Estado *" placeholderTextColor={COLORS.muted} value={estado} onChangeText={v => { detectedZone.current = null; setEstado(v); setAddressConfirmed(false); }} />
                   </View>
                 </>
               )}
@@ -968,11 +916,11 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                   <Text style={s.wizardBackBtnText}>← Atrás</Text>
                 </Pressable>
                 <Pressable
-                  style={[s.wizardNextBtn, { flex: 2 }, !(eventTime && guestCount && (city || locationDetected) && addressConfirmed) && s.wizardNextBtnDisabled]}
-                  disabled={!(eventTime && guestCount && (city || locationDetected) && addressConfirmed)}
+                  style={[s.wizardNextBtn, { flex: 2 }, !locationStepReady && s.wizardNextBtnDisabled]}
+                  disabled={!locationStepReady}
                   onPress={() => setFormStep(3)}
                 >
-                  <Text style={[s.wizardNextBtnText, !(eventTime && guestCount && (city || locationDetected) && addressConfirmed) && { color: COLORS.muted }]}>
+                  <Text style={[s.wizardNextBtnText, !locationStepReady && { color: COLORS.muted }]}>
                     Continuar →
                   </Text>
                 </Pressable>
@@ -1061,7 +1009,7 @@ export default function OpenRequestScreen({ navigation, route }: any) {
                 <Pressable
                   style={[s.submitBtn, { flex: 2 }, (!canSubmit || loading) && s.submitBtnDisabled]}
                   onPress={handleSubmit}
-                  disabled={!canSubmit || loading}
+                  disabled={!canSubmit || loading || saved.current}
                 >
                   <Send size={18} color={canSubmit ? COLORS.bg : COLORS.muted} />
                   <Text style={[s.submitBtnText, !canSubmit && { color: COLORS.muted }]}>

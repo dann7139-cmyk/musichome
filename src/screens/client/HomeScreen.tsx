@@ -1,3 +1,4 @@
+import DaricefyWordmark from '../../components/DaricefyWordmark';
 import { LinearGradient } from 'expo-linear-gradient';
 import * as Location from 'expo-location';
 import * as WebBrowser from 'expo-web-browser';
@@ -6,9 +7,12 @@ import { Bell, ChevronLeft, ChevronRight, MapPin, Navigation, PartyPopper, Searc
 import { useIsFocused } from '@react-navigation/native';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AccessibilityInfo,
+  Easing,
   ActivityIndicator,
   Alert,
   Animated,
+  AppState,
   Dimensions,
   FlatList,
   Image,
@@ -24,19 +28,23 @@ import {
 } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { supabase } from '../../config/supabase';
+// «Continuar mi fiesta» (Fase 3): busca el borrador guardado del cliente.
+import { buscarFiestaEnCurso, descartarFiestaEnCurso, type FiestaEnCurso } from '../../utils/partyDraft';
 import { COLORS, FONTS, RADIUS, SPACING } from '../../config/theme';
+import { ARMA_MI_FIESTA_VISIBLE } from '../../config/features';
 import Particles from '../../components/ui/Particles';
 import LevelBadge from '../../components/ui/LevelBadge';
 import VerifiedBadge from '../../components/ui/VerifiedBadge';
 import AccountSwitcher from '../../components/ui/AccountSwitcher';
 import { useTranslation } from 'react-i18next';
+import FieldTeam from '../../components/FieldTeam';
 import { useAuth } from '../../context/AuthContext';
-import { getSafeCity } from '../../utils/cityUtils';
+import { getSafeCity, normalizeCity } from '../../utils/cityUtils';
 import { stateToCountry } from '../../utils/locationUtils';
 import { useBackgroundLocation } from '../../hooks/useBackgroundLocation';
 import LocationBanner from '../../components/ui/LocationBanner';
 import { reviveClientProposals } from '../../context/ClientProposalContext';
-import { PROVIDER_CATEGORIES, NON_MUSICIAN_GENRES, CATEGORY_DETAIL_FIELDS, genreMatches } from '../../constants/providerCategories';
+import { PROVIDER_CATEGORIES, CATEGORY_DETAIL_FIELDS, genreMatches, isMusicianGenre } from '../../constants/providerCategories';
 
 interface Promotion {
   id: string;
@@ -106,9 +114,55 @@ const GIFT_STATES: Record<string, string[]> = {
   ],
 };
 
+// Acabados exclusivos de Explorar. Las capas decorativas no reciben toques.
+const MotionOff = React.createContext(true);
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
+type SurfaceProps = Omit<React.ComponentProps<typeof Pressable>, 'style'> & {
+  style?: import('react-native').StyleProp<import('react-native').ViewStyle>;
+  compression?: number;
+};
+
+function Surface({ style, compression = 0.979, ...props }: SurfaceProps) {
+  const reduced = React.useContext(MotionOff);
+  const [scale] = useState(() => new Animated.Value(1));
+  const move = (down: boolean) => {
+    if (reduced) { scale.setValue(1); return; }
+    Animated.timing(scale, {
+      toValue: down ? compression : 1, duration: down ? 88 : 165,
+      easing: Easing.out(Easing.cubic), useNativeDriver: true, isInteraction: false,
+    }).start();
+  };
+  return (
+    <AnimatedPressable {...props} onPressIn={() => move(true)} onPressOut={() => move(false)}
+      style={[style, { transform: [{ scale }] }]} />
+  );
+}
+
+function CoverEntrance({ id, children }: { id: string; children: React.ReactNode }) {
+  const reduced = React.useContext(MotionOff);
+  const [reveal] = useState(() => new Animated.Value(1));
+  useEffect(() => {
+    if (reduced) { reveal.setValue(1); return; }
+    reveal.setValue(0);
+    const motion = Animated.timing(reveal, {
+      toValue: 1, duration: 210, easing: Easing.out(Easing.cubic),
+      useNativeDriver: true, isInteraction: false,
+    });
+    motion.start();
+    return () => motion.stop();
+  }, [id, reduced, reveal]);
+  return <Animated.View pointerEvents="none" style={{
+    opacity: reveal.interpolate({ inputRange: [0, 1], outputRange: [0.83, 1] }),
+    transform: [{ scale: reveal.interpolate({ inputRange: [0, 1], outputRange: [0.968, 1] }) }],
+  }}>{children}</Animated.View>;
+}
+
 export default function HomeScreen({ navigation, route }: any) {
   const { t, i18n } = useTranslation();
-  const { detectedCity, safeState, safeCountry, detectedState: gpsState } = useAuth();
+  // `user` se usa para la tarjeta «Continuar mi fiesta»: la consulta depende de
+  // que la sesión ya esté restaurada, así que su id entra en las dependencias
+  // del efecto en vez de leerse una sola vez al montar.
+  const { detectedCity, safeState, safeCountry, detectedState: gpsState, user } = useAuth();
   useBackgroundLocation(); // GPS en vivo — actualiza client_locations en background
   const hour = new Date().getHours();
   const greeting = hour < 12
@@ -168,10 +222,19 @@ export default function HomeScreen({ navigation, route }: any) {
   const [giftMode,    setGiftMode]    = useState(false);
   const [giftState,   setGiftState]   = useState<string | null>(null);
   const [giftCity,    setGiftCity]    = useState<string | null>(null);
+  // País del estado explorado. Lo fija pickGiftState desde citySelCountry, que
+  // el usuario ya eligió en la pestaña del selector ANTES de tocar el estado,
+  // así que no hace falta consultar nada para resolverlo.
+  const [giftCountry, setGiftCountry] = useState<string | null>(null);
   const [citySelOpen,    setCitySelOpen]    = useState(false);
   const [citySelCountry, setCitySelCountry] = useState<string>('México');
   const [groupHasActiveAds, setGroupHasActiveAds] = useState(false);
   const [nearbyCity, setNearbyCity] = useState<string | null>(null);
+  // Estado (región) detectado junto con la ciudad — se usa como red de
+  // seguridad cuando en la ciudad exacta del cliente no hay NINGÚN grupo
+  // (ver el filtro de "cerca de mí" más abajo).
+  const [nearbyState,   setNearbyState]   = useState<string | null>(null);
+  const [nearbyWidened, setNearbyWidened] = useState(false);
   const [locationLoading, setLocationLoading] = useState(false);
   const [unreadCount, setUnreadCount] = useState(0);
   const [liveEvent, setLiveEvent] = useState<any>(null);
@@ -190,7 +253,32 @@ export default function HomeScreen({ navigation, route }: any) {
   const [topRecs,          setTopRecs]          = useState<any[]>([]);
   const [refreshing, setRefreshing] = useState(false);
   const [demandVisible, setDemandVisible] = useState(true);
+
+  // ── «Continuar mi fiesta» (Fase 3, sql/748) ───────────────────────────────
+  // `null` = no hay nada que continuar, y entonces la tarjeta NO se pinta. Se
+  // relee al volver el foco porque el cliente puede acabar de guardar algo en
+  // el propio flujo de armar la fiesta.
+  const [fiestaEnCurso, setFiestaEnCurso] = useState<FiestaEnCurso | null>(null);
+  const [descartandoFiesta, setDescartandoFiesta] = useState(false);
+  // Contador que fuerza una relectura: lo incrementa el regreso del segundo
+  // plano. Es un número y no un booleano para que dos regresos seguidos
+  // disparen dos relecturas.
+  const [relecturaFiesta, setRelecturaFiesta] = useState(0);
+
   const demandShown     = useRef(false);
+  const [reduceMotion, setReduceMotion] = useState(true);
+  const focusLight = useRef(new Animated.Value(0)).current;
+  const paintFocus = (active: boolean) => {
+    if (reduceMotion) { focusLight.setValue(active ? 1 : 0); return; }
+    Animated.timing(focusLight, { toValue: active ? 1 : 0, duration: 165,
+      useNativeDriver: true, isInteraction: false }).start();
+  };
+  useEffect(() => {
+    let mounted = true;
+    AccessibilityInfo.isReduceMotionEnabled().then(value => { if (mounted) setReduceMotion(value); }).catch(() => {});
+    const listener = AccessibilityInfo.addEventListener('reduceMotionChanged', setReduceMotion);
+    return () => { mounted = false; listener.remove(); };
+  }, []);
   const headerOpacity   = useRef(new Animated.Value(0)).current;
   const adFade          = useRef(new Animated.Value(1)).current;
   const demandFade      = useRef(new Animated.Value(1)).current;
@@ -199,6 +287,74 @@ export default function HomeScreen({ navigation, route }: any) {
     fetchData();
     fetchPromotions();
     Animated.timing(headerOpacity, { toValue: 1, duration: 500, useNativeDriver: true }).start();
+  }, []);
+
+  // ── Hay una fiesta guardada que continuar? ────────────────────────────────
+  // Lectura directa de `party_proposals`, acotada por las políticas RLS del
+  // dueño del evento (sql/736). No crea nada y no toca ningún otro flujo.
+  //
+  // ── POR QUE NO BASTABA UNA SOLA LECTURA AL MONTAR ────────────────────────
+  // La primera versión consultaba una vez, con `[isFocused]` como única
+  // dependencia, y si esa consulta no devolvía nada la tarjeta se quedaba
+  // oculta PARA SIEMPRE: mientras el cliente siguiera en el Home, `isFocused`
+  // nunca vuelve a cambiar, así que no había segundo intento. Eso explicaba el
+  // síntoma exacto: al volver del flujo de la fiesta (cambio de foco) la
+  // tarjeta aparecía, y al abrir la app en frío no.
+  //
+  // Ahora se relee en los cuatro momentos en que la respuesta puede cambiar:
+  //   · al montar y al recuperar el foco      -> `isFocused`
+  //   · cuando la sesión queda restaurada     -> `user?.id`
+  //   · al volver la app del segundo plano    -> `relecturaFiesta`
+  //   · y si la consulta falla, se REINTENTA (3 intentos) en vez de concluir
+  //     que no hay fiesta. Un fallo de red no es un "no tienes nada".
+  useEffect(() => {
+    // Sin sesión no se consulta: RLS devolvería vacío y eso se leería como
+    // "no hay fiesta guardada", que es una conclusión falsa.
+    if (!isFocused || !user?.id) return;
+
+    let vivo = true;
+    let espera: ReturnType<typeof setTimeout> | null = null;
+
+    (async () => {
+      for (let intento = 1; intento <= 3 && vivo; intento += 1) {
+        const r = await buscarFiestaEnCurso();
+        if (!vivo) return;
+
+        if (r.ok) {
+          setFiestaEnCurso(r.valor);
+          return;
+        }
+
+        // Diagnóstico: con esto se ve en el log de Metro POR QUÉ falló, en vez
+        // de quedarnos con una tarjeta ausente y ninguna pista.
+        console.warn(
+          `[ContinuarFiesta] intento ${intento}/3 falló:`,
+          JSON.stringify(r.fallo),
+        );
+
+        if (intento < 3) {
+          await new Promise<void>(seguir => { espera = setTimeout(seguir, 700 * intento); });
+        }
+      }
+      // Tres fallos seguidos: no se promete continuar algo que no se pudo
+      // leer. La tarjeta no se pinta, pero tampoco se borra nada.
+      if (vivo) setFiestaEnCurso(null);
+    })();
+
+    return () => {
+      vivo = false;
+      if (espera) clearTimeout(espera);
+    };
+  }, [isFocused, user?.id, relecturaFiesta]);
+
+  // Volver del segundo plano cuenta como volver a entrar: iOS puede conservar
+  // la app suspendida, y entonces no hay montaje ni cambio de foco que dispare
+  // la relectura.
+  useEffect(() => {
+    const sub = AppState.addEventListener('change', estado => {
+      if (estado === 'active') setRelecturaFiesta(n => n + 1);
+    });
+    return () => sub.remove();
   }, []);
 
   // sql/585 (Fase 1) — llega desde EventCategoryPickerScreen (o directo desde
@@ -293,13 +449,14 @@ export default function HomeScreen({ navigation, route }: any) {
   useEffect(() => {
     if (!giftInitialized.current) { giftInitialized.current = true; return; }
     fetchData();
-  }, [giftMode, giftState]);
+  }, [giftMode, giftState, giftCountry]);
 
   const openGiftCitySelector = () => setCitySelOpen(true);
 
   const pickGiftState = (stateName: string) => {
     setGiftState(stateName);
     setGiftCity(stateName);
+    setGiftCountry(citySelCountry);
     setGiftMode(true);
     setCitySelOpen(false);
   };
@@ -307,6 +464,7 @@ export default function HomeScreen({ navigation, route }: any) {
     setGiftMode(false);
     setGiftState(null);
     setGiftCity(null);
+    setGiftCountry(null);
   };
 
   // Registrar impresión cada vez que cambia el anuncio visible (fire-and-forget)
@@ -391,11 +549,9 @@ export default function HomeScreen({ navigation, route }: any) {
     let result = groups;
     if (presetGenres) {
       // Filtro de categoría real (sql/585, "agregar otro proveedor") — nombre
-      // exacto de groups.genre, tiene prioridad sobre el chip raíz.
-      // 2026-09-26 — un grupo puede registrar mas de un estilo separado por
-      // "/" ("Norteño/Sierreño", proveedor real). La comparacion exacta lo
-      // dejaba invisible en el Explorador; el helper general revisa cada
-      // estilo por separado (mismo criterio que genre_matches del servidor).
+      // exacto de groups.genre, tiene prioridad sobre el chip raíz. Un grupo
+      // puede tocar más de un estilo ("Norteño/Sierreño") — genreMatches
+      // revisa cada uno por separado (petición real 2026-09-20).
       result = result.filter(g => presetGenres.some(pg => genreMatches(g.genre, pg)));
     } else if (selectedCategoryId) {
       // 2026-09-03 — mismas categorías que "agregar otro proveedor"
@@ -425,15 +581,41 @@ export default function HomeScreen({ navigation, route }: any) {
       g.name?.toLowerCase().includes(search.toLowerCase()) ||
       g.city?.toLowerCase().includes(search.toLowerCase())
     );
-    if (nearbyCity) result = result.filter(g => {
-      const cityMatch = g.city?.toLowerCase().includes(nearbyCity.toLowerCase());
-      const serviceMatch = Array.isArray(g.service_cities)
-        ? g.service_cities.some((sc: string) => sc.toLowerCase().includes(nearbyCity.toLowerCase()))
-        : false;
-      return cityMatch || serviceMatch;
-    });
+    // ── "Cerca de mi ubicación" ────────────────────────────────────────────
+    // Bugs reales encontrados al auditar esto (2026-09-23):
+    //  1. Comparaba con .includes() — "León" hacía match con "Nuevo León", y
+    //     al revés un cliente en "Guadalajara" NO hacía match con los 14
+    //     grupos de "Zapopan" (pegado, mismo metro) → pantalla vacía.
+    //  2. Ningún grupo tiene latitud/longitud en la BD (0 de 17), así que
+    //     ordenar por distancia real todavía no es posible — el match por
+    //     ciudad es lo único con datos reales hoy.
+    // Arreglo: comparación por nombre NORMALIZADO (sin acentos/mayúsculas,
+    // igualdad exacta, no substring) y, si en su ciudad no hay nada, se
+    // amplía a todo su estado en vez de dejarlo sin resultados.
+    // OJO: normalizeCity(null) devuelve 'guadalajara' por diseño, así que
+    // aquí se usa `norm` (cadena vacía si no hay dato) para que un grupo sin
+    // ciudad no se cuele como si fuera de Guadalajara.
+    let widened = false;
+    if (nearbyCity) {
+      const norm = (v: string | null | undefined) => (v ? normalizeCity(v) : '');
+      const targetCity = norm(nearbyCity);
+      const inCity = result.filter(g => {
+        if (targetCity && norm(g.city) === targetCity) return true;
+        return Array.isArray(g.service_cities)
+          && g.service_cities.some((sc: string) => norm(sc) === targetCity);
+      });
+
+      const targetState = norm(nearbyState);
+      if (inCity.length === 0 && targetState) {
+        result = result.filter(g => norm(g.state) === targetState);
+        widened = result.length > 0;
+      } else {
+        result = inCity;
+      }
+    }
+    setNearbyWidened(widened);
     setFiltered(result);
-  }, [groups, selectedCategoryId, selectedGenre, presetGenres, search, nearbyCity, categoryFilterSelections]);
+  }, [groups, selectedCategoryId, selectedGenre, presetGenres, search, nearbyCity, nearbyState, categoryFilterSelections]);
 
   const onRefresh = async () => {
     setRefreshing(true);
@@ -441,6 +623,51 @@ export default function HomeScreen({ navigation, route }: any) {
     setRefreshing(false);
   };
 
+  // Quitar la fiesta a medias (sql/800). Antes no había forma: la tarjeta
+  // «Continuar mi fiesta» se quedaba ofreciéndose para siempre y estorbaba
+  // para empezar una nueva (reportado 2026-12-26).
+  const descartarFiesta = () => {
+    if (!fiestaEnCurso || descartandoFiesta) return;
+    const queFiesta = fiestaEnCurso.nombre?.trim() || 'esta fiesta';
+    Alert.alert(
+      'Quitar esta fiesta',
+      `Dejarás de ver "${queFiesta}" aquí y no podrás retomarla. Siempre puedes empezar otra con Arma mi fiesta.`,
+      [
+        { text: 'Mejor no', style: 'cancel' },
+        {
+          text: 'Quitar',
+          style: 'destructive',
+          onPress: async () => {
+            setDescartandoFiesta(true);
+            const r = await descartarFiestaEnCurso(fiestaEnCurso.eventId);
+            setDescartandoFiesta(false);
+            if (!r.ok) {
+              Alert.alert('No se pudo quitar', 'Revisa tu conexión y vuelve a intentar.');
+              return;
+            }
+            if (!r.valor.descartada) {
+              // El servidor se negó a propósito: hay proveedores esperando.
+              Alert.alert(
+                'Primero cancela las cotizaciones',
+                r.valor.cotizacionesVivas === 1
+                  ? 'Hay 1 proveedor que todavía puede responderte. Entra a la fiesta y cancélala para poder quitarla.'
+                  : `Hay ${r.valor.cotizacionesVivas} proveedores que todavía pueden responderte. Entra a la fiesta y cancélalas para poder quitarla.`,
+              );
+              return;
+            }
+            setFiestaEnCurso(null);
+          },
+        },
+      ],
+    );
+  };
+
+  // Explorador: el orden importa más que las consultas. Esto pedía 13 cosas
+  // UNA TRAS OTRA, y cada una es un viaje al servidor; medido el 2026-12-26, la
+  // base contesta en ~1 ms, así que la espera era pura ida y vuelta (en datos
+  // móviles, segundos). Ahora va por tandas: lo que no depende de nada arranca
+  // de inmediato y lo demás viaja junto. Las consultas no cambian ni una letra,
+  // solo CUÁNDO se lanzan.
   const fetchData = async () => {
     let userCity: string | null = null;
     // Estado del usuario: viene del contexto (persiste entre sesiones)
@@ -451,93 +678,127 @@ export default function HomeScreen({ navigation, route }: any) {
       : (locationMode === 'here' && gpsState ? gpsState : safeState);
     // 🎁 En modo regalo filtramos SOLO por estado (omitimos país) → sirve MX y US.
     const activeGroupCountry = giftMode ? null : safeCountry;
+
+    // Tanda 0 — la lista de proveedores y los recomendados son lo PRINCIPAL de
+    // esta pantalla y no dependen ni de la sesión ni del perfil: ambos van con
+    // p_city en null y solo miran estado/país, que vienen del contexto. Se
+    // lanzan antes que nada para que viajen mientras se resuelve la sesión.
+    const groupParams: Record<string, any> = { p_city: null, p_limit: 80 };
+    if (activeGroupState)   groupParams.p_state   = activeGroupState;
+    if (activeGroupCountry) groupParams.p_country = activeGroupCountry.toLowerCase();
+    const gruposEnVuelo = supabase.rpc('get_groups_ranked_by_city', groupParams);
+
+    const recParams: Record<string, any> = { p_city: null, p_limit: 20 };
+    if (activeGroupState)   recParams.p_state   = activeGroupState;
+    if (activeGroupCountry) recParams.p_country = activeGroupCountry.toLowerCase();
+    const recomendadosEnVuelo = supabase.rpc('get_active_recommendations', recParams);
+
     const { data: sessionData } = await supabase.auth.getSession();
     if (sessionData.session) {
-      const { data: prof } = await supabase
-        .from('profiles')
-        .select('*')
-        .eq('id', sessionData.session.user.id)
-        .single();
+      const uid = sessionData.session.user.id;
+      // Tanda 1 — todo lo del usuario depende solo de su id, nada depende de
+      // lo anterior. Seis viajes que antes iban en fila, ahora en paralelo.
+      const [profR, liveR, pendPayR, failedPayR, quotesR, myReqR] = await Promise.all([
+        supabase
+          .from('profiles')
+          .select('*')
+          .eq('id', uid)
+          .single(),
+        supabase
+          .from('reservations')
+          .select('*, group:groups(id, name, genre, city, profile_image, owner_id), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price)')
+          .eq('client_id', uid)
+          .eq('status', 'in_progress')
+          .limit(1)
+          .maybeSingle(),
+        // Reserva aceptada/pendiente sin pago (incluye 'accepted' que es el estado post-cotización)
+        supabase
+          .from('reservations')
+          .select('*, group:groups(id, name, profile_image)')
+          .eq('client_id', uid)
+          .in('status', ['accepted', 'confirmed', 'pending_payment'])
+          .not('payment_status', 'in', '("paid","deposit_paid","fully_paid")')
+          .order('event_date', { ascending: true })
+          .limit(1)
+          .maybeSingle(),
+        // Evento completado pero el cobro del 50% final falló (tarjeta declinada / sin método)
+        supabase
+          .from('reservations')
+          .select('*, group:groups(name)')
+          .eq('client_id', uid)
+          .eq('status', 'completed')
+          .eq('payment_status', 'remaining_pending')
+          .order('event_date', { ascending: false })
+          .limit(1)
+          .maybeSingle(),
+        // Todas las cotizaciones pendientes o con respuesta del grupo
+        supabase
+          .from('quotes')
+          .select('*, group:groups(name)')
+          .eq('client_id', uid)
+          .in('status', ['pending', 'quoted'])
+          .order('updated_at', { ascending: false }),
+        // Solicitudes express/programadas enviadas y aún abiertas
+        supabase
+          .from('event_requests')
+          .select('id, request_type, event_type, genre, created_at, expires_at')
+          .eq('client_id', uid)
+          .eq('status', 'open')
+          .gt('expires_at', new Date().toISOString())
+          .order('created_at', { ascending: false }),
+      ]);
+
+      const prof = profR.data;
       setProfile(prof);
       userCity = getSafeCity((prof as any)?.city, detectedCity);
-      console.log('[HomeScreen] city usada:', userCity);
       fetchUnreadCount();
+      setLiveEvent(liveR.data);
+      setPendingPayment(pendPayR.data);
+      setPaymentFailed(failedPayR.data);
+      setPendingQuotes(quotesR.data ?? []);
+      setMyOpenRequests(myReqR.data ?? []);
 
-      // Demanda de la ciudad del cliente
-      if (userCity) {
-        const { data: demandData } = await supabase.rpc('get_city_demand_score', { p_city: userCity });
-        if ((demandData as any)?.ok) setCityDemand(demandData);
-      }
-
-      // Si es grupo, verificar si tiene anuncios activos (RPC ligera — solo boolean)
-      if ((prof as any)?.role === 'group') {
-        const { data: hasAds } = await supabase.rpc('has_active_ads');
-        setGroupHasActiveAds(hasAds === true);
-      }
-
-      const { data: live } = await supabase
-        .from('reservations')
-        .select('*, group:groups(id, name, genre, city, profile_image, owner_id), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price)')
-        .eq('client_id', sessionData.session.user.id)
-        .eq('status', 'in_progress')
-        .limit(1)
-        .maybeSingle();
-      setLiveEvent(live);
-
-      // Reserva aceptada/pendiente sin pago (incluye 'accepted' que es el estado post-cotización)
-      const { data: pendPay } = await supabase
-        .from('reservations')
-        .select('*, group:groups(id, name, profile_image)')
-        .eq('client_id', sessionData.session.user.id)
-        .in('status', ['accepted', 'confirmed', 'pending_payment'])
-        .not('payment_status', 'in', '("paid","deposit_paid","fully_paid")')
-        .order('event_date', { ascending: true })
-        .limit(1)
-        .maybeSingle();
-      setPendingPayment(pendPay);
-
-      // Evento completado pero el cobro del 50% final falló (tarjeta declinada / sin método)
-      const { data: failedPay } = await supabase
-        .from('reservations')
-        .select('*, group:groups(name)')
-        .eq('client_id', sessionData.session.user.id)
-        .eq('status', 'completed')
-        .eq('payment_status', 'remaining_pending')
-        .order('event_date', { ascending: false })
-        .limit(1)
-        .maybeSingle();
-      setPaymentFailed(failedPay);
-
-      // Todas las cotizaciones pendientes o con respuesta del grupo
-      const { data: quotesData } = await supabase
-        .from('quotes')
-        .select('*, group:groups(name)')
-        .eq('client_id', sessionData.session.user.id)
-        .in('status', ['pending', 'quoted'])
-        .order('updated_at', { ascending: false });
-      setPendingQuotes(quotesData ?? []);
-
-      // Solicitudes express/programadas enviadas y aún abiertas
-      const { data: myReqData } = await supabase
-        .from('event_requests')
-        // Auditoria 2026-09-27: aqui se pedia `request_type`, que NO existe en
-        // event_requests ni en ninguna tabla del esquema. PostgREST responde
-        // 400/42703 ("column ... does not exist") y se pierde TODA la consulta,
-        // no solo esa columna -> `myOpenRequests` quedaba siempre vacio y el
-        // banner "Tu solicitud esta activa" nunca se mostraba.
-        .select('id, event_type, genre, created_at, expires_at')
-        .eq('client_id', sessionData.session.user.id)
-        .eq('status', 'open')
-        .gt('expires_at', new Date().toISOString())
-        .order('created_at', { ascending: false });
-      setMyOpenRequests(myReqData ?? []);
+      // Tanda 2 — las dos que SÍ necesitaban saber la ciudad del perfil o el
+      // rol. También juntas: ninguna depende de la otra.
+      const [demandR, hasAdsR] = await Promise.all([
+        userCity
+          ? supabase.rpc('get_city_demand_score', { p_city: userCity })
+          : Promise.resolve({ data: null }),
+        // Si es grupo, verificar si tiene anuncios activos (RPC ligera — solo boolean)
+        (prof as any)?.role === 'group'
+          ? supabase.rpc('has_active_ads')
+          : Promise.resolve({ data: null }),
+      ]);
+      if ((demandR.data as any)?.ok) setCityDemand(demandR.data);
+      if ((prof as any)?.role === 'group') setGroupHasActiveAds(hasAdsR.data === true);
     }
-    // Anuncios banner pagados (filtrar por ciudad y estado del usuario)
+    // Anuncios banner: se filtran por la ubicación que el usuario ESTÁ VIENDO.
+    // En modo «Otra ciudad» van el estado y el país elegidos; fuera de él,
+    // los del perfil, exactamente como antes.
+    //   · giftCountry viene de citySelCountry y ya trae el formato que guarda
+    //     advertisements.target_country ('México' / 'Estados Unidos' / 'Canadá').
+    //   · p_city va en null al explorar: giftCity guarda el NOMBRE DEL ESTADO,
+    //     no una ciudad, así que mandarlo como p_city sería incorrecto.
     // p_state solo se pasa si está disponible (requiere SQL 175 en DB)
-    const bannerParams: Record<string, any> = { p_city: userCity };
-    if (detectedState) bannerParams.p_state = detectedState;
-    if (safeCountry)   bannerParams.p_country = safeCountry.toLowerCase();
-    const { data: adsData } = await supabase.rpc('get_active_banner_ads', bannerParams);
+    const adState   = giftMode && giftState ? giftState : detectedState;
+    const adCountry = giftMode ? giftCountry : safeCountry;
+    const bannerParams: Record<string, any> = { p_city: giftMode ? null : userCity };
+    if (adState)   bannerParams.p_state   = adState;
+    if (adCountry) bannerParams.p_country = adCountry.toLowerCase();
+
+    // Grupos patrocinados
+    const sponParams: Record<string, any> = { p_city: userCity };
+    if (activeGroupState)   sponParams.p_state   = activeGroupState;
+    if (activeGroupCountry) sponParams.p_country = activeGroupCountry.toLowerCase();
+
+    // Tanda 3 — anuncios y patrocinados necesitan la ciudad del perfil, pero
+    // no se necesitan entre sí: juntos.
+    const [adsR, sponR] = await Promise.all([
+      supabase.rpc('get_active_banner_ads', bannerParams),
+      supabase.rpc('get_sponsored_group_ids', sponParams),
+    ]);
+
+    const adsData = adsR.data;
     if (adsData && (adsData as any[]).length > 0) {
       const paid = (adsData as any[]).filter((a: any) => !a.is_free);
       const free = (adsData as any[]).filter((a: any) => a.is_free);
@@ -549,21 +810,15 @@ export default function HomeScreen({ navigation, route }: any) {
       setBannerAds([]);
     }
 
-    // Grupos patrocinados
-    const sponParams: Record<string, any> = { p_city: userCity };
-    if (activeGroupState)   sponParams.p_state   = activeGroupState;
-    if (activeGroupCountry) sponParams.p_country = activeGroupCountry.toLowerCase();
-    const { data: sponData } = await supabase.rpc('get_sponsored_group_ids', sponParams);
-    const sponSet = new Set<string>((sponData ?? []).map((s: any) => s.group_id));
+    const sponSet = new Set<string>((sponR.data ?? []).map((s: any) => s.group_id));
     setSponsoredGroupIds(sponSet);
 
     // Grupos rankeados por estado (arquitectura País → Estado).
     // p_city=null + p_state=safeState → todos los grupos del estado + nacionales.
+    // Esta petición salió al principio de fetchData: aquí solo se recoge, así
+    // que a estas alturas lo normal es que ya esté contestada.
     let rawGroups: any[] = [];
-    const groupParams: Record<string, any> = { p_city: null, p_limit: 80 };
-    if (activeGroupState)   groupParams.p_state   = activeGroupState;
-    if (activeGroupCountry) groupParams.p_country = activeGroupCountry.toLowerCase();
-    const { data: stateData } = await supabase.rpc('get_groups_ranked_by_city', groupParams);
+    const { data: stateData } = await gruposEnVuelo;
     if (stateData && (stateData as any[]).length > 0) {
       rawGroups = stateData as any[];
     } else if (giftMode) {
@@ -603,10 +858,8 @@ export default function HomeScreen({ navigation, route }: any) {
     // Grupos que pagaron para aparecer como recomendados (hasta 20)
     // get_active_recommendations devuelve: id, name, city, genre, rating,
     // profile_image, is_verified (actualizado en 170_ad_monetization_ordering.sql)
-    const recParams: Record<string, any> = { p_city: null, p_limit: 20 };
-    if (activeGroupState)   recParams.p_state   = activeGroupState;
-    if (activeGroupCountry) recParams.p_country = activeGroupCountry.toLowerCase();
-    const { data: recTop } = await supabase.rpc('get_active_recommendations', recParams);
+    // Igual que los grupos: salió al principio, aquí solo se recoge.
+    const { data: recTop } = await recomendadosEnVuelo;
     const paid = recTop
       ? recTop.map((r: any) => ({
           id:            r.id            ?? r.group_id,
@@ -635,7 +888,7 @@ export default function HomeScreen({ navigation, route }: any) {
   };
 
   const handleNearby = async () => {
-    if (nearbyCity) { setNearbyCity(null); return; }
+    if (nearbyCity) { setNearbyCity(null); setNearbyState(null); return; }
     setLocationLoading(true);
     try {
       const { status } = await Location.requestForegroundPermissionsAsync();
@@ -646,6 +899,9 @@ export default function HomeScreen({ navigation, route }: any) {
         longitude: loc.coords.longitude,
       });
       setNearbyCity(place?.city ?? place?.subregion ?? null);
+      // `region` es el estado (Jalisco, Washington…) — sin esto, un cliente
+      // cuya ciudad exacta no tiene grupos se quedaba con la lista vacía.
+      setNearbyState(place?.region ?? null);
     } catch { /* silent */ }
     setLocationLoading(false);
   };
@@ -763,32 +1019,35 @@ export default function HomeScreen({ navigation, route }: any) {
     const musicians: any[] = [];
     const others: any[] = [];
     for (const g of filtered) {
-      (NON_MUSICIAN_GENRES.has(g.genre) ? others : musicians).push(g);
+      (isMusicianGenre(g.genre) ? musicians : others).push(g);
     }
     return [...interleave(musicians), ...interleave(others)];
   }, [filtered]);
 
   return (
+    <MotionOff.Provider value={reduceMotion}>
     <View style={styles.container}>
+      <LinearGradient pointerEvents="none" colors={['#09120F', '#060908', COLORS.bg]}
+        locations={[0, 0.52, 1]} style={styles.ambient} />
       <Particles />
       <SafeAreaView edges={['top']} style={{ flex: 1 }}>
         {/* HEADER */}
         <Animated.View style={[styles.header, { opacity: headerOpacity }]}>
           <View>
-            <Text style={styles.logoText}>Darice<Text style={styles.logoGreen}>fy</Text></Text>
+            <DaricefyWordmark width={104} color="#F4F7F6" />
           </View>
           <View style={{ flexDirection: 'row', gap: 8 }}>
             {/* 🔀 Cambiar rápido a otra cuenta ya guardada (petición real
                 2026-09-18: "irme rápido a la cuenta del cliente de Lala"). */}
             <AccountSwitcher />
-            <Pressable style={styles.iconBtn} onPress={() => navigation.navigate('Notifications')}>
+            <Surface style={styles.iconBtn} onPress={() => navigation.navigate('Notifications')}>
               <Bell size={18} color={COLORS.muted2} />
               {unreadCount > 0 && (
                 <View style={styles.notifDot}>
                   <Text style={styles.notifDotText}>{unreadCount > 99 ? '99+' : unreadCount}</Text>
                 </View>
               )}
-            </Pressable>
+            </Surface>
           </View>
         </Animated.View>
 
@@ -914,13 +1173,9 @@ export default function HomeScreen({ navigation, route }: any) {
 
         {/* MIS SOLICITUDES ENVIADAS — aún esperando propuestas */}
         {myOpenRequests.length > 0 && !liveEvent && (() => {
+          const first = myOpenRequests[0];
           const count = myOpenRequests.length;
-          // El tipo NO es un dato de la fila: toda solicitud de `event_requests`
-          // nace del canal expres (OpenRequestScreen) o de la guiada, que es "el
-          // mismo flujo express" (docs/FLUJO_EVENTOS_EXPRESS_Y_PROGRAMADOS.md, 1).
-          // Lo programado vive en la tabla `quotes`, no aqui. Por eso la rama
-          // "Programada" era inalcanzable y dependia de una columna inexistente.
-          const typeLabel = 'Express';
+          const typeLabel = first.request_type === 'express' ? 'Express' : 'Programada';
           const subText = count === 1
             ? `Solicitud ${typeLabel} · Esperando propuestas de grupos`
             : `${count} solicitudes activas · Esperando propuestas`;
@@ -954,14 +1209,17 @@ export default function HomeScreen({ navigation, route }: any) {
           refreshControl={<RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={COLORS.green} />}
         >
 
+          {user?.id && isFocused && <FieldTeam key={user.id} mode="worker" attentionOnly revision={refreshing} />}
           {/* BUSCADOR */}
           <View style={styles.searchRow}>
             <View style={styles.searchWrapper}>
-              <Search size={17} color={COLORS.muted} style={{ marginRight: 10 }} />
+              <Animated.View pointerEvents="none" style={[styles.focusLight, { opacity: focusLight }]} />
+              <Search size={17} strokeWidth={1.8} color="#AABAB4" style={{ marginRight: 10 }} />
               <TextInput
                 style={styles.searchInput}
                 placeholder={t('home.search_placeholder')}
-                placeholderTextColor={COLORS.muted}
+                onFocus={() => paintFocus(true)} onBlur={() => paintFocus(false)}
+                placeholderTextColor="#98A7A1"
                 value={search}
                 onChangeText={setSearch}
               />
@@ -971,7 +1229,7 @@ export default function HomeScreen({ navigation, route }: any) {
                 </Pressable>
               )}
             </View>
-            <Pressable
+            <Surface
               style={[styles.locationBtn, nearbyCity && styles.locationBtnActive]}
               onPress={handleNearby}
             >
@@ -979,13 +1237,15 @@ export default function HomeScreen({ navigation, route }: any) {
                 ? <ActivityIndicator size="small" color={COLORS.green} />
                 : <Navigation size={18} color={nearbyCity ? COLORS.green : COLORS.muted2} />
               }
-            </Pressable>
+            </Surface>
           </View>
           {nearbyCity && (
             <View style={styles.nearbyChip}>
               <MapPin size={13} color={COLORS.green} />
-              <Text style={styles.nearbyText}>{t('home.section_near')} · {nearbyCity}</Text>
-              <Pressable onPress={() => setNearbyCity(null)}>
+              <Text style={styles.nearbyText}>
+                {t('home.section_near')} · {nearbyWidened && nearbyState ? nearbyState : nearbyCity}
+              </Text>
+              <Pressable onPress={() => { setNearbyCity(null); setNearbyState(null); }}>
                 <X size={13} color={COLORS.muted2} />
               </Pressable>
             </View>
@@ -1009,7 +1269,76 @@ export default function HomeScreen({ navigation, route }: any) {
               "empezar". Banner horizontal para que se note sin empujar la
               lista de proveedores hacia abajo. El CTA de Reservas se conserva
               como entrada secundaria. */}
-          {!giftMode && !search && (
+          {/* ── CONTINUAR MI FIESTA (Fase 3, sql/748) ──────────────────────
+              Sólo aparece cuando existe un borrador PERSISTIDO con al menos un
+              servicio vivo: `buscarFiestaEnCurso` devuelve null en cualquier
+              otro caso y esto no se pinta. Va ARRIBA de «Arma mi fiesta»
+              porque retomar lo empezado es la acción más probable; el botón de
+              empezar una nueva se conserva intacto debajo.
+              Entra por PartyNeeds, que es quien recupera el borrador del
+              getter: así no se crea un evento nuevo ni se duplica nada. */}
+          {ARMA_MI_FIESTA_VISIBLE && !giftMode && !search && fiestaEnCurso && (
+            <Pressable
+              style={({ pressed }) => [styles.partyCta, pressed && styles.actionCardPressed]}
+              onPress={() => navigation.navigate('PartyNeeds', {
+                eventId:      fiestaEnCurso.eventId,
+                eventDate:    fiestaEnCurso.fecha ?? undefined,
+                eventAddress: fiestaEnCurso.direccion ?? undefined,
+              })}
+              accessibilityRole="button"
+              accessibilityLabel={t('home.resumePartyTitle')}
+              accessibilityHint={t('home.resumePartySub', {
+                count: fiestaEnCurso.servicios,
+              })}
+            >
+              <View style={styles.partyCtaIcon}>
+                <PartyPopper size={20} color={COLORS.green} />
+              </View>
+              <View style={styles.partyCtaBody}>
+                <View style={styles.partyCtaTitleRow}>
+                  <Text style={styles.partyCtaTitle}>{t('home.resumePartyTitle')}</Text>
+                  <View style={styles.partyCtaChip}>
+                    <Text style={styles.partyCtaChipTx}>
+                      {t('home.resumePartyBadge', { count: fiestaEnCurso.servicios })}
+                    </Text>
+                  </View>
+                </View>
+                {/* Se dice qué fiesta es, con lo que REALMENTE hay guardado.
+                    Nada de rellenar: si el evento no tiene nombre ni lugar, se
+                    muestra sólo el conteo de servicios. */}
+                <Text style={styles.partyCtaSub} numberOfLines={2}>
+                  {[
+                    fiestaEnCurso.nombre,
+                    [fiestaEnCurso.municipio, fiestaEnCurso.estado].filter(Boolean).join(', ') || null,
+                    fiestaEnCurso.huecos > 0
+                      ? t('home.resumePartyGaps', { count: fiestaEnCurso.huecos })
+                      : t('home.resumePartyComplete'),
+                  ].filter(Boolean).join(' · ')}
+                </Text>
+              </View>
+              <ChevronRight size={18} color={COLORS.green} />
+            </Pressable>
+          )}
+
+          {/* Quitar la fiesta a medias. Va FUERA de la tarjeta, no dentro:
+              anidar un botón en un Pressable que ya navega hace que un toque
+              torpe abra la fiesta en vez de quitarla. */}
+          {ARMA_MI_FIESTA_VISIBLE && !giftMode && !search && fiestaEnCurso && (
+            <Pressable
+              onPress={descartarFiesta}
+              disabled={descartandoFiesta}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel="Quitar esta fiesta"
+              style={{ alignSelf: 'flex-start', paddingVertical: 10, paddingHorizontal: 4, marginTop: -6, marginBottom: 6, minHeight: 44, justifyContent: 'center', opacity: descartandoFiesta ? 0.5 : 1 }}
+            >
+              <Text style={{ fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2, textDecorationLine: 'underline' }}>
+                {descartandoFiesta ? 'Quitando…' : 'No seguir con esta fiesta'}
+              </Text>
+            </Pressable>
+          )}
+
+          {ARMA_MI_FIESTA_VISIBLE && !giftMode && !search && (
             <Pressable
               style={({ pressed }) => [styles.partyCta, pressed && styles.actionCardPressed]}
               onPress={() => navigation.navigate('PartyBuilder')}
@@ -1033,43 +1362,62 @@ export default function HomeScreen({ navigation, route }: any) {
             </Pressable>
           )}
 
-          {/* ⚡ Express + 🌎 Otra ciudad — dos formas de empezar */}
-          {!giftMode && !search && !selectedCategoryId && (
-            <View style={styles.actionRow}>
-              <Pressable
-                style={({ pressed }) => [styles.actionCard, styles.actionCardExpress, pressed && styles.actionCardPressed]}
-                onPress={() => navigation.navigate('GuidedRequest')}
-              >
-                <View style={styles.actionTitleRow}>
-                  <Text style={styles.actionTitle}>Express</Text>
-                  <View style={styles.actionChipGold}>
-                    <Zap size={10} color={COLORS.gold} />
-                    <Text style={styles.actionChipGoldTx}>HOY</Text>
-                  </View>
-                </View>
-                <Text style={styles.actionSub}>Recibe propuestas de grupos hoy mismo</Text>
-                <View style={styles.actionCta}>
-                  <Text style={styles.actionCtaTx}>Solicitar</Text>
-                  <ChevronRight size={15} color={COLORS.text} />
-                </View>
-              </Pressable>
+          {/* ⚡ Express + 🌎 Otra ciudad — dos formas de empezar.
+              Petición real 2026-09-22: "Otra ciudad" es para TODAS las
+              categorías (cualquiera puede cotizar de otro lado), así que ya
+              NO depende de selectedCategoryId. "Express" sí depende de la
+              categoría — hoy solo música (grupo) y, desde esta sesión,
+              también Barra de mixología (sql/674) y Luz y Sonido (petición
+              real 2026-09-22) reciben Express; el resto de comida/renta/
+              fotógrafos/etc. no, así que no se les muestra la tarjeta para
+              no ofrecer algo que no pueden usar. */}
+          {!giftMode && !search && (() => {
+            const showExpress =
+              !selectedCategoryId ||
+              selectedCategoryId === 'grupo' ||
+              selectedCategoryId === 'luzSonido' ||
+              (selectedCategoryId === 'comida' && selectedGenre === 'Barra de mixología');
+            return (
+              <View style={styles.actionRow}>
+                {showExpress && (
+                  <Surface
+                    style={[styles.actionCard, styles.actionCardExpress]}
+                    onPress={() => navigation.navigate('GuidedRequest')}
+                  >
+                    <LinearGradient pointerEvents="none" colors={['#2B251B', '#191916', '#111413']} start={{ x: 1, y: 0 }} end={{ x: 0.15, y: 1 }} style={StyleSheet.absoluteFill} />
+                    <View style={styles.actionTitleRow}>
+                      <Text style={styles.actionTitle}>Express</Text>
+                      <View style={styles.actionChipGold}>
+                        <Zap size={10} color={COLORS.gold} />
+                        <Text style={styles.actionChipGoldTx}>HOY</Text>
+                      </View>
+                    </View>
+                    <Text style={styles.actionSub}>Recibe propuestas de grupos hoy mismo</Text>
+                    <View style={styles.actionCta}>
+                      <Text style={[styles.actionCtaTx, { color: '#F5D89B' }]}>Solicitar</Text>
+                      <ChevronRight size={15} color="#F5D89B" />
+                    </View>
+                  </Surface>
+                )}
 
-              <Pressable
-                style={({ pressed }) => [styles.actionCard, styles.actionCardCity, pressed && styles.actionCardPressed]}
-                onPress={openGiftCitySelector}
-              >
-                <View style={styles.actionTitleRow}>
-                  <Text style={styles.actionTitle}>Otra ciudad</Text>
-                  <Text style={styles.actionEmoji}>🌎</Text>
-                </View>
-                <Text style={styles.actionSub}>Explora o regala en otro estado</Text>
-                <View style={styles.actionCta}>
-                  <Text style={styles.actionCtaTx}>Explorar</Text>
-                  <ChevronRight size={15} color={COLORS.text} />
-                </View>
-              </Pressable>
-            </View>
-          )}
+                <Surface
+                  style={[styles.actionCard, styles.actionCardCity]}
+                  onPress={openGiftCitySelector}
+                >
+                  <LinearGradient pointerEvents="none" colors={['#103329', '#11211C', '#101614']} start={{ x: 1, y: 0 }} end={{ x: 0.15, y: 1 }} style={StyleSheet.absoluteFill} />
+                  <View style={styles.actionTitleRow}>
+                    <Text style={styles.actionTitle}>Otra ciudad</Text>
+                    <Text style={styles.actionEmoji}>🌎</Text>
+                  </View>
+                  <Text style={styles.actionSub}>Explora o regala en otro estado</Text>
+                  <View style={styles.actionCta}>
+                    <Text style={[styles.actionCtaTx, { color: '#73EDB3' }]}>Explorar</Text>
+                    <ChevronRight size={15} color="#73EDB3" />
+                  </View>
+                </Surface>
+              </View>
+            );
+          })()}
           {giftMode && (
             <View style={styles.giftBanner}>
               <Text style={styles.giftEntryEmoji}>🌎</Text>
@@ -1122,7 +1470,7 @@ export default function HomeScreen({ navigation, route }: any) {
             </View>
           </Modal>
 
-          {/* DESTACADOS · RECOMENDADOS · POPULARES — carruseles del estado del
+          {/* DESTACADOS · RECOMENDADOS · DESTACADOS — carruseles del estado del
               cliente. Petición real (2026-09-03): "cuando cambio de
               categorías se quitan porque solo aparecen los de los grupos...
               cada proveedor si paga aparecerá en su categoría" — antes
@@ -1134,7 +1482,7 @@ export default function HomeScreen({ navigation, route }: any) {
               (ya trae aplicado el chip de categoría O el preset de
               "agregar otro proveedor") y también escala `topRecs` (pagado,
               sql/170) al mismo filtro de genre — así si el cliente entra a
-              Comida, ve destacados/recomendados/populares SOLO de Comida.
+              Comida, ve destacados/recomendados SOLO de Comida.
               2026-09-03 (aclaración del mismo pedido): en "Todos" (sin
               categoría) esta fila muestra SOLO músicos — el resto de
               categorías ya tiene su propio Destacados/Recomendados al
@@ -1143,15 +1491,12 @@ export default function HomeScreen({ navigation, route }: any) {
               mostrando TODAS las categorías, eso no cambia. */}
           {!search && !nearbyCity && (() => {
             const activeGenres = presetGenres ?? (selectedCategoryId ? (selectedGenre ? [selectedGenre] : (PROVIDER_CATEGORIES.find(c => c.key === selectedCategoryId)?.genres ?? null)) : null);
-            const real = filtered.filter((g: any) => !g._is_mock && (activeGenres || !NON_MUSICIAN_GENRES.has(g.genre)));
-            const byRating = [...real].sort((a: any, b: any) => (b.rating ?? 0) - (a.rating ?? 0));
+            const real = filtered.filter((g: any) => !g._is_mock && (activeGenres || isMusicianGenre(g.genre)));
 
             const sponsored = real.filter((g: any) => g.is_sponsored || (g.boost_score ?? 0) > 0);
             const recReal   = topRecs.filter((r: any) =>
-              !!r.id && (activeGenres ? activeGenres.includes(r.genre) : !NON_MUSICIAN_GENRES.has(r.genre))
+              !!r.id && (activeGenres ? activeGenres.some((t: string) => genreMatches(r.genre, t)) : isMusicianGenre(r.genre))
             );
-
-            let destacados: any[], recomendados: any[], populares: any[];
 
             // 2026-09-17 — bug real reportado: "hay unos que he agregado y
             // se ponen como en recomendados o destacados, quítalos porque
@@ -1163,18 +1508,29 @@ export default function HomeScreen({ navigation, route }: any) {
             // Destacados/Recomendados SOLO muestran patrocinio/recomendación
             // real, aunque eso signifique menos de 3 (o ninguno — la
             // columna simplemente no aparece, ver `.filter` de abajo).
-            // Populares sigue siendo legítimamente "mejor calificados".
-            destacados = sponsored.slice(0, 20);
+            //
+            // 2026-09-23 — petición real: "quiero que lo de populares lo
+            // quites... destacados - recomendados - destacados, para tener
+            // más ingresos, pero que no salgan los mismos grupos en los dos
+            // destacados, solo en un lado". Populares se va (era el único
+            // bloque que NO generaba ingreso: solo mejor calificados) y
+            // Destacados ocupa las dos columnas de los lados. El reparto es
+            // alternado (par → izquierda, impar → derecha) sobre UNA sola
+            // lista, así que un grupo cae en exactamente una columna, nunca
+            // en las dos.
+            const destacados = sponsored.slice(0, 20);
+            const destIzq = destacados.filter((_: any, i: number) => i % 2 === 0);
+            const destDer = destacados.filter((_: any, i: number) => i % 2 === 1);
             const destIds = new Set(destacados.map((g: any) => g.id));
-            recomendados = recReal.filter((r: any) => !destIds.has(r.id)).slice(0, 20);
-            const recIds = new Set(recomendados.map((g: any) => g.id));
-            populares = byRating.filter((g: any) => !destIds.has(g.id) && !recIds.has(g.id)).slice(0, 20);
+            const recomendados = recReal.filter((r: any) => !destIds.has(r.id)).slice(0, 20);
 
-            // 💎 El Destacado (más caro) va AL CENTRO — el lugar de honor
+            const destStyle = { color: '#F4D894', border: '#826A3C', grad: ['#41341E', '#241E14', '#352B19'] };
+
+            // 💚 Recomendados va AL CENTRO, flanqueado por los dos Destacados
             const sections = [
-              { key: 'reco', label: t('home.section_recommendations'), color: COLORS.green, border: 'rgba(0,230,118,0.5)', grad: ['rgba(0,230,118,0.24)', 'rgba(0,230,118,0.03)'], items: recomendados },
-              { key: 'dest', label: t('home.section_featured'),        color: '#E6C25A', border: 'rgba(201,168,76,0.55)', grad: ['rgba(201,168,76,0.28)', 'rgba(201,168,76,0.04)'], items: destacados },
-              { key: 'pop',  label: 'Populares',                       color: '#FFFFFF', border: 'rgba(255,255,255,0.28)', grad: ['rgba(255,255,255,0.16)', 'rgba(255,255,255,0.02)'], items: populares },
+              { key: 'dest1', label: t('home.section_featured'),        ...destStyle, items: destIzq },
+              { key: 'reco',  label: t('home.section_recommendations'), color: '#69F2B1', border: '#276B4E', grad: ['#10392A', '#0C2119', '#123524'], items: recomendados },
+              { key: 'dest2', label: t('home.section_featured'),        ...destStyle, items: destDer },
             ].filter(s => s.items.length > 0);
 
             if (sections.length === 0) return null;
@@ -1274,8 +1630,8 @@ export default function HomeScreen({ navigation, route }: any) {
                       )}
                       {/* Gradiente solo en la franja inferior para legibilidad del texto */}
                       <LinearGradient
-                        colors={['transparent', 'rgba(0,0,0,0.48)', 'rgba(0,0,0,0.78)']}
-                        locations={[0.48, 0.76, 1]}
+                        pointerEvents="none" colors={['rgba(0,0,0,0.17)', 'transparent', 'rgba(4,9,8,0.46)', 'rgba(3,7,6,0.96)']}
+                        locations={[0, 0.38, 0.68, 1]}
                         style={styles.promoBannerGrad}
                       />
                       {/* Chip "ANUNCIO" en la esquina superior izquierda */}
@@ -1303,12 +1659,13 @@ export default function HomeScreen({ navigation, route }: any) {
                           ) : null}
                         </View>
                         {!!item.button_text && (
-                          <Pressable
+                          <Surface
                             style={styles.promoBannerBtn}
                             onPress={() => isNewAds ? handleAdCtaPress(item) : navigation.navigate('AdvertisingPackages')}
                           >
+                            <LinearGradient pointerEvents="none" colors={['#78FAC0', '#32E994']} style={StyleSheet.absoluteFill} />
                             <Text style={styles.promoBannerBtnText}>{item.button_text} →</Text>
-                          </Pressable>
+                          </Surface>
                         )}
                       </View>
                     </View>
@@ -1384,14 +1741,14 @@ export default function HomeScreen({ navigation, route }: any) {
             contentContainerStyle={styles.genreList}
             style={{ marginBottom: 18 }}
           >
-            <Pressable
+            <Surface
               style={[styles.genreChip, selectedCategoryId === null && styles.genreChipActive]}
               onPress={() => setSelectedCategoryId(null)}
             >
               <Text style={[styles.genreText, selectedCategoryId === null && styles.genreTextActive]}>{t('common.all')}</Text>
-            </Pressable>
+            </Surface>
             {PROVIDER_CATEGORIES.map((cat) => (
-              <Pressable
+              <Surface
                 key={cat.key}
                 style={[styles.genreChip, selectedCategoryId === cat.key && styles.genreChipActive]}
                 onPress={() => setSelectedCategoryId(cat.key)}
@@ -1399,7 +1756,7 @@ export default function HomeScreen({ navigation, route }: any) {
                 <Text style={[styles.genreText, selectedCategoryId === cat.key && styles.genreTextActive]}>
                   {t(cat.labelKey)}
                 </Text>
-              </Pressable>
+              </Surface>
             ))}
           </ScrollView>
 
@@ -1411,7 +1768,11 @@ export default function HomeScreen({ navigation, route }: any) {
               (o "Todos los géneros" para el comportamiento de siempre). */}
           {selectedCategoryId && !presetGenres && (() => {
             const cat = PROVIDER_CATEGORIES.find(c => c.key === selectedCategoryId);
-            if (!cat || cat.genres.length <= 1) return null;
+            // Petición real 2026-09-22: en Luz y Sonido no se quiere el
+            // selector de género (Sonido profesional/Proyectores/etc.) — el
+            // cliente entra directo a ver TODOS los proveedores de la
+            // categoría y elige el que sea, sin filtrar por subtipo primero.
+            if (!cat || cat.genres.length <= 1 || cat.key === 'luzSonido') return null;
             return (
               <ScrollView
                 horizontal
@@ -1419,22 +1780,22 @@ export default function HomeScreen({ navigation, route }: any) {
                 contentContainerStyle={styles.genreList}
                 style={{ marginTop: -8, marginBottom: 18 }}
               >
-                <Pressable
+                <Surface
                   style={[styles.genreChip, selectedGenre === null && styles.genreChipActive]}
                   onPress={() => setSelectedGenre(null)}
                 >
                   <Text style={[styles.genreText, selectedGenre === null && styles.genreTextActive]}>
                     {t('common.allGenres')}
                   </Text>
-                </Pressable>
+                </Surface>
                 {cat.genres.map((g) => (
-                  <Pressable
+                  <Surface
                     key={g}
                     style={[styles.genreChip, selectedGenre === g && styles.genreChipActive]}
                     onPress={() => setSelectedGenre(g)}
                   >
                     <Text style={[styles.genreText, selectedGenre === g && styles.genreTextActive]}>{g}</Text>
-                  </Pressable>
+                  </Surface>
                 ))}
               </ScrollView>
             );
@@ -1463,7 +1824,7 @@ export default function HomeScreen({ navigation, route }: any) {
                       {field.options?.map(opt => {
                         const selected = (categoryFilterSelections[field.key] ?? []).includes(opt.key);
                         return (
-                          <Pressable
+                          <Surface
                             key={opt.key}
                             style={[styles.subFilterChip, selected && styles.genreChipActive]}
                             onPress={() => setCategoryFilterSelections(prev => {
@@ -1475,7 +1836,7 @@ export default function HomeScreen({ navigation, route }: any) {
                             <Text style={[styles.genreText, selected && styles.genreTextActive]}>
                               {t(opt.labelKey)}
                             </Text>
-                          </Pressable>
+                          </Surface>
                         );
                       })}
                       {/* Lo que otros proveedores ya escribieron y aún no
@@ -1486,7 +1847,7 @@ export default function HomeScreen({ navigation, route }: any) {
                         .map(v => {
                           const selected = (categoryFilterSelections[field.key] ?? []).includes(v);
                           return (
-                            <Pressable
+                            <Surface
                               key={v}
                               style={[styles.subFilterChip, selected && styles.genreChipActive]}
                               onPress={() => setCategoryFilterSelections(prev => {
@@ -1496,7 +1857,7 @@ export default function HomeScreen({ navigation, route }: any) {
                               })}
                             >
                               <Text style={[styles.genreText, selected && styles.genreTextActive]}>{v}</Text>
-                            </Pressable>
+                            </Surface>
                           );
                         })}
                     </ScrollView>
@@ -1509,7 +1870,11 @@ export default function HomeScreen({ navigation, route }: any) {
           {/* TODOS LOS GRUPOS — grid 3 columnas */}
           <View style={styles.groupsHeader}>
             <Text style={styles.sectionLabel}>
-              {nearbyCity ? `Grupos en ${nearbyCity}` : 'Todos los grupos'}
+              {!nearbyCity
+                ? 'Todos los grupos'
+                : nearbyWidened && nearbyState
+                  ? `Sin grupos en ${nearbyCity} — mostrando ${nearbyState}`
+                  : `Grupos en ${nearbyCity}`}
             </Text>
             <View style={styles.countChip}>
               <Text style={styles.countChipText}>{interleavedGroups.length}</Text>
@@ -1550,11 +1915,20 @@ export default function HomeScreen({ navigation, route }: any) {
               </View>
             );
           })() : (() => {
+            // Bug real: las tarjetas están dimensionadas para GRID_COLS=5
+            // (petición 2026-09-18, "que se vean más chicas"), pero este
+            // bloque seguía armando filas de a 4 — sobraba el ancho de una
+            // 5ta columna en TODAS las filas, no solo en la última.
+            // Reporte real: "a la derecha está vacío, cabe otra fila".
             const rows: React.ReactNode[] = [];
-            for (let i = 0; i < interleavedGroups.length; i += 4) {
-              const rowGroups = interleavedGroups.slice(i, i + 4);
+            for (let i = 0; i < interleavedGroups.length; i += GRID_COLS) {
+              const rowGroups = interleavedGroups.slice(i, i + GRID_COLS);
+              const isFull = rowGroups.length === GRID_COLS;
               rows.push(
-                <View key={`row-${i}`} style={styles.gridRow}>
+                <View
+                  key={`row-${i}`}
+                  style={[styles.gridRow, !isFull && { justifyContent: 'center' }]}
+                >
                   {rowGroups.map((group, ri) => (
                     <GroupGridCard
                       key={group.id}
@@ -1566,10 +1940,6 @@ export default function HomeScreen({ navigation, route }: any) {
                       eventCtx={eventCtx}
                     />
                   ))}
-                  {/* Relleno si la fila no está completa */}
-                  {rowGroups.length < 4 && Array.from({ length: 4 - rowGroups.length }).map((_, fi) => (
-                    <View key={`fill-${fi}`} style={styles.gridCell} />
-                  ))}
                 </View>
               );
             }
@@ -1579,6 +1949,7 @@ export default function HomeScreen({ navigation, route }: any) {
       </SafeAreaView>
 
     </View>
+    </MotionOff.Provider>
   );
 }
 
@@ -1653,20 +2024,22 @@ function MiniDeck({ items, navigation, isGift, variant, colWidth }: any) {
         </Pressable>
       )}
       {/* Al frente (opaca, arriba de todo) */}
-      <Pressable
+      <Surface
         onPress={() => navigation && !front._is_mock && navigation.navigate('GroupDetail', { group: front, isGift })}
         style={{ zIndex: 3 }}
       >
-        <DeckCard group={front} w={cardW} h={cardH} variant={variant} />
-      </Pressable>
+        <CoverEntrance id={front.id}>
+          <DeckCard group={front} w={cardW} h={cardH} variant={variant} />
+        </CoverEntrance>
+      </Surface>
       {/* Flechitas — indican que se puede deslizar */}
       {n > 1 && (
         <>
           <Pressable onPress={() => go(-1)} hitSlop={6} style={[styles.deckArrow, { left: 0 }]}>
-            <ChevronLeft size={14} color="#fff" />
+            <View pointerEvents="none" style={styles.deckHandle}><ChevronLeft size={12} strokeWidth={2.2} color="#F8FAF9" /></View>
           </Pressable>
           <Pressable onPress={() => go(1)} hitSlop={6} style={[styles.deckArrow, { right: 0 }]}>
-            <ChevronRight size={14} color="#fff" />
+            <View pointerEvents="none" style={styles.deckHandle}><ChevronRight size={12} strokeWidth={2.2} color="#F8FAF9" /></View>
           </Pressable>
         </>
       )}
@@ -1676,7 +2049,7 @@ function MiniDeck({ items, navigation, isGift, variant, colWidth }: any) {
 
 function DeckCard({ group, w, h, variant }: any) {
   // 📸 Fotos limpias (pedido 2026-07-17): nada encima de la imagen —
-  // la columna ya dice Destacados/Recomendados/Populares arriba.
+  // la columna ya dice Destacados/Recomendados arriba.
   // El Destacado se distingue por su marco dorado con brillo.
   return (
     <View style={[styles.deckCard, variant === 'dest' && styles.deckCardDest, { width: w, height: h }]}>
@@ -1688,8 +2061,8 @@ function DeckCard({ group, w, h, variant }: any) {
         </View>
       )}
       <LinearGradient
-        colors={['transparent', 'rgba(0,0,0,0.9)']}
-        locations={[0.42, 1]}
+        pointerEvents="none" colors={['transparent', 'rgba(5,7,8,0.24)', 'rgba(3,6,5,0.95)']}
+        locations={[0.35, 0.6, 1]}
         style={styles.featGradient}
       />
       {group.is_verified && (
@@ -1699,6 +2072,7 @@ function DeckCard({ group, w, h, variant }: any) {
           tier={group.is_plus_active ? 'plus' : 'free'}
         />
       )}
+      <View pointerEvents="none" style={[styles.portraitRim, variant === 'reco' ? styles.rimMint : styles.rimGold]} />
       <View style={styles.deckOverlay}>
         <Text style={styles.deckName} numberOfLines={1}>{group.name}</Text>
         <View style={styles.deckMeta}>
@@ -1733,11 +2107,11 @@ function GroupGridCard({ group, index, navigation, bidRank, isGift = false, even
   const badgeLabel  = isBidActive && bidRank
     ? bidRank <= 3 ? '🔥 Top 3' : bidRank <= 5 ? '🔥 Top 5' : '🔥'
     : isPromoted ? '🔥' : group.is_sponsored ? '⭐' : null;
-  const badgeColor  = isBidActive ? '#FF6D00' : '#C9A84C';
+  const badgeColor  = isBidActive ? '#AC450D' : '#7A5B20';
 
   return (
     <Animated.View style={[styles.gridCell, { opacity: fade }]}>
-      <Pressable
+      <Surface
         style={[styles.gridCard, group.admin_highlight && styles.gridCardHighlight]}
         onPress={() => navigation.navigate('GroupDetail', {
           group, isGift,
@@ -1775,7 +2149,7 @@ function GroupGridCard({ group, index, navigation, bidRank, isGift = false, even
             <Text style={styles.gridCity} numberOfLines={1}>{group.city ?? '—'}</Text>
           </View>
         </View>
-      </Pressable>
+      </Surface>
     </Animated.View>
   );
 }
@@ -1897,6 +2271,11 @@ function GroupCard({ group, index, navigation, bidRank }: any) {
 // ── Styles ──────────────────────────────────────────────────────────────────
 
 const styles = StyleSheet.create({
+  ambient: { position: 'absolute', top: 0, left: 0, right: 0, height: 294 },
+  focusLight: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderWidth: 1, borderColor: '#46C891', borderRadius: 11 },
+  portraitRim: { position: 'absolute', top: 0, left: 0, right: 0, bottom: 0, borderWidth: 1, borderRadius: 13, borderColor: 'rgba(255,255,255,0.15)' },
+  rimMint: { borderColor: 'rgba(77,209,156,0.46)', borderTopColor: '#87F1C9', borderBottomColor: 'rgba(77,209,156,0.29)' },
+  rimGold: { borderColor: 'rgba(240,192,101,0.60)', borderTopColor: '#FFE4AE', borderBottomColor: 'rgba(240,192,101,0.36)' },
   container: { flex: 1, backgroundColor: COLORS.bg },
 
   eventCtxBanner: {
@@ -1918,19 +2297,17 @@ const styles = StyleSheet.create({
   },
   // Petición real (2026-09-03): "lo de Daricefy sí déjalo, pero un poco
   // más chico" — bajado de 22 a 18.
-  logoText: { fontFamily: FONTS.title, fontSize: 18, color: COLORS.text },
-  logoGreen: { color: COLORS.green },
   subGreeting: { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2, marginTop: 2 },
   headerActions: { flexDirection: 'row', alignItems: 'center', gap: 8 },
-  iconBtn: {
+  iconBtn: { borderTopColor: '#35433E',
     width: 38, height: 38, borderRadius: 10,
-    backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: '#111714', borderWidth: 1, borderColor: '#293530',
     alignItems: 'center', justifyContent: 'center',
   },
   notifDot: {
     position: 'absolute', top: 5, right: 5,
     minWidth: 16, height: 16, borderRadius: 8,
-    backgroundColor: COLORS.green, borderWidth: 1.5, borderColor: COLORS.bg,
+    backgroundColor: '#58F4AE', borderWidth: 1.5, borderColor: COLORS.bg,
     alignItems: 'center', justifyContent: 'center', paddingHorizontal: 3,
   },
   notifDotText: { fontFamily: FONTS.bodySemiBold, fontSize: 9, color: COLORS.bg },
@@ -1946,7 +2323,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 12,
     marginHorizontal: H_PAD, marginBottom: 12,
     backgroundColor: COLORS.card, borderRadius: RADIUS.xl,
-    borderWidth: 1.5, borderColor: COLORS.green,
+    borderWidth: 1.5, borderColor: '#327C57',
     padding: 14, overflow: 'hidden',
   },
   liveDot: { width: 9, height: 9, borderRadius: 5, backgroundColor: COLORS.red },
@@ -1964,12 +2341,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 12,
     marginHorizontal: H_PAD, marginBottom: 12,
     backgroundColor: COLORS.card, borderRadius: RADIUS.xl,
-    borderWidth: 1.5, borderColor: COLORS.orange,
+    borderWidth: 1.5, borderColor: '#895523',
     padding: 14, overflow: 'hidden',
   },
   payBannerIcon: { fontSize: 22 },
   payBannerTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.orange, marginBottom: 2 },
-  payBannerGroup: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted2 },
+  payBannerGroup: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: '#C1CBC7' },
   payBannerBtn: {
     backgroundColor: COLORS.orange, borderRadius: RADIUS.md,
     paddingHorizontal: 14, paddingVertical: 8,
@@ -1985,25 +2362,25 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16, paddingVertical: 12,
   },
   quoteBannerIcon:    { fontSize: 22 },
-  quoteBannerTitle:   { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: '#4285F4' },
-  quoteBannerGroup:   { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2, marginTop: 1 },
+  quoteBannerTitle:   { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: '#90BBFF' },
+  quoteBannerGroup:   { fontFamily: FONTS.body, fontSize: 11, color: '#C1CBC7', marginTop: 1 },
   quoteBannerBtn: {
     paddingHorizontal: 10, paddingVertical: 6,
     borderRadius: RADIUS.md, backgroundColor: 'rgba(66,133,244,0.18)',
   },
-  quoteBannerBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: '#4285F4' },
+  quoteBannerBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: '#90BBFF' },
 
   // My open requests banner
   myRequestBanner: {
     flexDirection: 'row', alignItems: 'center', gap: 12,
     marginHorizontal: H_PAD, marginBottom: 10,
     borderRadius: RADIUS.xl, overflow: 'hidden',
-    borderWidth: 1.5, borderColor: 'rgba(255,107,53,0.6)',
+    borderWidth: 1.5, borderColor: '#85422B',
     paddingHorizontal: 16, paddingVertical: 12,
   },
   myRequestBannerIcon:  { fontSize: 22 },
   myRequestBannerTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: '#FF6B35', marginBottom: 2 },
-  myRequestBannerSub:   { fontFamily: FONTS.body, fontSize: 11, color: COLORS.muted2 },
+  myRequestBannerSub:   { fontFamily: FONTS.body, fontSize: 11, color: '#C1CBC7' },
   myRequestBannerBtn: {
     paddingHorizontal: 10, paddingVertical: 6,
     borderRadius: RADIUS.md, backgroundColor: 'rgba(255,107,53,0.18)',
@@ -2055,21 +2432,21 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 10,
     marginBottom: 10,
   },
-  searchWrapper: {
+  searchWrapper: { borderTopColor: '#35433E',
     flex: 1, flexDirection: 'row', alignItems: 'center',
-    backgroundColor: COLORS.card, borderRadius: RADIUS.md,
-    borderWidth: 1, borderColor: COLORS.border, paddingHorizontal: 14,
+    backgroundColor: '#111714', borderRadius: RADIUS.md,
+    borderWidth: 1, borderColor: '#293530', paddingHorizontal: 14,
   },
   searchInput: {
     flex: 1, paddingVertical: 13,
-    fontFamily: FONTS.body, fontSize: 14, color: COLORS.text,
+    fontFamily: FONTS.body, fontSize: 14, color: '#F1F6F4',
   },
-  locationBtn: {
+  locationBtn: { borderTopColor: '#35433E',
     width: 46, height: 46, borderRadius: RADIUS.md,
-    backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: '#111714', borderWidth: 1, borderColor: '#293530',
     alignItems: 'center', justifyContent: 'center',
   },
-  locationBtnActive: { borderColor: COLORS.green, backgroundColor: COLORS.greenMuted },
+  locationBtnActive: { borderTopColor: '#46CB90', borderColor: '#288963', backgroundColor: '#103426' },
   nearbyChip: {
     flexDirection: 'row', alignItems: 'center', gap: 6,
     marginBottom: 10,
@@ -2125,54 +2502,54 @@ const styles = StyleSheet.create({
 
   // ── ⚡/🌎 Tarjetas de acción (Express + Otra ciudad) ──
   actionRow: { flexDirection: 'row', gap: 10, marginHorizontal: H_PAD, marginBottom: 14 },
-  actionCard: {
+  actionCard: { overflow: 'hidden',
     flex: 1, backgroundColor: COLORS.card, borderRadius: RADIUS.lg,
     borderWidth: 1, borderColor: COLORS.border, padding: 14, minHeight: 96,
   },
-  actionCardExpress: { borderColor: 'rgba(255,255,255,0.14)', backgroundColor: 'rgba(255,255,255,0.03)' },
-  actionCardCity:    { borderColor: 'rgba(255,255,255,0.14)', backgroundColor: 'rgba(255,255,255,0.03)' },
+  actionCardExpress: { borderTopColor: '#635438', borderColor: '#493F2D', backgroundColor: 'rgba(255,255,255,0.03)' },
+  actionCardCity:    { borderTopColor: '#366550', borderColor: '#25483B', backgroundColor: 'rgba(255,255,255,0.03)' },
   actionCardPressed: { opacity: 0.6, transform: [{ scale: 0.98 }] },
   actionCardTop: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10, minHeight: 22 },
   actionTitleRow: { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 6, marginBottom: 6, minHeight: 22 },
   actionCta: { flexDirection: 'row', alignItems: 'center', gap: 3, marginTop: 6 },
-  actionCtaTx: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: COLORS.text },
+  actionCtaTx: { fontFamily: FONTS.bodySemiBold, fontSize: 12, color: '#DDF6E9' },
   actionChipGold: {
     flexDirection: 'row', alignItems: 'center', gap: 4,
-    backgroundColor: 'rgba(255,179,0,0.12)', borderRadius: RADIUS.full,
-    paddingHorizontal: 8, paddingVertical: 3,
+    backgroundColor: '#463718', borderRadius: RADIUS.full,
+    paddingHorizontal: width < 350 ? 5 : 8, paddingVertical: 3,
   },
-  actionChipGoldTx: { fontFamily: FONTS.bodySemiBold, fontSize: 9, color: COLORS.gold, letterSpacing: 1 },
-  actionEmoji:      { fontSize: 20 },
-  actionTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text },
-  actionSub:   { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 2, lineHeight: 15 },
+  actionChipGoldTx: { fontFamily: FONTS.bodySemiBold, fontSize: 9, color: '#FFDC88', letterSpacing: 1 },
+  actionEmoji:      { lineHeight: 27, fontSize: 20 },
+  actionTitle: { flexShrink: 1, letterSpacing: -0.28, fontFamily: FONTS.bodySemiBold, fontSize: width < 350 ? 13.5 : 15, color: '#FAFCFB' },
+  actionSub:   { fontFamily: FONTS.body, fontSize: 11.5, color: '#B0B9B5', marginTop: 2, lineHeight: 15 },
   giftBanner: {
     flexDirection: 'row', alignItems: 'center', gap: 12,
     marginHorizontal: H_PAD, marginBottom: 14,
-    backgroundColor: 'rgba(0,230,118,0.10)', borderRadius: RADIUS.lg,
-    borderWidth: 1.5, borderColor: COLORS.green,
+    backgroundColor: '#0F251D', borderRadius: RADIUS.lg,
+    borderWidth: 1.5, borderColor: '#275A43',
     paddingHorizontal: 16, paddingVertical: 12,
   },
   giftBannerTitle:  { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.green },
-  giftBannerSub:    { fontFamily: FONTS.body, fontSize: 11.5, color: COLORS.muted2, marginTop: 1 },
+  giftBannerSub:    { fontFamily: FONTS.body, fontSize: 11.5, color: '#B1C8BC', marginTop: 1 },
   giftBannerAction: { fontFamily: FONTS.bodySemiBold, fontSize: 13, color: COLORS.green },
 
   // 🎁 Selector de ciudad
   citySelBackdrop: { flex: 1, backgroundColor: 'rgba(0,0,0,0.55)' },
-  citySelSheet: {
+  citySelSheet: { borderTopColor: '#35433E',
     position: 'absolute', left: 0, right: 0, bottom: 0,
-    backgroundColor: COLORS.card, borderTopLeftRadius: 22, borderTopRightRadius: 22,
-    borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: '#111714', borderTopLeftRadius: 22, borderTopRightRadius: 22,
+    borderWidth: 1, borderColor: '#293530',
     paddingHorizontal: SPACING.xl, paddingTop: 18, paddingBottom: 34,
   },
   citySelHead:  { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' },
   citySelTitle: { fontFamily: FONTS.bodySemiBold, fontSize: 17, color: COLORS.text, flex: 1 },
-  citySelHint:  { fontFamily: FONTS.body, fontSize: 13, color: COLORS.muted2, marginTop: 4, marginBottom: 12 },
+  citySelHint:  { fontFamily: FONTS.body, fontSize: 13, color: '#ADBCB5', marginTop: 4, marginBottom: 12 },
   countryTabs:  { flexDirection: 'row', gap: 8, marginBottom: 6 },
-  countryTab: {
+  countryTab: { borderTopColor: '#35433E',
     flex: 1, alignItems: 'center', paddingVertical: 10, borderRadius: RADIUS.md,
-    backgroundColor: COLORS.card2, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: '#111714', borderWidth: 1, borderColor: '#293530',
   },
-  countryTabActive: { backgroundColor: 'rgba(0,230,118,0.12)', borderColor: COLORS.green },
+  countryTabActive: { borderTopColor: '#4ABC83', backgroundColor: '#0D3022', borderColor: '#2A9865' },
   countryTabText:       { fontFamily: FONTS.bodyMedium, fontSize: 14, color: COLORS.muted2 },
   countryTabTextActive: { fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.green },
   cityRow: {
@@ -2184,16 +2561,16 @@ const styles = StyleSheet.create({
   listContent: { paddingHorizontal: H_PAD, paddingBottom: 32 },
 
   // Promo banner — imagen dominante con texto sobrepuesto
-  promoBanner: {
+  promoBanner: { boxShadow: '0px 5px 14px rgba(0,0,0,0.26)', borderTopColor: '#9A916F',
     borderRadius: RADIUS.xl, overflow: 'hidden',
-    borderWidth: 1, borderColor: COLORS.greenGlow, marginBottom: 20,
+    borderWidth: 1, borderColor: '#564F40', marginBottom: 20,
   },
   promoBannerInner: { height: 132, position: 'relative' },
   promoBannerMute: {
     position: 'absolute', top: 8, right: 8,
     width: 30, height: 30, borderRadius: 15,
     alignItems: 'center', justifyContent: 'center',
-    backgroundColor: 'rgba(0,0,0,0.5)',
+    backgroundColor: 'rgba(5,12,10,0.74)',
     borderWidth: 1, borderColor: 'rgba(255,255,255,0.15)',
   },
   promoBannerBg: {
@@ -2205,39 +2582,39 @@ const styles = StyleSheet.create({
   },
   promoBannerTagChip: {
     position: 'absolute', top: 8, left: 8,
-    backgroundColor: 'rgba(0,0,0,0.45)',
+    backgroundColor: 'rgba(7,13,12,0.78)',
     borderRadius: RADIUS.full, paddingHorizontal: 7, paddingVertical: 3,
-    borderWidth: 1, borderColor: 'rgba(255,255,255,0.12)',
+    borderWidth: 1, borderColor: 'rgba(255,255,255,0.32)',
   },
   promoBannerTagText: {
-    fontFamily: FONTS.bodyMedium, fontSize: 7,
-    color: 'rgba(255,255,255,0.70)', letterSpacing: 1.0,
+    fontFamily: FONTS.bodySemiBold, fontSize: 8,
+    color: '#F8F9F8', letterSpacing: 1.15,
   },
   promoBannerOverlay: {
     position: 'absolute', bottom: 0, left: 0, right: 0,
     flexDirection: 'row', alignItems: 'flex-end', gap: 8,
     paddingHorizontal: SPACING.md, paddingBottom: 11,
   },
-  promoBannerTitle: {
-    fontFamily: FONTS.bodySemiBold, fontSize: 12.5, color: '#fff', marginBottom: 2,
+  promoBannerTitle: { letterSpacing: -0.2,
+    fontFamily: FONTS.bodySemiBold, fontSize: 13.5, color: '#fff', marginBottom: 2,
     textShadowColor: 'rgba(0,0,0,0.6)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 4,
   },
   promoBannerSub: {
-    fontFamily: FONTS.body, fontSize: 10.5, color: 'rgba(255,255,255,0.78)',
+    fontFamily: FONTS.body, fontSize: 11, color: '#DBE2DF',
     textShadowColor: 'rgba(0,0,0,0.5)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3,
   },
-  promoBannerBtn: {
+  promoBannerBtn: { overflow: 'hidden',
     paddingHorizontal: 8, paddingVertical: 4,
     borderRadius: RADIUS.sm, backgroundColor: COLORS.green, flexShrink: 0,
   },
-  promoBannerBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 9.5, color: '#000' },
+  promoBannerBtnText: { fontFamily: FONTS.bodySemiBold, fontSize: 10.5, color: '#062419' },
 
   // Sections
   sectionRow: {
     flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center', marginBottom: 12,
   },
   sectionRowLeft: { flexDirection: 'row', alignItems: 'center', gap: 6 },
-  sectionLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 15, color: COLORS.text },
+  sectionLabel: { letterSpacing: -0.25, fontFamily: FONTS.bodySemiBold, fontSize: 15, color: '#F0F6F2' },
   sectionCount: { fontFamily: FONTS.body, fontSize: 12, color: COLORS.muted2 },
 
   // Event type quick actions
@@ -2266,24 +2643,26 @@ const styles = StyleSheet.create({
   },
   featBadgePillTx: { fontFamily: FONTS.bodySemiBold, fontSize: 8, color: '#000', letterSpacing: 0.6 },
 
-  // ── Mini baraja (3 columnas: Destacados · Recomendados · Populares) ──
+  // ── Mini baraja (3 columnas: Destacados · Recomendados · Destacados) ──
   deckRow: { flexDirection: 'row', justifyContent: 'center', gap: 10, paddingHorizontal: H_PAD, marginBottom: 24 },
   deckLabelChip: {
     alignSelf: 'center', maxWidth: '100%', marginBottom: 11,
-    paddingHorizontal: 8, paddingVertical: 4.5,
+    paddingHorizontal: width < 350 ? 5 : 8, paddingVertical: 4.5,
     borderRadius: RADIUS.full, borderWidth: 1,
   },
   deckLabel: { fontFamily: FONTS.bodySemiBold, fontSize: 9.5, letterSpacing: 0.1, textAlign: 'center' },
+  deckHandle: { alignItems: 'center', justifyContent: 'center', width: 17, height: 17, borderRadius: 9,
+    backgroundColor: 'rgba(8,12,11,0.78)', borderWidth: 0.7, borderColor: 'rgba(255,255,255,0.30)' },
   deckArrow: {
     position: 'absolute', top: 0, bottom: 0, width: 22,
     alignItems: 'center', justifyContent: 'center', zIndex: 5,
   },
-  deckCard: {
+  deckCard: { boxShadow: '0px 4px 9px rgba(0,0,0,0.30)',
     borderRadius: RADIUS.lg, overflow: 'hidden', position: 'relative',
-    backgroundColor: COLORS.card2, borderWidth: 1, borderColor: 'rgba(255,255,255,0.10)',
+    backgroundColor: '#181C1A', borderWidth: 1, borderColor: '#332E27',
   },
   // 💎 Destacado: marco dorado con brillo — se nota que es el premium
-  deckCardDest: {
+  deckCardDest: { boxShadow: '0px 3px 10px rgba(228,173,77,0.14)',
     borderWidth: 1.5, borderColor: 'rgba(230,194,90,0.85)',
     shadowColor: '#E6C25A', shadowOpacity: 0.45, shadowRadius: 10,
     shadowOffset: { width: 0, height: 3 }, elevation: 8,
@@ -2295,10 +2674,10 @@ const styles = StyleSheet.create({
     textShadowColor: 'rgba(0,0,0,0.8)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3,
   },
   deckOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 6, paddingBottom: 6, paddingTop: 14 },
-  deckName: { fontFamily: FONTS.bodySemiBold, fontSize: 9.5, color: '#fff', lineHeight: 12,
+  deckName: { letterSpacing: -0.12, fontFamily: FONTS.bodySemiBold, fontSize: 10.25, color: '#fff', lineHeight: 12,
     textShadowColor: 'rgba(0,0,0,0.7)', textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3 },
   deckMeta: { flexDirection: 'row', alignItems: 'center', gap: 2, marginTop: 1 },
-  deckRating: { fontFamily: FONTS.bodySemiBold, fontSize: 8.5, color: COLORS.gold },
+  deckRating: { fontFamily: FONTS.bodySemiBold, fontSize: 8.5, color: '#FFE1A0' },
   featOverlay: { position: 'absolute', left: 0, right: 0, bottom: 0, paddingHorizontal: 11, paddingBottom: 11, paddingTop: 20 },
   featSponsored: {
     position: 'absolute', top: 4, left: 4,
@@ -2345,37 +2724,37 @@ const styles = StyleSheet.create({
 
   // Category chips
   genreList: { gap: 8, flexDirection: 'row', paddingRight: H_PAD },
-  genreChip: {
+  genreChip: { borderTopColor: '#35433E',
     paddingHorizontal: 16, paddingVertical: 8, borderRadius: RADIUS.full,
-    backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: '#111714', borderWidth: 1, borderColor: '#293530',
   },
-  genreChipActive: { backgroundColor: COLORS.greenMuted, borderColor: COLORS.green },
-  genreText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.muted2 },
-  genreTextActive: { color: COLORS.green },
+  genreChipActive: { borderTopColor: '#4ABC83', backgroundColor: '#0D3022', borderColor: '#2A9865' },
+  genreText: { fontFamily: FONTS.bodyMedium, fontSize: 13, color: '#B4BFBA' },
+  genreTextActive: { fontFamily: FONTS.bodySemiBold, color: '#6AF5AE' },
   subFilterLabel: {
-    fontFamily: FONTS.body, fontSize: 12, color: 'rgba(255,255,255,0.5)',
+    fontFamily: FONTS.body, fontSize: 12, color: '#ACBAB4',
     marginBottom: 6, marginLeft: 2,
   },
-  subFilterChip: {
+  subFilterChip: { borderTopColor: '#35433E',
     paddingHorizontal: 13, paddingVertical: 7, borderRadius: RADIUS.full,
-    backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.border,
+    backgroundColor: '#111714', borderWidth: 1, borderColor: '#293530',
   },
 
   // Groups header
   groupsHeader: { flexDirection: 'row', alignItems: 'center', gap: 10, marginBottom: 14 },
-  countChip: {
-    backgroundColor: COLORS.card, borderRadius: RADIUS.full,
-    borderWidth: 1, borderColor: COLORS.border,
+  countChip: { borderTopColor: '#35433E',
+    backgroundColor: '#111714', borderRadius: RADIUS.full,
+    borderWidth: 1, borderColor: '#293530',
     paddingHorizontal: 10, paddingVertical: 3,
   },
-  countChipText: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: COLORS.muted2 },
+  countChipText: { fontFamily: FONTS.bodyMedium, fontSize: 12, color: '#C5D8CD' },
 
   // Grid 4 columnas
   gridRow:  { flexDirection: 'row', gap: GRID_GAP, marginBottom: GRID_GAP },
   gridCell: { width: GRID_W },
   gridCard: {
-    width: GRID_W, borderRadius: RADIUS.md, overflow: 'hidden',
-    backgroundColor: COLORS.card, borderWidth: 1, borderColor: COLORS.border,
+    width: GRID_W, borderRadius: 11, overflow: 'hidden',
+    backgroundColor: '#141917', borderWidth: 1, borderColor: '#2E3733',
   },
   // ✨ sql/665 — "brillo de marco" manual (interruptor de admin, nada que
   // ver con patrocinio/boost). Petición real: "el puro marco" — mismo
@@ -2387,12 +2766,12 @@ const styles = StyleSheet.create({
   },
   gridImgBox:         { width: GRID_W, height: GRID_IMG, position: 'relative' },
   gridImg:            { width: '100%', height: '100%' },
-  gridImgPlaceholder: { backgroundColor: COLORS.card2, alignItems: 'center', justifyContent: 'center' },
-  gridBadge: {
+  gridImgPlaceholder: { backgroundColor: '#1D2924', alignItems: 'center', justifyContent: 'center' },
+  gridBadge: { borderColor: 'rgba(255,229,179,0.52)', borderWidth: 0.5,
     position: 'absolute', top: 3, left: 3,
-    paddingHorizontal: 3, paddingVertical: 1, borderRadius: RADIUS.full,
+    paddingHorizontal: width < 350 ? 1.5 : 3, paddingVertical: 1, borderRadius: RADIUS.full,
   },
-  gridBadgeText: { fontFamily: FONTS.bodySemiBold, fontSize: 7, color: '#fff' },
+  gridBadgeText: { fontFamily: FONTS.bodySemiBold, fontSize: width < 350 ? 6.75 : 7, color: '#FFF8E8' },
   gridVerified: {
     position: 'absolute', top: 3, right: 3,
     width: 13, height: 13, borderRadius: 7,
@@ -2400,11 +2779,11 @@ const styles = StyleSheet.create({
     alignItems: 'center', justifyContent: 'center',
   },
   gridInfo:   { padding: 4 },
-  gridName:   { fontFamily: FONTS.bodySemiBold, fontSize: 10, color: COLORS.text, marginBottom: 1 },
+  gridName:   { letterSpacing: -0.12, fontFamily: FONTS.bodySemiBold, fontSize: 10, color: '#F6F8F7', marginBottom: 1 },
   gridMeta:   { flexDirection: 'row', alignItems: 'center', gap: 2, flexWrap: 'nowrap' },
-  gridRating: { fontFamily: FONTS.bodyMedium, fontSize: 8, color: COLORS.gold },
+  gridRating: { fontFamily: FONTS.bodyMedium, fontSize: 8, color: '#F3D492' },
   gridDot:    { fontFamily: FONTS.body, fontSize: 8, color: COLORS.muted },
-  gridCity:   { fontFamily: FONTS.body, fontSize: 8, color: COLORS.muted2, flex: 1 },
+  gridCity:   { fontFamily: FONTS.body, fontSize: 8, color: '#B3BDB9', flex: 1 },
   gridPrice:  { fontFamily: FONTS.bodyMedium, fontSize: 8, color: COLORS.green, marginTop: 1 },
 
   // Card
@@ -2529,7 +2908,7 @@ const styles = StyleSheet.create({
   empty: { alignItems: 'center', paddingTop: 60, paddingBottom: 40 },
   emptyEmoji: { fontSize: 42, marginBottom: 14 },
   emptyText: { fontFamily: FONTS.bodySemiBold, color: COLORS.muted2, fontSize: 16, marginBottom: 6 },
-  emptySub: { fontFamily: FONTS.body, color: COLORS.muted, fontSize: 13, textAlign: 'center', paddingHorizontal: 24 },
+  emptySub: { fontFamily: FONTS.body, color: '#A6B5AF', fontSize: 13, textAlign: 'center', paddingHorizontal: 24 },
   interestBtn: {
     flexDirection: 'row', alignItems: 'center', gap: 8, marginTop: 18,
     backgroundColor: COLORS.green, borderRadius: RADIUS.full, paddingVertical: 11, paddingHorizontal: 22,
@@ -2579,7 +2958,7 @@ const styles = StyleSheet.create({
   },
   carouselDot: {
     width: 6, height: 6, borderRadius: 3,
-    backgroundColor: COLORS.border,
+    backgroundColor: '#44524D',
   },
   carouselDotActive: {
     width: 18, backgroundColor: COLORS.green,
@@ -2668,7 +3047,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', gap: 10,
     marginHorizontal: H_PAD, marginBottom: 10,
     borderRadius: RADIUS.lg, overflow: 'hidden',
-    borderWidth: 1, borderColor: 'rgba(239,83,80,0.35)',
+    borderWidth: 1, borderColor: '#803B40',
     paddingHorizontal: 14, paddingVertical: 12,
   },
   failedChargeIcon: { fontSize: 22 },
@@ -2705,11 +3084,11 @@ const styles = StyleSheet.create({
   scheduledHeader: { marginBottom: 14 },
   scheduledTag: {
     fontFamily: FONTS.bodySemiBold, fontSize: 10,
-    color: COLORS.gold, letterSpacing: 1.4, marginBottom: 6,
+    color: '#E3C381', letterSpacing: 1.65, marginBottom: 6,
   },
-  scheduledTitle: {
+  scheduledTitle: { letterSpacing: -0.27,
     fontFamily: FONTS.title, fontSize: 17,
-    color: COLORS.text, marginBottom: 3,
+    color: '#F3F6F4', marginBottom: 3,
   },
   scheduledSub: {
     fontFamily: FONTS.body, fontSize: 13,

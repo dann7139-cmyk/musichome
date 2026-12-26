@@ -1,36 +1,6 @@
-// ─────────────────────────────────────────────────────────────────────────────
-// PartyProposalScreen — "Tu propuesta"
-//
-// Tercer paso de "Arma mi fiesta":
-//   Home → Arma mi fiesta → PartyBuilder → PartyNeeds → [esta pantalla]
-//
-// Pinta la respuesta de `client_suggest_party` (sql/738) que PartyNeeds ya
-// obtuvo. NO vuelve a llamar la RPC y NO guarda nada: recibe el objeto por
-// parámetro de navegación. El reintento vive en PartyNeeds, que es donde está
-// el formulario.
-//
-// ── ESTRICTAMENTE INFORMATIVA ───────────────────────────────────────────────
-// No crea reservaciones, cotizaciones, contrataciones, pagos ni movimientos de
-// cartera, y no toca el flujo tradicional de cotizaciones. La única acción es
-// volver a editar las necesidades.
-//
-// ── NO SE INVENTA NADA ──────────────────────────────────────────────────────
-// Cada dato se pinta sólo si el contrato lo trae:
-//   · `price_from` NULL  -> "Por cotizar". JAMÁS 0 y jamás un precio estimado.
-//   · `rating` es NULL salvo que `total_reviews > 0` -> "Sin reseñas aún".
-//   · `agenda_horaria` es SIEMPRE 'no_evaluada' en V1: la pantalla NO puede
-//     decir que el proveedor está libre a la hora del evento, sólo que la
-//     FECHA es compatible. El motivo se muestra tal cual lo da la RPC.
-//   · `cobertura_confirmada` false (coincidencia sólo por estado) -> se dice
-//     "cobertura por confirmar", nunca "cubre tu municipio".
-//
-// ── MONEDA ──────────────────────────────────────────────────────────────────
-// `groups.price_from` es un `numeric` SIN columna de moneda, y la RPC tampoco
-// devuelve el país del proveedor. Así que el precio por proveedor se muestra
-// como "Desde 1,200", sin símbolo ni código, con la nota de que la moneda está
-// por confirmar. La ÚNICA moneda que se nombra es `estimado.moneda`, que la
-// RPC sí provee — y el estimado se presenta como referencia, no como total.
-// ─────────────────────────────────────────────────────────────────────────────
+import { ServicePackages } from '../../components/ServicePackages';
+import { partyPackageHours, packageHours, packageCategories, packageDetails } from '../../utils/servicePackages';
+import PartyRequest from '../../components/quote/PartyRequest';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -41,7 +11,6 @@ import {
   Eye,
   Info,
   MapPin,
-  Pencil,
   Star,
 } from 'lucide-react-native';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
@@ -227,7 +196,6 @@ export default function PartyProposalScreen({ navigation, route }: any) {
     [propuesta]);
 
   const avisosGlobales = comoLista(propuesta?.avisos);
-  const estimado       = propuesta?.estimado ?? null;
 
   // Resumen del evento: sólo las filas cuyo dato REALMENTE llega. Si falta
   // algo, la fila no se pinta — nunca un guion ni un "no disponible".
@@ -285,21 +253,23 @@ export default function PartyProposalScreen({ navigation, route }: any) {
   // que usa el guardado, o la elección se guardaría en otro servicio.
   const idDe = (sv: ServicioPropuesto) => idDeServicio(sv);
 
-  /**
-   * servicio -> `group_id` que el cliente eligió.
-   *
-   * Arranca VACÍO a propósito: el motor SUGIERE, el cliente ELIGE. Marcar el
-   * sugerido como elegido de entrada sería decidir por él, igual que precargar
-   * una duración. Y elegir NO es contratar: no se crea nada en la base.
-   */
-  // Se SIEMBRA con lo que el cliente ya había elegido y está guardado en la
-  // base (lo trae PartyNeeds del getter). Volver a entrar ya no empieza de
-  // cero: eso era justo lo que se perdía al cerrar la app.
-  const [elegido, setElegido] = useState<Record<string, string>>(
-    () => sembrarEleccion(route?.params?.eleccion),
-  );
-
-  // ── GUARDADO DE LA ELECCIÓN (sql/748) ─────────────────────────────────────
+  const [elegido, setElegido] = useState<Record<string, string>>(() => {
+    const choices = sembrarEleccion(route?.params?.eleccion);
+    const used = new Set(Object.values(choices));
+    for (const service of servicios) {
+      const key = idDe(service);
+      if (choices[key]) continue;
+      const candidate = [service.sugerido, ...comoCandidatos(service.alternativas)]
+        .find(c => c?.group_id && !used.has(c.group_id));
+      if (candidate?.group_id) {
+        choices[key] = candidate.group_id;
+        used.add(candidate.group_id);
+      }
+    }
+    return choices;
+  });
+  const [sending, setSending] = useState(false);
+  const [savedPayload, setSavedPayload] = useState<ServicioBorrador[]>([]);
   const eventId: string | undefined = route?.params?.eventId;
 
   /**
@@ -379,14 +349,19 @@ export default function PartyProposalScreen({ navigation, route }: any) {
 
   const guardando = useRef(false);
   const temporizador = useRef<ReturnType<typeof setTimeout> | null>(null);
-  // El primer render NO guarda: todavía no hay ningún cambio del cliente, y
-  // guardar al entrar sólo gastaría una escritura idéntica a lo que ya hay.
-  const primeraVez = useRef(true);
 
   /** El payload: los servicios guardados con el `group_id` que el cliente eligió. */
+  const [choices, setChoices] = useState<Record<string, {group: string; names: string[]; hours?: number | null} | null>>({});
   const payload: ServicioBorrador[] = useMemo(
-    () => serviciosBase.map(s => ({ ...s, group_id: elegido[idDeServicio(s)] ?? null })),
-    [serviciosBase, elegido]);
+    () => serviciosBase.map(service => {
+      const key = idDeServicio(service);
+      const group = elegido[key] ?? null;
+      const choice = choices[key];
+      const details = packageDetails(service.category_details, group, choice);
+      return {...service, group_id: group,
+        duration_hours: partyPackageHours(service.duration_hours, group, choice, !!details.Paquete),
+        category_details: details};
+    }), [serviciosBase, elegido, choices]);
 
   const guardarEleccion = async (): Promise<void> => {
     if (!eventId || !puedeGuardar || guardando.current) return;
@@ -424,6 +399,7 @@ export default function PartyProposalScreen({ navigation, route }: any) {
       }
 
       aplicarVersion(r.valor.version);
+      setSavedPayload(payload);
       setProtegidos(r.valor.protegidosDetalle);
       setEstadoGuardado('guardado');
     } finally {
@@ -435,7 +411,6 @@ export default function PartyProposalScreen({ navigation, route }: any) {
   // veces seguidas es un guardado, no dos.
   useEffect(() => {
     if (!puedeGuardar) return;
-    if (primeraVez.current) { primeraVez.current = false; return; }
 
     if (temporizador.current) clearTimeout(temporizador.current);
     temporizador.current = setTimeout(() => { void guardarEleccion(); }, 900);
@@ -456,14 +431,8 @@ export default function PartyProposalScreen({ navigation, route }: any) {
   /** «Usar lo guardado»: la elección de la pantalla se reemplaza por la de la base. */
   const resolverConLoGuardado = () => {
     if (conflicto) {
-      const nueva: Record<string, string> = {};
-      for (const s of conflicto.servicios) {
-        if (s.group_id) nueva[idDeServicio(s)] = s.group_id;
-      }
-      setElegido(nueva);
-      // Se marca como ya sincronizado: el siguiente render no debe disparar un
-      // guardado por haber cambiado `elegido` desde aquí.
-      primeraVez.current = true;
+      navigation.replace('PartyNeeds', { eventId, eventDate: route.params.eventDate,
+        eventAddress: route.params.eventAddress });
     }
     setConflicto(null);
     setEstadoGuardado('inactivo');
@@ -474,12 +443,14 @@ export default function PartyProposalScreen({ navigation, route }: any) {
     !!groupId && Object.entries(elegido).some(([k, g]) => k !== idServicio && g === groupId);
 
   const alternarEleccion = (idServicio: string, groupId?: string) => {
-    if (!groupId) return;
+    if (!groupId || sending || guardando.current || conflicto || protegidos.length) return;
     // Bloqueo pedido: mientras no exista validación real de compatibilidad
     // horaria, un proveedor no puede quedar elegido en dos servicios. El tope
     // real del backend es 2 eventos por día por grupo (sql/519) y el solape
     // horario NO está evaluado (`agenda_horaria: 'no_evaluada'`).
     if (elegidoEnOtroServicio(idServicio, groupId)) return;
+    setAbierto(prev => ({ ...prev, [idServicio]: false }));
+    setChoices(prev => ({...prev, [idServicio]: null}));
     setElegido(prev => (prev[idServicio] === groupId
       // Volver a pulsar deselecciona: el cliente puede dejar un servicio sin
       // decidir, igual que puede dejar las horas sin elegir en la pantalla
@@ -495,7 +466,7 @@ export default function PartyProposalScreen({ navigation, route }: any) {
     // pantalla se trae el grupo completo. Así esta pantalla sigue sin tocar la
     // base. NO se pasa eventId: activaría el contexto de sql/585 ("agregar
     // proveedor a mi evento"), que puede ofrecer cotizar — fuera de esta fase.
-    navigation.navigate('GroupDetail', { groupId });
+    navigation.navigate('GroupDetail', { groupId, fromParty: true });
   };
 
   const etiquetaCategoria = (key?: string) => {
@@ -518,6 +489,16 @@ export default function PartyProposalScreen({ navigation, route }: any) {
     idServicio: string,
   ) => {
     const estaElegido = !!c.group_id && elegido[idServicio] === c.group_id;
+    const service = payload.find(item => idDeServicio(item) === idServicio);
+    // Lo guardado llega unido ("Taquiza 100 + Barra de postres"). NO se parte
+    // aqui: ServicePackages marca las casillas comparando contra los nombres
+    // reales de los paquetes, que es lo unico que no se rompe si un paquete se
+    // llama "Tacos + Postre" (2026-12-23).
+    const selectedPackage = estaElegido ? String(service?.category_details.Paquete ?? '') : '';
+    const en = i18n.language.startsWith('en');
+    const locked = sending || estadoGuardado === 'guardando' || !!conflicto || !!protegidos.length;
+    const actionLabel = estaElegido ? (en ? 'Remove provider' : 'Quitar proveedor')
+      : elegido[idServicio] ? (en ? 'Switch to this one' : 'Cambiar a este') : t('partyProposal.choose');
     const bloqueado   = !estaElegido && elegidoEnOtroServicio(idServicio, c.group_id);
     const resenas  = typeof c.total_reviews === 'number' && Number.isFinite(c.total_reviews)
       ? c.total_reviews
@@ -631,7 +612,7 @@ export default function PartyProposalScreen({ navigation, route }: any) {
         </View>
 
         {/* PRECIO — sin moneda inferida. Ver cabecera. */}
-        <View style={s.precioCaja}>
+        {!selectedPackage && <View style={s.precioCaja}>
           {precio !== null ? (
             <>
               <Text style={s.precio}>
@@ -642,7 +623,7 @@ export default function PartyProposalScreen({ navigation, route }: any) {
           ) : (
             <Text style={s.precioPorCotizar}>{t('partyProposal.priceToQuote')}</Text>
           )}
-        </View>
+        </View>}
 
         {typeof c.min_hours === 'number' && (
           <View style={s.fila}>
@@ -669,6 +650,19 @@ export default function PartyProposalScreen({ navigation, route }: any) {
         )}
 
         {/* ── Acciones ──────────────────────────────────────────────────── */}
+        {service && c.group_id && packageCategories.includes(service.categoria) && (
+          <ServicePackages key={c.group_id} party preview={!estaElegido} group={c.group_id}
+            photo={typeof c.foto === 'string' ? c.foto : null}
+            bar={c.genero?.includes('Barra de mixología')}
+            disabled={sending || estadoGuardado === 'guardando' || !!conflicto || !!protegidos.length}
+            selected={estaElegido && choices[idServicio]?.group === c.group_id ? choices[idServicio]?.names : selectedPackage}
+            choose={pkgs => {
+              if (sending || guardando.current) return;
+              setChoices(prev => ({...prev, [idServicio]: pkgs.length
+                ? {group: c.group_id!, names: pkgs.map(p => p.name), hours: packageHours(pkgs)}
+                : null}));
+            }} />
+        )}
         <View style={s.acciones}>
           <Pressable
             style={s.accionSec}
@@ -686,18 +680,14 @@ export default function PartyProposalScreen({ navigation, route }: any) {
               estaElegido && s.accionPriActiva,
               bloqueado && s.accionPriBloqueada,
             ]}
-            disabled={bloqueado}
+            disabled={bloqueado || locked}
             accessibilityRole="button"
-            accessibilityState={{ selected: estaElegido, disabled: bloqueado }}
-            accessibilityLabel={
-              estaElegido
-                ? `${t('partyProposal.chosen')}: ${nombre}`
-                : `${t('partyProposal.choose')}: ${nombre}`
-            }
+            accessibilityState={{ selected: estaElegido, disabled: bloqueado || locked }}
+            accessibilityLabel={actionLabel + ': ' + nombre}
             onPress={() => alternarEleccion(idServicio, c.group_id)}
           >
             <Text style={[s.accionPriTx, estaElegido && s.accionPriTxActiva]}>
-              {estaElegido ? t('partyProposal.chosen') : t('partyProposal.choose')}
+              {actionLabel}
             </Text>
           </Pressable>
         </View>
@@ -715,16 +705,13 @@ export default function PartyProposalScreen({ navigation, route }: any) {
   const renderServicio = (sv: ServicioPropuesto) => {
     const id    = idDe(sv);
     const alts  = comoCandidatos(sv.alternativas);
-    const horas = typeof sv.duration_hours === 'number' ? sv.duration_hours : null;
+    const current = payload.find(item => idDeServicio(item) === id);
+    const horas = current ? current.duration_hours : sv.duration_hours ?? null;
 
-    // Si lo elegido es una ALTERNATIVA, la lista se despliega sola: el cliente
-    // tiene que poder ver su decision sin acordarse de abrirla.
-    const elegidoEnAlternativas = alts.some(a => !!a.group_id && elegido[id] === a.group_id);
-
-    // La etiqueta y el indicador tienen que describir lo que el cliente ESTA
-    // viendo, no solo el estado del desplegable: si la lista quedo abierta por
-    // haber elegido una alternativa, decir «Ver 4 alternativas» seria mentira.
-    const altsVisibles = !!abierto[id] || elegidoEnAlternativas;
+    const principal = alts.find(a => !!a.group_id && a.group_id === elegido[id]) ?? sv.sugerido;
+    const otros = [sv.sugerido, ...alts].filter((item): item is Candidato =>
+      !!item && item !== principal && (!principal?.group_id || item.group_id !== principal.group_id));
+    const altsVisibles = !!abierto[id];
 
     const motivos = sv.motivos_descarte && typeof sv.motivos_descarte === 'object'
       ? Object.entries(sv.motivos_descarte)
@@ -829,11 +816,11 @@ export default function PartyProposalScreen({ navigation, route }: any) {
           compacto
         />
 
-        {sv.estado === 'con_opciones' && sv.sugerido ? (
+        {sv.estado === 'con_opciones' && principal ? (
           <>
-            {renderCandidato(sv.sugerido, true, `${id}-sugerido`, id)}
+            {renderCandidato(principal, principal === sv.sugerido, `${id}-${principal.group_id ?? "sugerido"}`, id)}
 
-            {alts.length > 0 && (
+            {otros.length > 0 && (
               <>
                 <Pressable
                   style={({ pressed }) => [
@@ -850,7 +837,7 @@ export default function PartyProposalScreen({ navigation, route }: any) {
                       altsVisibles
                         ? 'partyProposal.alternativesHide'
                         : 'partyProposal.alternatives',
-                      { count: alts.length },
+                      { count: otros.length },
                     )}
                   </Text>
                   {/* Indicador de expansion: circulo propio para que se lea
@@ -862,7 +849,7 @@ export default function PartyProposalScreen({ navigation, route }: any) {
                   </View>
                 </Pressable>
                 {altsVisibles &&
-                  alts.map((a, j) => renderCandidato(a, false, `${id}-alt-${j}`, id))}
+                  otros.map((a, j) => renderCandidato(a, a === sv.sugerido, `${id}-alt-${j}`, id))}
               </>
             )}
           </>
@@ -1071,83 +1058,28 @@ export default function PartyProposalScreen({ navigation, route }: any) {
 
         {servicios.map(sv => renderServicio(sv))}
 
-        {/* ESTIMADO — referencia, nunca un total confirmado. */}
-        {estimado && (
-          <View style={s.estimado}>
-            <Text style={s.estimadoTitle}>{t('partyProposal.estimateTitle')}</Text>
-
-            {typeof estimado.desde_conocido === 'number' && estimado.desde_conocido > 0 ? (
-              <Text style={s.estimadoMonto}>
-                {estimado.desde_conocido.toLocaleString()}
-                {typeof estimado.moneda === 'string' && estimado.moneda
-                  ? ` ${estimado.moneda}`
-                  : ''}
-              </Text>
-            ) : (
-              <Text style={s.estimadoMonto}>{t('partyProposal.estimateNoPrices')}</Text>
-            )}
-
-            {typeof estimado.servicios_por_cotizar === 'number'
-              && estimado.servicios_por_cotizar > 0 && (
-              <Text style={s.estimadoLinea}>
-                {t('partyProposal.estimatePendingQuotes', { count: estimado.servicios_por_cotizar })}
-              </Text>
-            )}
-
-            {/* Advertencia obligatoria: la suma puede mezclar monedas distintas
-                porque price_from no trae la suya. No es un total. */}
-            <Text style={s.estimadoAviso}>{t('partyProposal.estimateMixedCurrency')}</Text>
-
-            {typeof estimado.nota === 'string' && !!estimado.nota && (
-              <Text style={s.estimadoLinea}>{estimado.nota}</Text>
-            )}
-          </View>
+        {eventId && puedeGuardar && (
+          <PartyRequest eventId={eventId} version={version} guests={propuesta.evento?.invitados}
+            partyType={route.params.partyType}
+            enabled={!conflicto && !protegidos.length && savedPayload === payload &&
+              payload.length === servicios.length && servicios.every(service => {
+                const selected = elegido[idDe(service)];
+                return !!selected && [service.sugerido, ...comoCandidatos(service.alternativas)]
+                  .some(c => c?.group_id === selected);
+              })}
+            sending={sending} setSending={setSending}
+            onSent={() => {
+              const state = navigation.getState();
+              const routes = state.routes.slice(0, state.index);
+              while (['PartyNeeds', 'PartyBuilder'].includes(routes.at(-1)?.name)) routes.pop();
+              routes.push({ name: 'PartyResult', params: { eventId } });
+              navigation.reset({ index: routes.length - 1, routes });
+            }} />
         )}
-
-        {/* ── Qué sigue ───────────────────────────────────────────────────
-            Dice sin rodeos que no se envió nada y que contratar desde aquí
-            todavía no existe. Va al final, con el texto completo; la barra
-            fija de abajo repite lo esencial sin tener que llegar hasta aquí. */}
-        <View style={s.siguiente}>
-          <Text style={s.siguienteTitulo}>{t('partyProposal.nextTitle')}</Text>
-          {/* El texto cambia según la pantalla GUARDE o no. El de siempre
-              decía sólo lo que no se puede hacer, y después de añadir el
-              guardado se quedó corto: el cliente elegía un proveedor, su
-              elección se guardaba de verdad, y el pie seguía hablando sólo de
-              que no se puede cotizar. Ahora, cuando guarda, se le dice que su
-              selección está a salvo y que el botón de cotizar llega después. */}
-          <Text style={s.siguienteTx}>
-            {puedeGuardar
-              ? t('partyDraft.nextBodySaved')
-              : t('partyProposal.nextBody')}
-          </Text>
-        </View>
       </ScrollView>
-
-      {/* ── Barra fija ──────────────────────────────────────────────────────
-          «Editar mis necesidades» estaba al final del scroll, después de los
-          servicios y del estimado: con varios servicios había que bajar mucho
-          para encontrarlo, y en el iPhone parecía que no existía ningún botón.
-          Fijarlo abajo lo hace alcanzable siempre, y el recordatorio de que
-          esto no contrata viaja con él. */}
       <SafeAreaView edges={['bottom']} style={s.barra}>
-        <View style={s.soloInfo}>
-          <Pencil size={13} color={COLORS.muted2} />
-          {/* El texto cambió porque el comportamiento cambió: esta pantalla ya
-              GUARDA la elección del cliente. Seguir diciendo "sólo
-              informativa" sería mentirle. Lo que sigue sin existir es cotizar
-              o contratar desde aquí, y eso es lo que dice el texto nuevo. */}
-          <Text style={s.soloInfoTx}>
-            {puedeGuardar
-              ? t('partyDraft.savesChoiceOnly')
-              : t('partyProposal.informativeOnly')}
-          </Text>
-        </View>
-        <Button
-          label={t('partyProposal.editNeeds')}
-          onPress={() => navigation.goBack()}
-          variant="outline"
-        />
+        <Button label={t('partyProposal.editNeeds')} disabled={sending}
+          onPress={() => navigation.goBack()} variant="outline" />
       </SafeAreaView>
     </View>
   );
