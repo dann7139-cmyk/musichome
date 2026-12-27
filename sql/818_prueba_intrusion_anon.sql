@@ -92,7 +92,7 @@ BEGIN
       v_n - v_ok, v_n, v_abiertas;
   END IF;
 
-  RAISE EXCEPTION 'PRUEBA 818: TODO PASO (%/% ) — ninguna de las funciones peligrosas se deja ejecutar por un desconocido: ni leer finanzas, ni regalar promocion, ni castigar grupos, ni desactivar proveedores, ni tocar el catalogo',
+  RAISE EXCEPTION 'PRUEBA 818: TODO PASO (%/%) — ninguna de las funciones peligrosas se deja ejecutar por un desconocido: ni leer finanzas, ni regalar promocion, ni castigar grupos, ni desactivar proveedores, ni tocar el catalogo',
     v_ok, v_n;
 END
 $intruso$;

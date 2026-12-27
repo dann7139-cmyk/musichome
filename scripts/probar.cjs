@@ -34,8 +34,13 @@ exec(
     const salida = `${stdout}\n${stderr}`;
 
     if (salida.includes('TODO PASÓ') || salida.includes('TODO PAS')) {
-      const n = salida.match(/\((\d+\/\d+)\)/);
-      console.log(verde(`\n  ✅ TODO BIEN — pasaron las ${n ? n[1] : '44/44'} pruebas\n`));
+      // El `\s*` tolera "(11/11 )" con espacio — sin él, el conteo no se
+      // reconocía y caía en un número fijo que MENTÍA: decía 44/44 aunque
+      // hubieran corrido 11 (2026-12-27). Si no se puede leer el conteo se
+      // dice "todas", nunca un número inventado.
+      const n = salida.match(/\(\s*(\d+\s*\/\s*\d+)\s*\)/);
+      const cuantas = n ? n[1].replace(/\s+/g, '') : 'todas las';
+      console.log(verde(`\n  ✅ TODO BIEN — pasaron las ${cuantas} pruebas\n`));
       process.exit(0);
     }
 
