@@ -18,7 +18,10 @@ const verde = (t) => `\x1b[32m${t}\x1b[0m`;
 const rojo  = (t) => `\x1b[31m${t}\x1b[0m`;
 const gris  = (t) => `\x1b[90m${t}\x1b[0m`;
 
-console.log(gris('Corriendo las 44 pruebas… (tarda ~30 s, no modifica nada)'));
+// El nombre del archivo, no un número fijo: decía "las 44 pruebas" aunque se
+// le pasara otro archivo con otra cantidad, y eso confunde (2026-12-27).
+const comoSeLlama = ARCHIVO.split(/[/\\]/).pop();
+console.log(gris(`Corriendo ${comoSeLlama}… (tarda ~30 s, no modifica nada)`));
 
 // Se usa `exec` con un comando ya armado, no `execFile` con argumentos:
 // en Windows lanzar el .cmd de npx directo revienta con EINVAL, y pasarle
