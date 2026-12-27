@@ -699,11 +699,11 @@ export default function HomeScreen({ navigation, route }: any) {
       // Tanda 1 — todo lo del usuario depende solo de su id, nada depende de
       // lo anterior. Seis viajes que antes iban en fila, ahora en paralelo.
       const [profR, liveR, pendPayR, failedPayR, quotesR, myReqR] = await Promise.all([
-        supabase
-          .from('profiles')
-          .select('*')
-          .eq('id', uid)
-          .single(),
+        // `my_profile()` y no select('*'): el correo de los demas se
+        // oculta a nivel de permisos (sql/820-821) y un select('*')
+        // fallaria entero. Esta funcion devuelve el MISMO objeto, pero
+        // solo el del dueno de la sesion.
+        supabase.rpc('my_profile'),
         supabase
           .from('reservations')
           .select('*, group:groups(id, name, genre, city, profile_image, owner_id), quote:quotes(duration_hours, overtime_1h_price, overtime_2h_price, overtime_3h_price)')

@@ -114,8 +114,9 @@ export default function ClientVerificationScreen({ navigation }: any) {
     setLoading(true);
     const { data: sessionData } = await supabase.auth.getSession();
     if (!sessionData.session) { setLoading(false); return; }
-    const { data: prof } = await supabase
-      .from('profiles').select('*').eq('id', sessionData.session.user.id).single();
+    // my_profile(): mismo objeto que select('*') pero solo el propio.
+    // El correo ajeno quedo oculto por permisos (sql/820-821).
+    const { data: prof } = await supabase.rpc('my_profile');
     if (prof) {
       setProfile(prof);
       setFullName(prof.full_name ?? '');

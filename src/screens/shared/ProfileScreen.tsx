@@ -224,11 +224,9 @@ export default function ProfileScreen({ navigation }: any) {
     if (!sessionData.session) return;
     const uid = sessionData.session.user.id;
 
-    const { data: prof } = await supabase
-      .from('profiles')
-      .select('*')
-      .eq('id', uid)
-      .single();
+    // my_profile(): mismo objeto que select('*') pero solo el propio.
+    // El correo ajeno quedo oculto por permisos (sql/820-821).
+    const { data: prof } = await supabase.rpc('my_profile');
     setProfile(prof);
     setEditName(prof?.full_name ?? '');
     setAvatarUrl(prof?.avatar_url ?? null);

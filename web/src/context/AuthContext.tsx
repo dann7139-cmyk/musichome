@@ -40,12 +40,16 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     // espera profile.name.
     const { data } = await supabase
       .from("profiles")
-      .select("id, name:full_name, email, role, city, phone, avatar_url, admin_country_scope, admin_can_manage_payouts")
+      // Sin `email`: el correo de los perfiles dejo de ser legible para
+      // cualquiera con cuenta (sql/820-823). No hace falta pedirlo — el
+      // propio viene en la sesion, que es la fuente de verdad.
+      .select("id, name:full_name, role, city, phone, avatar_url, admin_country_scope, admin_can_manage_payouts")
       .eq("id", user.id)
       .single();
 
     if (data) {
-      setProfile(data as unknown as Profile);
+      // El correo se completa desde la sesion, no desde la tabla.
+      setProfile({ ...(data as unknown as Profile), email: user.email ?? "" });
     } else {
       // Fallback: construir perfil desde user_metadata
       // Cubre admins creados directamente en Supabase sin fila en profiles

@@ -361,11 +361,11 @@ function AdminDashboardInner() {
   }, []);
 
   const loadUsers = useCallback(async () => {
-    const { data, error } = await supabase
-      .from("profiles")
-      .select("id, full_name, email, role, city, created_at")
-      .order("created_at", { ascending: false })
-      .limit(200);
+    // Por RPC y no leyendo la tabla: el correo de los usuarios dejo de ser
+    // legible para cualquiera con cuenta (sql/820-823) — antes CUALQUIER
+    // cliente registrado podia bajarse los 40 correos y 22 telefonos. Esta
+    // funcion valida que seas admin y devuelve lo mismo que antes.
+    const { data, error } = await supabase.rpc("admin_list_users", { p_limit: 200 });
     if (error) console.error("[Admin users]", error.message);
     setUsers((data as UserRow[]) ?? []);
   }, []);
