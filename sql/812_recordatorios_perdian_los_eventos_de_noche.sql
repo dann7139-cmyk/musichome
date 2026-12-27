@@ -1,0 +1,32 @@
+-- sql/812 — Los eventos de NOCHE no recibian recordatorio de 2h, 1h ni 15min.
+--
+-- EL DEFECTO
+-- El servidor corre en UTC. A partir de las 18:00 hora de Mexico ya es el dia
+-- siguiente en UTC, asi que CURRENT_DATE avanza seis horas antes que el
+-- calendario real del evento.
+--
+-- Las dos funciones de recordatorio pre-filtraban asi:
+--     r.event_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 1
+--
+-- `event_date` es la fecha LOCAL del evento. A las 19:00 de Mexico,
+-- CURRENT_DATE ya vale "manana" y la fecha de un evento de HOY deja de caer
+-- en el rango: la reserva no entra al bucle.
+--
+-- Consecuencia medida: para un evento a las 21:00, el aviso de 2 h (19:00),
+-- el de 1 h (20:00) y el de 15 min (20:45) caen TODOS despues de las 18:00 —
+-- ninguno se enviaba. En esta app casi toda tocada es de noche, o sea que el
+-- "preparense, ya mero" fallaba justo donde importa. Sin error ni rastro.
+--
+-- EL ARREGLO
+-- Ampliar el pre-filtro un dia hacia atras. Es seguro porque solo AGREGA
+-- candidatos: cada evento sigue pasando por su comprobacion fina, que compara
+-- el instante exacto en la zona real (now()+110..130 min, +50..70, +8..20), y
+-- hay NOT EXISTS que impide repetir. Nada se afloja; se deja de tirar filas.
+--
+-- Tambien se corrige el aviso de la manana, que comparaba
+-- `v_event_ts::DATE = CURRENT_DATE`: ese cast usa la zona del SERVIDOR (UTC).
+-- Un evento de las 20:00 en Mexico cae al dia siguiente en UTC, asi que el
+-- "hoy es tu evento" tampoco salia.
+--
+-- Aplicado con parche verificado por md5 sobre send_event_reminders y
+-- send_event_reminders_2h (ver migracion 812 en Supabase).

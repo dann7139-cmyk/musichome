@@ -1,0 +1,30 @@
+-- sql/814 — Las horas extra en modo conserjeria seguian cobrando 20%.
+--
+-- EL DEFECTO (dinero real)
+-- Cuando la comision bajo a 15% (sql/782) se corrigieron tres funciones de
+-- dinero, pero `admin_respond_quote` conservo el 20% ESCRITO A MANO solo en
+-- los precios de hora extra:
+--     v_ot1 := ROUND(p_overtime_1h_price * 1.20, 2);
+--     v_ot2 := ROUND(p_overtime_2h_price * 1.20, 2);
+--     v_ot3 := ROUND(p_overtime_3h_price * 1.20, 2);
+-- mientras el precio base de la MISMA funcion si usa calculate_final_price,
+-- que lee pricing_config.
+--
+-- La otra mitad del circuito, admin_propose_extra_hours, revierte el calculo
+-- DIVIDIENDO entre (1 + tasa real) = /1.15. El comentario del codigo decia
+-- "20% puro -> invertible con /1.20": esa inversion dejo de ser cierta.
+--
+-- Medido con el caso de la suite (neto negociado de 750 por 2 h):
+--   · se guardaba para el cliente: 750 * 1.20 = 900
+--   · neto devuelto al grupo:      900 / 1.15 = 783
+-- Ni el cliente pagaba lo que marca la tasa vigente, ni el grupo recibia los
+-- 750 que se le habian negociado.
+--
+-- ARREGLO: leer la tasa de pricing_config por moneda. Regla del proyecto:
+-- nunca escribir un porcentaje fijo, porque miente en alguna moneda — con el
+-- 1.20 en duro, CAD (que si es 20%) coincidia por casualidad y MXN/USD no.
+--
+-- Despues del arreglo el circuito cierra: 750 * 1.15 = 862.50, y al revertir
+-- 862.50 / 1.15 = 750 exacto. La suite sql/602 lo comprueba (prueba 41).
+--
+-- Aplicado con parche verificado por md5 (ver migracion 814 en Supabase).

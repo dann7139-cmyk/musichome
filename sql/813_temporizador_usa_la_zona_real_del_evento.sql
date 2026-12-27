@@ -1,0 +1,22 @@
+-- sql/813 — El auto-inicio del evento asumia que TODO pasa en CDMX.
+--
+-- auto_start_due_events calculaba la hora asi:
+--     (fecha || 'T' || hora)::TIMESTAMP AT TIME ZONE 'America/Mexico_City'
+-- sin mirar `reservations.event_tz`. Cuando se arreglo la zona horaria
+-- (sql/643) se corrigieron los RECORDATORIOS pero no el TEMPORIZADOR.
+-- La app ya estaba bien (parseEventDateMX recibe la zona); el servidor no.
+--
+-- Que provoca, y no solo fuera de Mexico — hay 4 husos en el pais:
+--   · Tijuana (UTC-8, dos horas detras de CDMX): un evento de las 20:00 se
+--     evalua como si ya fueran las 20:00 en CDMX, o sea a las 18:00 alla. El
+--     sistema cree que la hora paso y, si el grupo marco llegada, ARRANCA EL
+--     EVENTO SOLO DOS HORAS ANTES.
+--   · Cancun (UTC-5): el temporizador se queda corto una hora.
+--   · Sonora y Chihuahua se desfasan parte del año por el horario de verano.
+--
+-- Hoy no estaba pasando porque las 4 reservas existentes son de CDMX.
+--
+-- ARREGLO: usar la zona real de la reserva con CDMX como ultimo recurso —
+-- el mismo patron de send_event_reminders. El pre-filtro de fechas se amplia
+-- un dia hacia adelante (con otros husos la fecha local puede ir adelantada).
+-- Las comprobaciones finas (hora exacta, +10 min, ventana de 6 h) NO se tocan.

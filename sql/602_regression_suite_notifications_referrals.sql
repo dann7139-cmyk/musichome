@@ -625,6 +625,11 @@ BEGIN
       VALUES (v_g19, v_client, v_fuego_id, 'MXN', v_price19, v_price19 * 0.85, v_price19 * 0.15, 'conekta', 'pending')
       RETURNING id INTO v_gift19;
 
+    -- sql/724 blindo confirm_gift_payment: solo backend o conexion sin
+    -- sesion. La suite traia un JWT de una prueba anterior y la funcion
+    -- la rechazaba. Se limpia la sesion justo antes de llamarla.
+    RESET role;
+    PERFORM set_config('request.jwt.claims', '', true);
     PERFORM public.confirm_gift_payment(v_gift19, 'RT602_order19');
 
     SELECT data->>'screen' INTO v_screen19
@@ -655,6 +660,11 @@ BEGIN
       VALUES (v_g20, v_client, v_trofeo_id, 'MXN', v_price20 * 2, v_price20 * 2 * 0.85, v_price20 * 2 * 0.15, 'conekta', 'pending')
       RETURNING id INTO v_gift20;
 
+    -- sql/724 blindo confirm_gift_payment: solo backend o conexion sin
+    -- sesion. La suite traia un JWT de una prueba anterior y la funcion
+    -- la rechazaba. Se limpia la sesion justo antes de llamarla.
+    RESET role;
+    PERFORM set_config('request.jwt.claims', '', true);
     PERFORM public.confirm_gift_payment(v_gift20, 'RT602_order20');
 
     SELECT body INTO v_body20
@@ -1082,22 +1092,42 @@ BEGIN
       SELECT 1 FROM public.quotes WHERE id = v_q33 AND status = 'quoted' AND base_price = 8000
     ), '[33] REGRESIÓN: admin_respond_quote no dejó guardado el precio/estatus de la cotización — revisar sql/648';
 
-    -- El markup 20% debe aplicar sobre base+traslado combinados (8000+500=8500
-    -- → total 10200), NO solo sobre base (bug real encontrado y corregido
-    -- 2026-09-13: daba 10100, cobrándole de menos al cliente).
-    ASSERT (v_resp33->>'total_amount')::numeric = 10200,
+    -- La comisión debe aplicar sobre base+traslado COMBINADOS, no solo sobre
+    -- base (bug real corregido 2026-09-13: cobraba de menos al cliente).
+    --
+    -- La tasa se LEE de pricing_config, no se escribe aquí: esta prueba
+    -- esperaba 10200 (20% fijo) y empezó a fallar sola cuando la comisión
+    -- bajó a 15% el 2026-12-21 (sql/782) — el código estaba bien, la prueba
+    -- se quedó vieja y tumbaba la suite entera (2026-12-26).
+    ASSERT (v_resp33->>'total_amount')::numeric
+         = round((8000 + 500) * (1 + (SELECT markup_rate FROM public.pricing_config
+                                       WHERE currency_code = 'USD')), 2),
       '[33] REGRESIÓN: admin_respond_quote volvió a marcar el traslado sin comisión — revisar sql/648: total_amount=' || (v_resp33->>'total_amount');
     ASSERT EXISTS(
-      SELECT 1 FROM public.quotes WHERE id = v_q33 AND commission_amount = 1700 AND group_earnings = 8500
+      -- Misma razon que arriba: la comision se LEE, no se escribe (eran 1700
+      -- con el 20% viejo). group_earnings si es fijo: base+traslado, que no
+      -- depende de la tasa.
+      SELECT 1 FROM public.quotes WHERE id = v_q33
+         AND commission_amount = round(8500 * (SELECT markup_rate FROM public.pricing_config
+                                                WHERE currency_code = 'USD'), 2)
+         AND group_earnings = 8500
     ), '[33] REGRESIÓN: commission_amount/group_earnings ya no reflejan base+traslado — revisar sql/648';
 
     -- Precios de horas extra (sql/653) — CADA bundle es independiente
-    -- (1h=400, 2h=750 [con descuento, no 800], 3h=1100 [no 1200]) →
-    -- 480/900/1320 con markup — mismos campos que lee ExtraHoursScreen
+    -- (1h=400, 2h=750 [con descuento, no 800], 3h=1100 [no 1200]) con el
+    -- markup aplicado — mismos campos que lee ExtraHoursScreen
     -- (overtime_Xh_price), nunca un precio por hora multiplicado.
+    --
+    -- La tasa se LEE (antes aqui decia 480/900/1320, o sea 20% fijo). Este
+    -- grupo es de EE.UU. -> USD. Ver sql/814: admin_respond_quote tenia el
+    -- 20% en duro justo en estos tres campos.
     ASSERT EXISTS(
-      SELECT 1 FROM public.quotes WHERE id = v_q33
-        AND overtime_1h_price = 480 AND overtime_2h_price = 900 AND overtime_3h_price = 1320
+      SELECT 1 FROM public.quotes q,
+                    (SELECT markup_rate r FROM public.pricing_config WHERE currency_code='USD') pc
+       WHERE q.id = v_q33
+        AND q.overtime_1h_price = round(400  * (1 + pc.r), 2)
+        AND q.overtime_2h_price = round(750  * (1 + pc.r), 2)
+        AND q.overtime_3h_price = round(1100 * (1 + pc.r), 2)
     ), '[33] REGRESIÓN: admin_respond_quote ya no calcula bien los paquetes de hora extra (con descuento por volumen) — revisar sql/653';
 
     ASSERT EXISTS(
@@ -1456,7 +1486,13 @@ BEGIN
     v_resp41 := public.admin_propose_extra_hours(v_res41, 2, NULL, NULL);
     RESET role;
     ASSERT (v_resp41->>'ok')::boolean = true, '[41] REGRESIÓN: admin_propose_extra_hours falló — revisar sql/653: ' || v_resp41::text;
-    ASSERT (v_resp41->>'total_extra_cost')::numeric = 900,
+    -- 900 era 750*1.20. Se lee la tasa: con el 20% en duro que tenia
+    -- admin_respond_quote (corregido en sql/814) el circuito no cerraba —
+    -- se cobraba al 20% y se revertia al 15%, asi que al grupo le tocaban
+    -- 783 en vez de los 750 negociados.
+    ASSERT (v_resp41->>'total_extra_cost')::numeric
+         = round(750 * (1 + (SELECT markup_rate FROM public.pricing_config
+                              WHERE currency_code = 'MXN')), 2),
       '[41] REGRESIÓN: admin_propose_extra_hours volvió a multiplicar el precio de 1h en vez de usar el paquete de 2h con descuento — revisar sql/653: ' || (v_resp41->>'total_extra_cost');
     ASSERT (v_resp41->>'group_extra_earnings')::numeric = 750,
       '[41] REGRESIÓN: group_extra_earnings ya no refleja el neto real del paquete de 2h ($750) — revisar sql/653: ' || (v_resp41->>'group_extra_earnings');
@@ -1529,7 +1565,7 @@ BEGIN
     END;
   END;
 
-  RAISE EXCEPTION 'REGRESSION_SUITE: TODO PASÓ (44/44) — temporizador, notificaciones de engagement, bono de referido MX/USD, descuento al cliente, choque de horarios, sin-temporizador por categoría (incluye fotógrafos), anuncios (clientes bloqueados, sin teléfonos, solo categoría distinta, correcto con dueños de varios grupos), cupo de Destacado/Recomendado por categoría, precio de publicidad calculado server-side (video +35%, Recomendado > Destacado), regalo/quite de Bidding del admin, ranking de Bidding por estado, TODOS los regalos (no solo Otro monto) abren GiftReveal, la notificación de admin ya no dice "Trofeo" para un monto personalizado, el interruptor de mostrar regalos a los músicos integrantes, notificar al integrante removido, notificar a los integrantes al desactivar el interruptor, la matemática de tandas/descansos, el candado+idempotencia de complete_event, auto_finalize_stuck_events por fin cierra eventos realmente atorados sin tronar, las categorías Espectáculo/Maestro de Ceremonias siguen funcionando, category_details (preguntas por categoría de Comida/Renta/Shows/Fotógrafos) guarda y lee tal cual en groups y quotes, la lista de opciones por categoría que crece sola (get_category_field_values) deduplica y no mezcla categorías, Payasos ahora vive fusionado dentro de Shows (elige descanso libremente, ya no forzado), group_category_key por fin clasifica Espectáculo/Maestro de Ceremonias correctamente, los recordatorios de evento ya respetan la zona horaria real de cada evento (no siempre México), el modo conserjería completo (cotización inicial con paquetes de hora extra INDEPENDIENTES por número de horas — nunca un precio por hora multiplicado — traslado marcado con comisión, proponer horas extra en nombre del grupo durante el evento en vivo, aviso al admin cuando se paga una hora extra por saldo o tarjeta, precio ya negociado visible en la app, todo aislado por país), las solicitudes de proveedores nuevos (anon puede mandar, categoría inválida se rechaza, aislamiento por país, aprobar crea cuenta real en modo conserjería y bloquea doble aprobación, rechazar guarda motivo y bloquea re-procesar), y visa de trabajo cross-border (evento en otro país sin visa queda blocked_no_visa y no notifica a nadie, con visa notifica normal, el reporte del admin refleja ambos)';
+  RAISE EXCEPTION 'REGRESSION_SUITE: TODO PASÓ (44/44) — temporizador, notificaciones de engagement, bono de referido MX/USD, descuento al cliente, choque de horarios, sin-temporizador por categoría (incluye fotógrafos), anuncios (clientes bloqueados, sin teléfonos, solo categoría distinta, correcto con dueños de varios grupos), cupo de Destacado/Recomendado por categoría, precio de publicidad calculado server-side (video +35%%, Recomendado > Destacado), regalo/quite de Bidding del admin, ranking de Bidding por estado, TODOS los regalos (no solo Otro monto) abren GiftReveal, la notificación de admin ya no dice "Trofeo" para un monto personalizado, el interruptor de mostrar regalos a los músicos integrantes, notificar al integrante removido, notificar a los integrantes al desactivar el interruptor, la matemática de tandas/descansos, el candado+idempotencia de complete_event, auto_finalize_stuck_events por fin cierra eventos realmente atorados sin tronar, las categorías Espectáculo/Maestro de Ceremonias siguen funcionando, category_details (preguntas por categoría de Comida/Renta/Shows/Fotógrafos) guarda y lee tal cual en groups y quotes, la lista de opciones por categoría que crece sola (get_category_field_values) deduplica y no mezcla categorías, Payasos ahora vive fusionado dentro de Shows (elige descanso libremente, ya no forzado), group_category_key por fin clasifica Espectáculo/Maestro de Ceremonias correctamente, los recordatorios de evento ya respetan la zona horaria real de cada evento (no siempre México), el modo conserjería completo (cotización inicial con paquetes de hora extra INDEPENDIENTES por número de horas — nunca un precio por hora multiplicado — traslado marcado con comisión, proponer horas extra en nombre del grupo durante el evento en vivo, aviso al admin cuando se paga una hora extra por saldo o tarjeta, precio ya negociado visible en la app, todo aislado por país), las solicitudes de proveedores nuevos (anon puede mandar, categoría inválida se rechaza, aislamiento por país, aprobar crea cuenta real en modo conserjería y bloquea doble aprobación, rechazar guarda motivo y bloquea re-procesar), y visa de trabajo cross-border (evento en otro país sin visa queda blocked_no_visa y no notifica a nadie, con visa notifica normal, el reporte del admin refleja ambos)';
 END;
 $suite$;
 
