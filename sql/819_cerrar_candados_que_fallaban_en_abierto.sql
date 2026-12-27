@@ -1,0 +1,32 @@
+-- sql/819 — HUECO DE SEGURIDAD REAL: cuatro funciones de admin se dejaban
+-- ejecutar por CUALQUIERA desde internet, sin cuenta.
+--
+-- COMO SE ENCONTRO
+-- Probando de verdad (sql/818): se intento llamarlas como rol `anon`, sin
+-- JWT. Dos respondieron {"ok": true} e HICIERON el trabajo:
+--   · admin_activate_sponsored      -> regalarse "Destacado"
+--   · admin_activate_recommendation -> regalarse "Recomendado"
+--
+-- POR QUE FALLABA (y por que el candado "se veia bien")
+--     IF NOT ( (auth.jwt()->>'role') = 'service_role'
+--              OR EXISTS (SELECT 1 FROM profiles WHERE id=auth.uid() AND role='admin') )
+--     THEN return not_admin; END IF;
+--
+-- Para un desconocido NO hay JWT, asi que auth.jwt()->>'role' es NULL. En SQL
+-- NULL = 'service_role' no da FALSO, da NULL:
+--     NULL OR false -> NULL ;  NOT NULL -> NULL ;  IF NULL THEN -> no corre
+-- El candado se salta solo y la funcion sigue con privilegios de admin. Es el
+-- mismo "fail-open por NULL" ya corregido en 54 RPC; a estas 4 se les escapo.
+--
+-- IMPACTO: cualquiera con la llave publica de la web (que por diseño va en el
+-- navegador) podia POST a /rest/v1/rpc/admin_activate_sponsored y regalarse
+-- promocion de paga, o tumbar un proveedor con admin_deactivate_group.
+--
+-- NO HUBO ABUSO: al revisar, solo 2 destacados (marzo y septiembre, del
+-- propio dueño), 0 grupos desactivados y 0 pujas regaladas.
+--
+-- ARREGLO: COALESCE para que un NULL sea FALSO y no "desconocido". Se aplico
+-- a las cuatro con el patron (verificado por md5), incluidas las dos que en
+-- la prueba rechazaron por otro motivo: el candado estaba igual de roto.
+--
+-- Verificado despues: sql/818 pasa 11/11.
