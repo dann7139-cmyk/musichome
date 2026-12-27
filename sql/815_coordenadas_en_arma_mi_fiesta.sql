@@ -1,0 +1,21 @@
+-- sql/815 — "Arma mi fiesta" perdia las coordenadas del evento.
+--
+-- La tabla `events` solo guardaba `address` (texto), sin latitud ni longitud.
+-- Y eso que el cliente SI las elige: MapAddressPicker devuelve
+-- address/municipio/estado/lat/lng, pero PartyBuilderScreen se quedaba con
+-- las tres primeras y tiraba las coordenadas — el propio comentario del
+-- componente lo decia: "PartyBuilderScreen ni las lee".
+--
+-- Resultado: las cotizaciones nacidas de una fiesta llegaban al proveedor sin
+-- ubicacion. El mapa de su tarjeta caia al respaldo por municipio y se
+-- centraba en la ciudad entera, asi que no podia calcular la distancia real
+-- ni decidir si le convenia el viaje (visto en una prueba real, 2026-12-27).
+--
+-- No se expone el domicilio: el mapa redondea a una rejilla de ~370 m
+-- (eventZone), a proposito. Las coordenadas sirven para la DISTANCIA.
+--
+-- Se agrega una funcion CHICA en vez de tocar client_create_event (5.5 KB):
+-- agregarle parametros obliga a recrearla entera y deja overloads ambiguos.
+-- Esta solo puede tocar las coordenadas, y solo las del dueño del evento.
+-- Tambien se parchea client_request_party_quotes para que la cotizacion se
+-- lleve ev.latitude/ev.longitude (verificado por md5).

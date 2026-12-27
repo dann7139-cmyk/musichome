@@ -39,7 +39,19 @@ export default function PartyRequest(props: Props) {
         p_sound: values.soundOptions, p_type: values.eventTypes,
       });
       if (error || !data) throw error;
-      props.onSent();
+      // Confirmar SIEMPRE que se envió. Antes solo se navegaba a PartyResult
+      // sin decir nada: el cliente apretaba "pedir cotizaciones" y no sabía si
+      // había funcionado — solo salía un aviso cuando FALLABA (reportado
+      // 2026-12-27). El aviso se cierra y entonces se navega, para que no se
+      // pierda detrás del cambio de pantalla.
+      Alert.alert(
+        en ? 'Request sent' : '¡Listo, ya se envió!',
+        en
+          ? 'Your providers were notified. We will let you know as soon as they all reply.'
+          : 'Ya les avisamos a tus proveedores. Te avisamos en cuanto todos respondan.',
+        [{ text: en ? 'OK' : 'Entendido', onPress: () => props.onSent() }],
+        { cancelable: false },
+      );
     } catch (error) {
       const reason = (error as {message?: string})?.message;
       // `party_details` y `party_changed` los lanza client_request_party_quotes

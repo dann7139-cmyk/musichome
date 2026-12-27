@@ -66,6 +66,11 @@ export default function PartyBuilderScreen({ navigation, route }: any) {
 
   // Paso 2 — dónde y con quién
   const [address, setAddress]     = useState('');
+  // Las coordenadas que elige el cliente en el mapa SI se guardan (sql/815).
+  // Antes se tiraban aqui mismo, y por eso la cotizacion llegaba al proveedor
+  // sin ubicacion: el mapa de su tarjeta se centraba en la ciudad entera y no
+  // podia calcular la distancia (reportado 2026-12-27).
+  const [coords, setCoords]       = useState<{ lat: number; lng: number } | null>(null);
   const [municipio, setMunicipio] = useState('');
   const [estado, setEstado]       = useState('');
   const [startTime, setStartTime] = useState('');
@@ -104,6 +109,11 @@ export default function PartyBuilderScreen({ navigation, route }: any) {
     setAddress(r.address);
     setMunicipio(r.municipio);
     setEstado(r.estado);
+    // `null` cuando la direccion se escribio a mano y no se pudo ubicar: en
+    // ese caso no se inventa nada y el mapa usa el respaldo por municipio.
+    setCoords(r.latitude != null && r.longitude != null
+      ? { lat: r.latitude, lng: r.longitude }
+      : null);
     setMapOpen(false);
   };
 
@@ -142,6 +152,16 @@ export default function PartyBuilderScreen({ navigation, route }: any) {
     }
 
     setEventIdCreado(data.event_id);
+
+    // Se guardan aparte, sin bloquear: si falla, el evento ya quedo creado y
+    // el mapa del proveedor simplemente cae al respaldo por municipio.
+    if (coords) {
+      void supabase.rpc('client_set_event_location', {
+        p_event_id: data.event_id, p_lat: coords.lat, p_lng: coords.lng,
+      }).then(({ error: errUbic }) => {
+        if (errUbic) console.warn('[PartyBuilder] no se guardo la ubicacion:', errUbic.message);
+      });
+    }
 
     // A "¿Qué necesitas para tu fiesta?" (2026-10-05): esta pantalla se queda
     // dedicada a los datos básicos del evento y la selección de servicios vive

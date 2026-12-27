@@ -86,14 +86,18 @@ function fmtTime12h(t?: string | null): string | null {
 // ── Forma común de tarjeta para ambos orígenes ────────────────────────────────
 // kind 'quote'   = cotización directa (tabla quotes)   → Cotizar: GroupQuoteDetail
 // kind 'request' = solicitud abierta (event_requests)  → Cotizar: ProposeRequest
-function normalizeQuote(q: any) {
+function normalizeQuote(q: any, esDeFiesta = false) {
   return {
     kind: 'quote' as const,
     id: q.id,
     client_id: q.client_id,
     clientName: q.client?.full_name ?? 'Cliente',
     clientAvatar: q.client?.avatar_url ?? null,
-    subtitle: 'Cotización programada',
+    // El proveedor necesita saber que viene de "Arma mi fiesta": es una
+    // fiesta armada con VARIOS proveedores y su cotizacion no se le entrega
+    // al cliente hasta que TODOS respondan (pedido 2026-12-27).
+    esDeFiesta,
+    subtitle: esDeFiesta ? 'Arma mi fiesta' : 'Cotización programada',
     event_type: q.event_type,
     event_date: q.event_date,
     event_time: q.event_time,
@@ -150,7 +154,8 @@ function ScheduledQuoteCard({
   return (
     <View style={s.card}>
       <RequestZoneMap genre={item.raw?.genre || groupGenre}
-          mapId={String(item.id)} center={center} typeLabel="📅 Programada"
+          mapId={String(item.id)} center={center}
+          typeLabel={item.esDeFiesta ? '🎉 Arma mi fiesta' : '📅 Programada'}
           userLocation={userLocation} groupPhotoUrl={groupPhotoUrl}
         />
 
@@ -351,8 +356,20 @@ export default function ScheduledQuotesCarousel({ groupId }: { groupId: string |
     const proposed = new Set((myProps ?? []).map((p: any) => p.request_id));
     const openReqs = (reqs ?? []).filter((r: any) => generalRequest(r) && !proposed.has(r.id));
 
+    // ¿Cuales de estas cotizaciones vienen de "Arma mi fiesta"? El enlace ya
+    // existe en party_proposal_items.quote_id, no hace falta columna nueva.
+    const idsCotizaciones = (qs ?? []).map((q: any) => q.id);
+    let deFiesta = new Set<string>();
+    if (idsCotizaciones.length) {
+      const { data: items } = await supabase
+        .from('party_proposal_items')
+        .select('quote_id')
+        .in('quote_id', idsCotizaciones);
+      deFiesta = new Set((items ?? []).map((i: any) => i.quote_id));
+    }
+
     return [
-      ...(qs ?? []).map(normalizeQuote),
+      ...(qs ?? []).map((q: any) => normalizeQuote(q, deFiesta.has(q.id))),
       ...openReqs.map(normalizeRequest),
     ];
   }, [groupId, groupGenre]);
