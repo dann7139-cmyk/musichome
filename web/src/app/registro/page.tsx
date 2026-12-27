@@ -37,7 +37,12 @@ function RegisterForm() {
     const { data, error: signUpErr } = await supabase.auth.signUp({
       email,
       password,
-      options: { data: { name, role, city } },
+      options: {
+        data: { name, role, city },
+        // Igual que en la app: sin esto el enlace del correo cae en el
+        // "Site URL" del proyecto, que apuntaba a localhost.
+        emailRedirectTo: `${window.location.origin}/auth/callback?role=${role}`,
+      },
     });
 
     if (signUpErr || !data.user) {

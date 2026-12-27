@@ -98,7 +98,17 @@ export default function RegisterScreen({ navigation, route }: any) {
     const { data, error } = await supabase.auth.signUp({
       email: email.trim(),
       password,
-      options: { data: { full_name: fullName.trim(), role: dbRole } },
+      options: {
+        data: { full_name: fullName.trim(), role: dbRole },
+        // Sin esto, el enlace del correo de confirmacion usa el "Site URL"
+        // del proyecto como respaldo — que apuntaba a http://localhost:3000.
+        // Resultado: el usuario recibia el correo y al tocarlo no pasaba
+        // nada. Hay un caso real: un talento se registro el 2026-06-15,
+        // recibio el correo y nunca logro entrar.
+        // `daricefy://auth-callback` ya esta en la lista de direcciones
+        // permitidas del proyecto.
+        emailRedirectTo: 'daricefy://auth-callback',
+      },
     });
 
     if (error) {
