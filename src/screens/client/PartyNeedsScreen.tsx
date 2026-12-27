@@ -362,6 +362,65 @@ export default function PartyNeedsScreen({ navigation, route }: any) {
   );
   const [cargando, setCargando] = useState(false);
 
+  // ── Oferta REAL por categoría (sql/816) ──────────────────────────────────
+  // Antes se podían pedir las 11 categorías aunque no hubiera ni un
+  // proveedor: el cliente mandaba su solicitud, esperaba y nunca le llegaba
+  // nada. Y como la fiesta no se publica hasta que TODOS respondan, una sola
+  // categoría vacía dejaba colgada la fiesta entera (2026-12-27).
+  //
+  // No hay lista cableada: se CUENTA lo que existe. El día que se den de alta
+  // fotógrafos, la categoría se habilita sola.
+  const [oferta, setOferta] = useState<Record<string, { en_la_zona: number; en_el_pais: number }> | null>(null);
+  const [interesEnviado, setInteresEnviado] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    let vivo = true;
+    (async () => {
+      let estado: string | null = null;
+      if (eventId) {
+        const { data } = await supabase.from('events')
+          .select('event_estado').eq('id', eventId).maybeSingle();
+        estado = (data as any)?.event_estado ?? null;
+      }
+      const { data, error } = await supabase.rpc('party_categories_available', {
+        p_state: estado, p_country: null,
+      });
+      // Si falla, `oferta` se queda en null y TODO se muestra habilitado: ante
+      // la duda, nunca bloquear al cliente por un fallo de red.
+      if (vivo && !error && data) setOferta(data as any);
+    })();
+    return () => { vivo = false; };
+  }, [eventId]);
+
+  /** Cuántos proveedores hay para esta categoría, sumando sus géneros. */
+  const ofertaDe = (generos: string[]) => {
+    if (!oferta) return null;
+    return generos.reduce(
+      (acc, g) => ({
+        zona: acc.zona + (oferta[g]?.en_la_zona ?? 0),
+        pais: acc.pais + (oferta[g]?.en_el_pais ?? 0),
+      }),
+      { zona: 0, pais: 0 },
+    );
+  };
+
+  /** Categoría sin nadie: en vez de una solicitud muerta, se anota el interés. */
+  const avisarmeDe = async (cat: { key: string; labelKey: string; genres: string[] }) => {
+    const nombre = cleanLabel(t(cat.labelKey));
+    if (interesEnviado[cat.key]) return;
+    const { data } = await supabase.rpc('request_category_interest', {
+      p_category_label: nombre, p_genres: cat.genres,
+      p_city: null, p_state: null,
+    });
+    setInteresEnviado(prev => ({ ...prev, [cat.key]: true }));
+    Alert.alert(
+      'Te avisamos',
+      (data as any)?.ok === false
+        ? 'Ya habías pedido esta categoría. Te avisamos en cuanto haya.'
+        : `Todavía no tenemos ${nombre} en tu zona. Quedó anotado y te avisamos en cuanto haya.`,
+    );
+  };
+
   // Contador para los ids opacos de servicio. Arranca por encima de lo que ya
   // venga sembrado para no reutilizar una clave viva.
   const siguienteId = useRef(1);
@@ -1382,6 +1441,13 @@ export default function PartyNeedsScreen({ navigation, route }: any) {
               const cuantos = Object.values(sel).filter(x => x.categoria === cat.key).length;
               const activa = cuantos > 0;
               const nombre = cleanLabel(t(cat.labelKey));
+              // Sin un solo proveedor en el país: no se ofrece como si
+              // existiera. Tocarla anota el interés (sql/816) en vez de
+              // mandar una solicitud que nadie va a contestar — y que ademas
+              // dejaria colgada la fiesta entera, porque no se publica hasta
+              // que TODOS respondan.
+              const o = ofertaDe(cat.genres);
+              const vacia = o !== null && o.pais === 0;
               return (
                 <Pressable
                   key={cat.key}
@@ -1394,9 +1460,9 @@ export default function PartyNeedsScreen({ navigation, route }: any) {
                   accessibilityLabel={
                     activa ? `${nombre}. ${t('partyNeeds.addAnother')}` : nombre
                   }
-                  onPress={() => agregarServicio(cat.key, cat.genres)}
+                  onPress={() => (vacia ? avisarmeDe(cat) : agregarServicio(cat.key, cat.genres))}
                 >
-                  <View style={s.catTop}>
+                  <View style={[s.catTop, vacia && { opacity: 0.45 }]}>
                     <Text style={s.catEmoji}>{cat.emoji}</Text>
                     {activa && (
                       <View style={s.catCheck}>
@@ -1408,9 +1474,14 @@ export default function PartyNeedsScreen({ navigation, route }: any) {
                       </View>
                     )}
                   </View>
-                  <Text style={[s.catLabel, activa && s.catLabelActive]}>
+                  <Text style={[s.catLabel, activa && s.catLabelActive, vacia && { opacity: 0.45 }]}>
                     {cardLabel(t(cat.labelKey))}
                   </Text>
+                  {vacia && (
+                    <Text style={s.catPronto}>
+                      {interesEnviado[cat.key] ? 'te avisamos' : 'pronto'}
+                    </Text>
+                  )}
                 </Pressable>
               );
             })}
@@ -1726,6 +1797,47 @@ export default function PartyNeedsScreen({ navigation, route }: any) {
             );
           })}
 
+          {/* ── ¿Algo más? — agregar OTRA categoría sin subir hasta arriba ──
+              Pedido real (2026-12-27): "eliges un norteño y luego te tienes
+              que subir hasta arriba para elegir el otro proveedor de otra
+              categoría; ahí es donde está más confuso". El botón de más
+              arriba solo repite la MISMA categoría; este salta a cualquier
+              otra, aquí abajo, donde el cliente ya está parado.
+
+              Las categorías sin un solo proveedor NO se ofrecen como si
+              existieran: se marcan y tocarlas anota el interés (sql/816), en
+              vez de mandar una solicitud que nadie va a contestar. */}
+          {Object.keys(sel).length > 0 && (
+            <View style={s.masServicios}>
+              <Text style={s.masServiciosTitulo}>¿Algo más para tu fiesta?</Text>
+              <View style={s.masServiciosFila}>
+                {PROVIDER_CATEGORIES.map(cat => {
+                  const o = ofertaDe(cat.genres);
+                  const vacia = o !== null && o.pais === 0;
+                  const yaPedida = interesEnviado[cat.key];
+                  return (
+                    <Pressable
+                      key={'mas-' + cat.key}
+                      style={[s.masChip, vacia && s.masChipVacio]}
+                      accessibilityRole="button"
+                      accessibilityLabel={
+                        vacia
+                          ? `${cleanLabel(t(cat.labelKey))}. Todavía no hay en tu zona, toca para que te avisemos.`
+                          : `Agregar ${cleanLabel(t(cat.labelKey))}`
+                      }
+                      onPress={() => (vacia ? avisarmeDe(cat) : agregarServicio(cat.key, cat.genres))}
+                    >
+                      <Text style={s.masChipTx}>
+                        {cat.emoji} {cardLabel(t(cat.labelKey))}
+                        {vacia ? (yaPedida ? ' · te avisamos' : ' · pronto') : ''}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          )}
+
           {/* El bloque "Tu fiesta hasta ahora" se eliminó: desde el acordeón,
               cada tarjeta cerrada ya muestra su categoría, su género y sus
               horas, así que repetirlo al final sólo añadía desplazamiento.
@@ -1865,6 +1977,18 @@ const s = StyleSheet.create({
     borderColor: 'rgba(0,230,118,0.35)', backgroundColor: 'rgba(0,230,118,0.06)',
     marginTop: 4,
   },
+  catPronto: { fontFamily: FONTS.body, fontSize: 9.5, color: COLORS.muted2, marginTop: 2 },
+  masServicios: { marginTop: 18, gap: 10 },
+  masServiciosTitulo: {
+    fontFamily: FONTS.bodySemiBold, fontSize: 14, color: COLORS.text,
+  },
+  masServiciosFila: { flexDirection: 'row', flexWrap: 'wrap', gap: 8 },
+  masChip: {
+    paddingVertical: 9, paddingHorizontal: 12, borderRadius: RADIUS.full,
+    borderWidth: 1, borderColor: COLORS.border, backgroundColor: COLORS.card,
+  },
+  masChipVacio: { opacity: 0.45 },
+  masChipTx: { fontFamily: FONTS.bodyMedium, fontSize: 12.5, color: COLORS.text },
   agregarOtroTx: {
     flex: 1, fontFamily: FONTS.bodyMedium, fontSize: 13, color: COLORS.green, lineHeight: 18,
   },

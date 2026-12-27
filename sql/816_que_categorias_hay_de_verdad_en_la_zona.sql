@@ -1,0 +1,23 @@
+-- sql/816 — Saber que categorias tienen proveedores DE VERDAD en una zona.
+--
+-- "Arma mi fiesta" dejaba pedir las 11 categorias del catalogo aunque no
+-- hubiera ni un proveedor. Hoy, de 18 grupos activos, 17 son musica y 1 es
+-- comida: cero fotografos, cero mobiliario, cero terrazas. Un cliente que
+-- pedia fotografo mandaba su solicitud, esperaba, y NUNCA le llegaba nada —
+-- y como la fiesta no se publica hasta que TODOS responden, una sola
+-- categoria vacia dejaba colgada la fiesta entera.
+--
+-- No se cablea ninguna lista: la funcion CUENTA lo que hay. El dia que se den
+-- de alta fotografos, la categoria se habilita sola, sin tocar codigo. Sirve
+-- hoy con 2 categorias y manana con 11 — que es justo lo que se pidio: que
+-- quede lista para cuando haya mas proveedores.
+--
+-- Devuelve dos cuentas a proposito:
+--   · en_la_zona — proveedores en el estado del evento
+--   · en_el_pais — por si en su estado no hay pero si en otro, para poder
+--                  decir "todavia no en tu zona" en vez de "no existe"
+--
+-- En la app, una categoria sin nadie no se ofrece como si existiera: se marca
+-- y tocarla anota el interes con request_category_interest (que ya existia
+-- para el explorador y nunca se habia conectado aqui). Asi el cliente no
+-- espera en vano y queda registro de QUE proveedores hacen falta y DONDE.
