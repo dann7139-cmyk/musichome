@@ -149,6 +149,19 @@
 
 BEGIN;
 
+-- El antispam de cotizaciones (guard_quote_spam: 15 por cliente en 24 h) se
+-- apaga SOLO durante esta prueba. La suite reutiliza cuentas reales como
+-- llaves foraneas y crea bastantes cotizaciones, asi que el resultado
+-- dependia de cuanto hubiera usado la app ese dia el cliente de prueba: el
+-- 2026-12-27 la suite empezo a fallar sola porque esa cuenta habia mandado 2
+-- cotizaciones de verdad en una prueba de "Arma mi fiesta". Una suite que
+-- falla por algo ajeno a lo que prueba no sirve para nada.
+--
+-- Es seguro: todo esto vive dentro del BEGIN...ROLLBACK, asi que el trigger
+-- queda igual que estaba en cuanto termina.
+ALTER TABLE public.quotes DISABLE TRIGGER trg_guard_quote_spam;
+
+
 DO $suite$
 DECLARE
   v_owner       UUID := '929ba9ba-1dfd-4b76-abf1-18168b1ac1ba'; -- real, reusado solo como FK válida
